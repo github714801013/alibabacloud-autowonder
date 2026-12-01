@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.aliyun.autowonder.dispatch.DeliveryProgressEventDao">
+    <resultMap id="runtimeEventMap" type="com.aliyun.autowonder.dispatch.DispatchRuntimeEventDO">
+        <id column="id" property="id"/>
+        <result column="tenant_id" property="tenantId"/>
+        <result column="workitem_id" property="workitemId"/>
+        <result column="dispatch_id" property="dispatchId"/>
+        <result column="agent_id" property="agentId"/>
+        <result column="event_id" property="eventId"/>
+        <result column="seq" property="seq"/>
+        <result column="event_type" property="eventType"/>
+        <result column="step_id" property="stepId"/>
+        <result column="step_key" property="stepKey"/>
+        <result column="step_order" property="stepOrder"/>
+        <result column="step_name" property="stepName"/>
+        <result column="message" property="message"/>
+        <result column="error" property="error"/>
+        <result column="detail_json" property="detailJson"/>
+        <result column="event_time" property="eventTime"/>
+        <result column="gmt_create" property="gmtCreate"/>
+    </resultMap>
+
+    <!-- 二次开发：与上游进度投影同口径，改为 dispatch JOIN 以走 idx_dispatch_event_type，
+         并排除高频 agent.message；最新消息由 DeliveryProgressQueryCustomization 补齐。 -->
+    <select id="streamForProgress" resultSetType="FORWARD_ONLY" useCache="false" databaseId="autowonder-source-aware" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch d
+        JOIN dispatch_runtime_event e ON e.tenant_id = d.tenant_id AND e.dispatch_id = d.id
+        WHERE d.tenant_id = #{tenantId} AND d.workitem_id = #{workitemId}
+          AND d.source_type = 'WORKITEM' AND d.is_deleted = 0
+          AND e.event_type &lt;&gt; 'operation.timing' AND e.event_type &lt;&gt; 'agent.message'
+        ORDER BY e.id ASC
+    </select>
+
+    <select id="streamForProgress" resultSetType="FORWARD_ONLY" useCache="false" databaseId="autowonder-legacy" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch d
+        JOIN dispatch_runtime_event e ON e.tenant_id = d.tenant_id AND e.dispatch_id = d.id
+        WHERE d.tenant_id = #{tenantId} AND d.workitem_id = #{workitemId}
+          AND d.is_deleted = 0
+          AND e.event_type &lt;&gt; 'operation.timing' AND e.event_type &lt;&gt; 'agent.message'
+        ORDER BY e.id ASC
+    </select>
+</mapper>

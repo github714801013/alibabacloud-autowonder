@@ -41,6 +41,10 @@ public class IntentCandidateStreamingInterceptor implements Interceptor {
     private static final String PROGRESS_STATEMENT_ID =
             "com.aliyun.autowonder.dispatch.DispatchRuntimeEventDao.streamForProgress";
 
+    // 二次开发：进度投影包装层使用独立语句，同样需要真流式。
+    private static final String CUSTOM_PROGRESS_STATEMENT_ID =
+            "com.aliyun.autowonder.dispatch.DeliveryProgressEventDao.streamForProgress";
+
     @Override
     public Object intercept(Invocation invocation) throws Throwable {
         Object prepared = invocation.proceed();
@@ -51,7 +55,7 @@ public class IntentCandidateStreamingInterceptor implements Interceptor {
         try {
             configure((Statement) prepared, (Connection) invocation.getArgs()[0], statementId);
         } catch (SQLException | RuntimeException ignored) {
-            if (PROGRESS_STATEMENT_ID.equals(statementId)) {
+            if (PROGRESS_STATEMENT_ID.equals(statementId) || CUSTOM_PROGRESS_STATEMENT_ID.equals(statementId)) {
                 ((Statement) prepared).close();
                 throw ignored;
             }
@@ -62,7 +66,8 @@ public class IntentCandidateStreamingInterceptor implements Interceptor {
     }
 
     void configure(Statement statement, Connection connection, String statementId) throws SQLException {
-        if (connection == null || !STATEMENT_ID.equals(statementId) && !PROGRESS_STATEMENT_ID.equals(statementId)) {
+        if (connection == null || !STATEMENT_ID.equals(statementId) && !PROGRESS_STATEMENT_ID.equals(statementId)
+                && !CUSTOM_PROGRESS_STATEMENT_ID.equals(statementId)) {
             return;
         }
         String product = connection.getMetaData().getDatabaseProductName();
