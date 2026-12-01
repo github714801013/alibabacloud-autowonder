@@ -88,3 +88,6 @@ __pycache__/
 docs/superpowers/
 # Sanitized E2E reports survive Maven clean; never commit runtime evidence.
 .e2e-results/
+
+# docs/engineering 全部不托管
+docs/engineering/*
