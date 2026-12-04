@@ -100,6 +100,33 @@ class WorkitemTimelineTest {
         }
     }
 
+    @Test
+    void assignmentFallbackIsExposedOnTimeline() {
+        WorkitemDO owner = new WorkitemDO(); owner.setId(5L); owner.setTenantId(100L);
+        when(workitemDao.findById(5L)).thenReturn(owner);
+        when(commentDao.listByWorkitem(100L, 5L)).thenReturn(List.of());
+        WorkitemEventDO assign = new WorkitemEventDO();
+        assign.setId(1L);
+        assign.setEventType("ASSIGN");
+        assign.setFromVal("10037");
+        assign.setToVal("10024");
+        assign.setActorType("AGENT");
+        assign.setActorRef(10037L);
+        assign.setDetailJson("{\"fromType\":\"AGENT\",\"toType\":\"HUMAN\","
+                + "\"reason\":\"UNKNOWN_AGENT_FALLBACK_HUMAN\",\"requestedTarget\":\"AW_CR\"}");
+        when(eventDao.listByWorkitem(5L)).thenReturn(List.of(assign));
+        var previous = org.springframework.context.i18n.LocaleContextHolder.getLocaleContext();
+        try {
+            org.springframework.context.i18n.LocaleContextHolder.setLocale(java.util.Locale.SIMPLIFIED_CHINESE);
+            var rows = service.getUnifiedTimeline(5L);
+            assertEquals("交接兜底：目标数字人 AW_CR 当前无在线版本，已转真人",
+                    rows.stream().filter(row -> Long.valueOf(1L).equals(row.getId()))
+                            .findFirst().orElseThrow().getHandoffFallback());
+        } finally {
+            org.springframework.context.i18n.LocaleContextHolder.setLocaleContext(previous);
+        }
+    }
+
     private static String contentOf(List<com.aliyun.autowonder.workitem.dto.TimelineItemVO> rows, Long id) {
         return rows.stream().filter(row -> id.equals(row.getId())).findFirst().orElseThrow().getContent();
     }

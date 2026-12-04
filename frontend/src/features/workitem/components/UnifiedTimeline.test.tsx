@@ -542,3 +542,16 @@ it('renders the human transition note only for status changes that carry one', (
   rerender(<UnifiedTimeline items={[makeComment({ id: 904, type: 'system', eventType: 'ASSIGN', content: 'ASSIGN: 1 -> 2', note: '不应展示' })]} />);
   expect(container.querySelector('.aw-tle-note')).toBeNull();
 });
+
+it('renders the handoff fallback for assignment events', () => {
+  const withFallback = makeComment({
+    id: 905, type: 'system', eventType: 'ASSIGN', content: 'ASSIGN: 10037 -> 10024',
+    handoffFallback: '交接兜底：目标数字人 AW_CR 当前无在线版本，已转真人',
+  });
+
+  const { container, rerender } = render(<UnifiedTimeline items={[withFallback]} />);
+  expect(screen.getByText('交接兜底：目标数字人 AW_CR 当前无在线版本，已转真人')).toBeInTheDocument();
+
+  rerender(<UnifiedTimeline items={[makeComment({ ...withFallback, id: 906, handoffFallback: '   ' })]} />);
+  expect(container.querySelector('.aw-tle-note')).toBeNull();
+});

@@ -606,6 +606,8 @@ export interface TimelineItem {
   operatorNameFallback?: ExternalPrincipalNameFallback | null;
   /** 人工状态流转备注原文；仅状态变更事件且备注非空时由后端透出。 */
   note?: string | null;
+  /** 交接兜底说明；仅 ASSIGN 事件且目标数字人不可用等兜底指派时由后端透出。 */
+  handoffFallback?: string | null;
   type: 'comment' | 'system';
   authorId: number | null;
   authorName: string | null;

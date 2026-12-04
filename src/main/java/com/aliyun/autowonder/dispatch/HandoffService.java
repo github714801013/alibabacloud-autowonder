@@ -146,7 +146,7 @@ public class HandoffService {
         }
 
         if ("HUMAN".equalsIgnoreCase(toType)) {
-            return handleHumanHandoff(tenantId, workitemId, dispatchId, to, w, "REQUESTED_HUMAN", true);
+            return handleHumanHandoff(tenantId, workitemId, dispatchId, to, w, "REQUESTED_HUMAN", true, null);
         }
         Long targetAgentId = null;
         if (to != null && !to.isBlank()) {
@@ -157,13 +157,13 @@ public class HandoffService {
                     dispatchId, targetAgentId, MAX_AUTOMATIC_HANDOFF_REPEATS)) {
                 log.warn("automatic handoff limit reached workitemId={} sourceDispatchId={} targetAgentId={} limit={}",
                         workitemId, dispatchId, targetAgentId, MAX_AUTOMATIC_HANDOFF_REPEATS);
-                return handleHumanHandoff(tenantId, workitemId, dispatchId, null, w, "AUTOMATIC_HANDOFF_LIMIT", true);
+                return handleHumanHandoff(tenantId, workitemId, dispatchId, null, w, "AUTOMATIC_HANDOFF_LIMIT", true, to);
             }
             return handleAgentHandoff(tenantId, workitemId, dispatchId, to, targetAgentId, w);
         }
         log.info("handoff agent target unavailable; falling back to human tenantId={} workitemId={} target={}",
                 tenantId, workitemId, to);
-        return handleHumanHandoff(tenantId, workitemId, dispatchId, null, w, "UNKNOWN_AGENT_FALLBACK_HUMAN", false);
+        return handleHumanHandoff(tenantId, workitemId, dispatchId, null, w, "UNKNOWN_AGENT_FALLBACK_HUMAN", false, to);
     }
 
     private HandoffResult handleAgentHandoff(long tenantId, long workitemId, long dispatchId,
@@ -206,7 +206,7 @@ public class HandoffService {
     }
 
     private HandoffResult handleHumanHandoff(long tenantId, long workitemId, long dispatchId, String to, WorkitemDO w,
-            String fallbackReason, boolean allowTenantOwnerFallback) {
+            String fallbackReason, boolean allowTenantOwnerFallback, String requestedTarget) {
         List<Long> candidates = humanCandidates(tenantId, to, w, allowTenantOwnerFallback);
         Long resolved = null;
         for (Long candidate : candidates) {
@@ -231,7 +231,8 @@ public class HandoffService {
             throw new BizException(ErrorCode.WORKITEM_VERSION_CONFLICT);
         }
         AssignmentActor actor = resolveSourceActor(tenantId, workitemId, dispatchId, fallbackReason);
-        WorkitemEventDO event = writeAssignEvent(tenantId, workitemId, w.getAssigneeRef(), resolved, actor, w.getAssigneeType(), "HUMAN");
+        WorkitemEventDO event = writeAssignEvent(tenantId, workitemId, w.getAssigneeRef(), resolved, actor,
+                w.getAssigneeType(), "HUMAN", fallbackReason, requestedTarget);
         if (eventPublisher != null && event.getId() != null) {
             eventPublisher.publishEvent(new WorkitemHumanAssignedEvent(
                     tenantId,
@@ -283,6 +284,11 @@ public class HandoffService {
 
     private WorkitemEventDO writeAssignEvent(long tenantId, long workitemId, Long fromRef, Long toRef,
             AssignmentActor actor, String fromType, String toType) {
+        return writeAssignEvent(tenantId, workitemId, fromRef, toRef, actor, fromType, toType, null, null);
+    }
+
+    private WorkitemEventDO writeAssignEvent(long tenantId, long workitemId, Long fromRef, Long toRef,
+            AssignmentActor actor, String fromType, String toType, String reason, String requestedTarget) {
         WorkitemEventDO e = new WorkitemEventDO();
         e.setTenantId(tenantId);
         e.setWorkitemId(workitemId);
@@ -291,7 +297,7 @@ public class HandoffService {
         e.setToVal(toRef == null ? null : String.valueOf(toRef));
         e.setActorType(actor.type());
         e.setActorRef(actor.ref());
-        e.setDetailJson(WorkitemService.assignmentDetailJson(fromType, toType));
+        e.setDetailJson(WorkitemService.assignmentDetailJson(fromType, toType, reason, requestedTarget));
         eventDao.insert(e);
         return e;
     }

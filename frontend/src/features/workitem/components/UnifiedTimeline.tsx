@@ -195,6 +195,7 @@ const SystemCard = memo(function SystemCard({ item, participants }: { item: Time
   // renderSystemItem 走 i18n 单例，需订阅语言变化才能让 memo 卡片随切换重渲染
   const { t } = useTranslation('workitem');
   const note = item.eventType === 'STATUS_CHANGE' ? item.note?.trim() : '';
+  const handoffFallback = item.eventType === 'ASSIGN' ? item.handoffFallback?.trim() : '';
   return (
     <div className="aw-tle">
       <span className="aw-event-icon"><AwStrokeIcon name={eventIconName(item.eventType)} size={12} /></span>
@@ -203,6 +204,7 @@ const SystemCard = memo(function SystemCard({ item, participants }: { item: Time
         <span className="aw-tle-time">{formatTime(item.gmtCreate)}</span>
       </div>
       {note ? <div className="aw-tle-note">{t('projection.event.status_change.note', { note })}</div> : null}
+      {handoffFallback ? <div className="aw-tle-note">{handoffFallback}</div> : null}
     </div>
   );
 });

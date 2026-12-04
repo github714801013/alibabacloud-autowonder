@@ -14,6 +14,7 @@ import com.aliyun.autowonder.workspace.WorkspaceMemberDao;
 import com.aliyun.autowonder.sdlc.SdlcStepDO;
 import com.aliyun.autowonder.workitem.WorkitemDO;
 import com.aliyun.autowonder.workitem.WorkitemDao;
+import com.aliyun.autowonder.workitem.WorkitemEventDO;
 import com.aliyun.autowonder.workitem.WorkitemEventDao;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -355,6 +356,11 @@ class HandoffServiceTest {
         assertEquals(42L, result.targetRef());
         assertEquals("UNKNOWN_AGENT_FALLBACK_HUMAN", result.reasonCode());
         verify(workitemDao).updateAssignee(500L, 100L, "HUMAN", 42L, 3, 0L);
+        ArgumentCaptor<WorkitemEventDO> eventCaptor = ArgumentCaptor.forClass(WorkitemEventDO.class);
+        verify(eventDao).insert(eventCaptor.capture());
+        String detail = eventCaptor.getValue().getDetailJson();
+        assertTrue(detail.contains("\"reason\":\"UNKNOWN_AGENT_FALLBACK_HUMAN\""), detail);
+        assertTrue(detail.contains("\"requestedTarget\":\"AW_CR\""), detail);
         verify(dispatchService, never()).enqueueHandoff(anyLong(), anyLong(), anyLong(), anyLong(), anyLong(), anyLong());
     }
 

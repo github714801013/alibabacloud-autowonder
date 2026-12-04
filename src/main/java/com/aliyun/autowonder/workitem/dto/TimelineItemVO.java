@@ -22,6 +22,9 @@ public class TimelineItemVO {
     /** 状态变更备注原文（仅 STATUS_CHANGE 且存在非空 reason 时透出，纯文本）。 */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private String note;
+    /** 交接兜底说明（仅 ASSIGN 事件且存在兜底 reason 时透出，纯文本）。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String handoffFallback;
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private ExecutionControlVO executionControl;
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)

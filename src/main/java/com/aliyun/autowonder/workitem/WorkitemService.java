@@ -3508,6 +3508,7 @@ public class WorkitemService {
             item.setToValDisplay(toVal);
             applyControlDetail(item, e);
             applyStatusChangeDetail(item, e);
+            applyAssignmentDetail(item, e);
             String operator = "EXTERNAL".equals(e.getActorType()) && externalWorkitemViewService != null
                     && ("STATUS_CHANGE".equals(e.getEventType()) || "ASSIGN".equals(e.getEventType()))
                     && e.getActorRef() != null && e.getActorRef() != 0L
@@ -3598,6 +3599,36 @@ public class WorkitemService {
         if (reason == null) return;
         String note = reason.trim();
         if (!note.isEmpty()) item.setNote(note);
+    }
+
+    /** ASSIGN 事件的交接兜底说明：仅目标数字人不可用或自动交接超限时透出。 */
+    static String assignmentFallbackText(String reason, String requestedTarget) {
+        if ("UNKNOWN_AGENT_FALLBACK_HUMAN".equals(reason)) {
+            if (requestedTarget == null || requestedTarget.isBlank()) {
+                return SystemMessages.render("workitem.event.assign.fallback.unknown_agent.norole",
+                        new Object[0], "交接兜底：目标数字人当前无在线版本，已转真人");
+            }
+            return SystemMessages.render("workitem.event.assign.fallback.unknown_agent",
+                    new Object[]{requestedTarget},
+                    "交接兜底：目标数字人 " + requestedTarget + " 当前无在线版本，已转真人");
+        }
+        if ("AUTOMATIC_HANDOFF_LIMIT".equals(reason)) {
+            return SystemMessages.render("workitem.event.assign.fallback.limit",
+                    new Object[0], "交接兜底：自动交接次数达到上限，已转真人");
+        }
+        return null;
+    }
+
+    private void applyAssignmentDetail(TimelineItemVO item, WorkitemEventDO event) {
+        if (event == null || event.getDetailJson() == null) return;
+        if (!WorkitemEventType.ASSIGN.code().equals(event.getEventType())) return;
+        try {
+            JSONObject detail = JSON.parseObject(event.getDetailJson());
+            String fallback = assignmentFallbackText(detail.getString("reason"), detail.getString("requestedTarget"));
+            if (fallback != null) item.setHandoffFallback(fallback);
+        } catch (RuntimeException ignored) {
+            // 历史/迁移数据可能不是合法 JSON，时间线按无兜底说明展示。
+        }
     }
 
     private String formatTimelineEventContent(WorkitemEventDO event, String fromVal, String toVal, String operator) {
@@ -3851,12 +3882,22 @@ public class WorkitemService {
     }
 
     public static String assignmentDetailJson(String fromType, String toType) {
+        return assignmentDetailJson(fromType, toType, null, null);
+    }
+
+    public static String assignmentDetailJson(String fromType, String toType, String reason, String requestedTarget) {
         Map<String, String> detail = new LinkedHashMap<>();
         if (isAssignmentType(fromType)) {
             detail.put("fromType", fromType);
         }
         if (isAssignmentType(toType)) {
             detail.put("toType", toType);
+        }
+        if (reason != null && !reason.isBlank()) {
+            detail.put("reason", reason);
+        }
+        if (requestedTarget != null && !requestedTarget.isBlank()) {
+            detail.put("requestedTarget", requestedTarget);
         }
         return detail.isEmpty() ? null : JSON.toJSONString(detail);
     }
