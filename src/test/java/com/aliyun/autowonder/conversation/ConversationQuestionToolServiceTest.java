@@ -10,6 +10,7 @@ import com.aliyun.autowonder.redis.RedisManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.List;
 import java.util.Map;
@@ -22,11 +23,13 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -37,20 +40,24 @@ class ConversationQuestionToolServiceTest {
 
     private AgentConversationElicitationDao elicitationDao;
     private AgentConversationDao conversationDao;
+    private AgentConversationTurnDao turnDao;
     private ConversationRuntimePresence runtimePresence;
     private ConversationBrowserEventPublisher browserEventPublisher;
     private RedisManager redisManager;
+    private ApplicationEventPublisher events;
     private ConversationQuestionToolService service;
 
     @BeforeEach
     void setUp() {
         elicitationDao = mock(AgentConversationElicitationDao.class);
         conversationDao = mock(AgentConversationDao.class);
+        turnDao = mock(AgentConversationTurnDao.class);
         runtimePresence = mock(ConversationRuntimePresence.class);
         browserEventPublisher = mock(ConversationBrowserEventPublisher.class);
         redisManager = mock(RedisManager.class);
-        service = new ConversationQuestionToolService(elicitationDao, conversationDao, runtimePresence,
-                browserEventPublisher, redisManager);
+        events = mock(ApplicationEventPublisher.class);
+        service = new ConversationQuestionToolService(elicitationDao, conversationDao, turnDao,
+                runtimePresence, browserEventPublisher, redisManager, events);
         AgentConversationDO conv = new AgentConversationDO();
         conv.setExecutorId(7L);
         when(conversationDao.findById(1L, 10L)).thenReturn(conv);
@@ -83,6 +90,58 @@ class ConversationQuestionToolServiceTest {
         assertNotNull(properties.getJSONObject("q1").getJSONArray("oneOf"));
         assertEquals("array", properties.getJSONObject("q2").getString("type"));
         assertNotNull(properties.getJSONObject("q2").getJSONObject("items").getJSONArray("anyOf"));
+    }
+
+    @Test
+    void askPublishesWorkitemNotificationForNewClarificationCard() throws Exception {
+        clarificationConversation();
+        AgentConversationTurnDO turn = new AgentConversationTurnDO();
+        turn.setSubmittedUserId(9L);
+        when(turnDao.findByConversationTurn(1L, 10L, 20L)).thenReturn(turn);
+
+        askAndWake("ANSWERED", "{\"q1\":\"方案A\",\"q2\":[\"选项B\"]}");
+
+        ArgumentCaptor<ConversationElicitationService.WorkitemClarificationQuestionOpened> event =
+                ArgumentCaptor.forClass(ConversationElicitationService.WorkitemClarificationQuestionOpened.class);
+        verify(events).publishEvent(event.capture());
+        ConversationElicitationService.WorkitemClarificationQuestionOpened opened = event.getValue();
+        assertEquals(1L, opened.tenantId());
+        assertEquals(30L, opened.workitemId());
+        assertEquals(10L, opened.conversationId());
+        assertEquals(10035L, opened.agentId());
+        assertEquals(20L, opened.turnId());
+        assertEquals(9L, opened.submittedUserId());
+        assertTrue(opened.requestId().startsWith("mcpq-"));
+        assertEquals("选择方案", opened.message());
+    }
+
+    @Test
+    void askPublishesWithoutSubmitterWhenTurnMissing() throws Exception {
+        clarificationConversation();
+
+        askAndWake("ANSWERED", "{\"q1\":\"方案A\",\"q2\":[\"选项B\"]}");
+
+        ArgumentCaptor<ConversationElicitationService.WorkitemClarificationQuestionOpened> event =
+                ArgumentCaptor.forClass(ConversationElicitationService.WorkitemClarificationQuestionOpened.class);
+        verify(events).publishEvent(event.capture());
+        assertNull(event.getValue().submittedUserId());
+    }
+
+    @Test
+    void askStillReturnsWhenNotificationPublishFails() throws Exception {
+        clarificationConversation();
+        doThrow(new RuntimeException("notify down")).when(events).publishEvent(any());
+
+        Map<String, Object> result = askAndWake("ANSWERED", "{\"q1\":\"方案A\",\"q2\":[\"选项B\"]}");
+
+        assertEquals("answered", result.get("status"));
+    }
+
+    @Test
+    void askDoesNotPublishWorkitemNotificationOutsideClarificationChannel() throws Exception {
+        askAndWake("ANSWERED", "{\"q1\":\"方案A\",\"q2\":[\"选项B\"]}");
+
+        verify(events, never()).publishEvent(any());
     }
 
     @Test
@@ -240,6 +299,7 @@ class ConversationQuestionToolServiceTest {
 
         BizException failure = assertThrows(BizException.class, () -> service.ask(principal(), args()));
         assertEquals(ErrorCode.CONFLICT.getCode(), failure.getCode());
+        verify(events, never()).publishEvent(any());
     }
 
     @Test
@@ -253,6 +313,16 @@ class ConversationQuestionToolServiceTest {
         assertEquals("acp_elicitation_resolved", type.getValue());
         assertTrue(payload.getValue().contains("\"status\":\"ANSWERED\""));
         verify(redisManager).publish(eq("autowonder:question-answer"), any());
+    }
+
+    private void clarificationConversation() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setExecutorId(7L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(30L);
+        conv.setAgentId(10035L);
+        when(conversationDao.findById(1L, 10L)).thenReturn(conv);
     }
 
     private static Map<String, Object> question(String text) {

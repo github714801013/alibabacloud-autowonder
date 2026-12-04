@@ -35,7 +35,7 @@ public class WorkitemClarificationQuestionNotificationListener {
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onOpened(WorkitemClarificationQuestionOpened question) {
         try {
             notifyQuestion(question);

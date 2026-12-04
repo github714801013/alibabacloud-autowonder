@@ -8,6 +8,7 @@ import com.aliyun.autowonder.mcp.McpAccessTokenService;
 import com.aliyun.autowonder.redis.RedisManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPubSub;
@@ -62,9 +63,11 @@ public class ConversationQuestionToolService {
 
     private final AgentConversationElicitationDao elicitationDao;
     private final AgentConversationDao conversationDao;
+    private final AgentConversationTurnDao turnDao;
     private final ConversationRuntimePresence runtimePresence;
     private final ConversationBrowserEventPublisher browserEventPublisher;
     private final RedisManager redisManager;
+    private final ApplicationEventPublisher events;
 
     /** 本实例等待中的工具调用数，对应每实例 100 个上限。 */
     private final AtomicInteger waiters = new AtomicInteger();
@@ -77,13 +80,17 @@ public class ConversationQuestionToolService {
     private volatile Thread subscriberThread;
 
     public ConversationQuestionToolService(AgentConversationElicitationDao elicitationDao,
-            AgentConversationDao conversationDao, ConversationRuntimePresence runtimePresence,
-            ConversationBrowserEventPublisher browserEventPublisher, RedisManager redisManager) {
+            AgentConversationDao conversationDao, AgentConversationTurnDao turnDao,
+            ConversationRuntimePresence runtimePresence,
+            ConversationBrowserEventPublisher browserEventPublisher, RedisManager redisManager,
+            ApplicationEventPublisher events) {
         this.elicitationDao = elicitationDao;
         this.conversationDao = conversationDao;
+        this.turnDao = turnDao;
         this.runtimePresence = runtimePresence;
         this.browserEventPublisher = browserEventPublisher;
         this.redisManager = redisManager;
+        this.events = events;
     }
 
     @PostConstruct
@@ -142,21 +149,26 @@ public class ConversationQuestionToolService {
 
     /** 仅支持 ACP 交互的会话可见：与前端卡片门控同源。 */
     public boolean isAvailable(McpAccessTokenService.Principal principal) {
+        return availableConversation(principal) != null;
+    }
+
+    private AgentConversationDO availableConversation(McpAccessTokenService.Principal principal) {
         if (principal == null
                 || principal.credentialType() != McpAccessTokenService.CredentialType.CONVERSATION
                 || principal.executionScope() == null || principal.workspaceId() == null) {
-            return false;
+            return null;
         }
         AgentConversationDO conv = conversationDao.findById(principal.workspaceId(),
                 principal.executionScope().conversationId());
         return conv != null && conv.getExecutorId() != null
                 && runtimePresence.isExecutorOnline(conv.getExecutorId())
                 && runtimePresence.supportsProtocolFeature(conv.getExecutorId(),
-                        ConversationProtocolFeatures.ACP_INTERACTION);
+                        ConversationProtocolFeatures.ACP_INTERACTION) ? conv : null;
     }
 
     public Map<String, Object> ask(McpAccessTokenService.Principal principal, Map<String, Object> args) {
-        if (!isAvailable(principal)) {
+        AgentConversationDO conv = availableConversation(principal);
+        if (conv == null) {
             throw new BizException(ErrorCode.NO_PERMISSION);
         }
         long tenantId = principal.workspaceId();
@@ -198,6 +210,7 @@ public class ConversationQuestionToolService {
                         new Object[]{requestId}, "question request already exists: " + requestId);
             }
             publishOpened(tenantId, conversationId, turnId, requestId, record);
+            notifyClarificationQuestion(tenantId, conv, conversationId, turnId, requestId, record);
             return awaitAnswer(tenantId, conversationId, turnId, requestId, future);
         } finally {
             pending.remove(key(conversationId, requestId));
@@ -314,6 +327,25 @@ public class ConversationQuestionToolService {
                     "acp_elicitation", payload.toJSONString());
         } catch (RuntimeException e) {
             log.warn("question card push failed conversationId={} requestId={}: {}",
+                    conversationId, requestId, e.getMessage());
+        }
+    }
+
+    /**
+     * 工单澄清会话的新卡补发待回答通知；发送失败不能影响答题卡返回。
+     * 与执行器上行卡片共用监听器，只在本次真正插入新卡时调用。
+     */
+    private void notifyClarificationQuestion(long tenantId, AgentConversationDO conv,
+            long conversationId, long turnId, String requestId,
+            AgentConversationElicitationDO record) {
+        try {
+            AgentConversationTurnDO turn =
+                    turnDao.findByConversationTurn(tenantId, conversationId, turnId);
+            Long submittedUserId = turn == null ? null : turn.getSubmittedUserId();
+            ConversationElicitationService.publishQuestionOpened(events, tenantId, conv,
+                    conversationId, turnId, submittedUserId, requestId, record.getMessage());
+        } catch (RuntimeException e) {
+            log.warn("question notification publish failed conversationId={} requestId={}: {}",
                     conversationId, requestId, e.getMessage());
         }
     }

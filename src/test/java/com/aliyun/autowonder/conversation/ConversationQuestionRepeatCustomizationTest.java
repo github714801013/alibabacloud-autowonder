@@ -7,6 +7,7 @@ import com.aliyun.autowonder.mcp.McpAccessTokenService;
 import com.aliyun.autowonder.redis.RedisManager;
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -99,6 +100,7 @@ class ConversationQuestionRepeatCustomizationTest {
 
     private static ConversationQuestionToolService service(AgentConversationElicitationDao elicitationDao) {
         AgentConversationDao conversationDao = mock(AgentConversationDao.class);
+        AgentConversationTurnDao turnDao = mock(AgentConversationTurnDao.class);
         ConversationRuntimePresence runtimePresence = mock(ConversationRuntimePresence.class);
         ConversationBrowserEventPublisher browserEventPublisher = mock(ConversationBrowserEventPublisher.class);
         RedisManager redisManager = mock(RedisManager.class);
@@ -108,8 +110,8 @@ class ConversationQuestionRepeatCustomizationTest {
         when(runtimePresence.isExecutorOnline(7L)).thenReturn(true);
         when(runtimePresence.supportsProtocolFeature(7L, ConversationProtocolFeatures.ACP_INTERACTION))
                 .thenReturn(true);
-        return new ConversationQuestionToolService(elicitationDao, conversationDao, runtimePresence,
-                browserEventPublisher, redisManager);
+        return new ConversationQuestionToolService(elicitationDao, conversationDao, turnDao,
+                runtimePresence, browserEventPublisher, redisManager, mock(ApplicationEventPublisher.class));
     }
 
     private static String schema(String header, String... labels) {

@@ -13,6 +13,10 @@ import com.aliyun.autowonder.workitem.WorkitemService;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.event.TransactionalEventListenerFactory;
 
 import java.util.List;
 
@@ -242,5 +246,46 @@ class WorkitemClarificationQuestionNotificationListenerTest {
 
         assertDoesNotThrow(() -> listener.onOpened(
                 new WorkitemClarificationQuestionOpened(1L, 10L, 20L, 10035L, 100L, null, "req-1", "请确认")));
+    }
+
+    /** 无事务发布时 fallbackExecution=true 才执行监听器；不设回退的探针作为反向对照。 */
+    @Test
+    void fallbackExecutionInvokesListenerWithoutActiveTransaction() {
+        var notifications = mock(NotifyService.class);
+        var workitem = new WorkitemDO();
+        workitem.setId(10L);
+        workitem.setTenantId(1L);
+        workitem.setTitle("测试工单");
+        var workitemDao = mock(WorkitemDao.class);
+        when(workitemDao.findById(10L)).thenReturn(workitem);
+        var workitemService = mock(WorkitemService.class);
+        when(workitemService.getHumanParticipantIds(10L, 1L)).thenReturn(List.of(9L));
+        @SuppressWarnings("unchecked")
+        ObjectProvider<WorkitemService> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(workitemService);
+
+        try (var context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(TransactionalEventListenerFactory.class);
+            context.registerBean(NoFallbackProbe.class);
+            context.registerBean(WorkitemClarificationQuestionNotificationListener.class,
+                    () -> new WorkitemClarificationQuestionNotificationListener(
+                            notifications, workitemDao, provider));
+            context.refresh();
+
+            context.publishEvent(new WorkitemClarificationQuestionOpened(1L, 10L, 20L, 10035L,
+                    100L, 9L, "req-1", "请确认"));
+
+            assertEquals(0, context.getBean(NoFallbackProbe.class).invocations);
+            verify(notifications).notify(any());
+        }
+    }
+
+    static class NoFallbackProbe {
+        int invocations;
+
+        @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+        public void onOpened(WorkitemClarificationQuestionOpened question) {
+            invocations++;
+        }
     }
 }

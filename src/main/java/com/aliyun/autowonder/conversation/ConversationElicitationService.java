@@ -167,13 +167,9 @@ public class ConversationElicitationService {
         }
         // 幂等靠 uk_conv_request 的 INSERT IGNORE，不在热路径上多一次查询。
         int inserted = elicitationDao.insertIfAbsent(record);
-        if (inserted == 1 && STATUS_PENDING.equals(record.getStatus())
-                && conv != null && events != null
-                && WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())
-                && WorkitemClarificationConversationService.BIZ_REF_TYPE.equals(conv.getBizRefType())
-                && conv.getBizRefId() != null) {
-            events.publishEvent(new WorkitemClarificationQuestionOpened(tenantId, conv.getBizRefId(),
-                    conversationId, conv.getAgentId(), turnId, submittedUserId, requestId, record.getMessage()));
+        if (inserted == 1 && STATUS_PENDING.equals(record.getStatus())) {
+            publishQuestionOpened(events, tenantId, conv, conversationId, turnId,
+                    submittedUserId, requestId, record.getMessage());
         }
         if (STATUS_CANCELED.equals(record.getStatus())) {
             boolean settled = inserted == 1 || elicitationDao.settleIfPending(tenantId, conversationId,
@@ -607,6 +603,20 @@ public class ConversationElicitationService {
             return message;
         }
         return message.substring(0, MAX_MESSAGE_LENGTH);
+    }
+
+    /** 工单澄清会话出现新卡时发布待回答事件；非澄清会话或无发布器时静默跳过。 */
+    static void publishQuestionOpened(ApplicationEventPublisher events, long tenantId,
+            AgentConversationDO conv, long conversationId, long turnId, Long submittedUserId,
+            String requestId, String message) {
+        if (events == null || conv == null
+                || !WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())
+                || !WorkitemClarificationConversationService.BIZ_REF_TYPE.equals(conv.getBizRefType())
+                || conv.getBizRefId() == null) {
+            return;
+        }
+        events.publishEvent(new WorkitemClarificationQuestionOpened(tenantId, conv.getBizRefId(),
+                conversationId, conv.getAgentId(), turnId, submittedUserId, requestId, message));
     }
 
     /** 工单需求澄清对话中出现待人工回答的问题，通知监听器据此推送待决策提醒。 */
