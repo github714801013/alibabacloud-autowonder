@@ -1139,7 +1139,26 @@ class AgentConversationServiceTest {
     }
 
     @Test
-    void clarificationAckSkipsReplyNotificationForFailedTurn() {
+    void ackFailedOnNonClarificationChannelSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel("DINGTALK");
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void clarificationFailedAckWithoutErrorStillPublishesDispatchFailedEvent() {
         AgentConversationDO conv = new AgentConversationDO();
         conv.setId(77L);
         conv.setTenantId(1L);
@@ -1153,6 +1172,148 @@ class AgentConversationServiceTest {
         svc.setEventPublisher(publisher);
 
         svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", null, "reply-md", null);
+
+        ArgumentCaptor<AgentConversationService.ConversationDispatchFailedEvent> event =
+                ArgumentCaptor.forClass(AgentConversationService.ConversationDispatchFailedEvent.class);
+        verify(publisher).publishEvent(event.capture());
+        assertNull(event.getValue().error());
+    }
+
+    @Test
+    void clarificationCanceledAckSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "CANCELED", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "CANCELED", null, "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void clarificationFailedAckPublishesDispatchFailedEvent() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(701L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        ArgumentCaptor<AgentConversationService.ConversationDispatchFailedEvent> event =
+                ArgumentCaptor.forClass(AgentConversationService.ConversationDispatchFailedEvent.class);
+        verify(publisher).publishEvent(event.capture());
+        assertEquals(1L, event.getValue().tenantId());
+        assertEquals(77L, event.getValue().conversationId());
+        assertEquals(10L, event.getValue().bizRefId());
+        assertEquals(701L, event.getValue().submittedUserId());
+        assertEquals("boom", event.getValue().error());
+    }
+
+    @Test
+    void clarificationSuccessfulAckSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "SUCCESS", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        verify(publisher, never()).publishEvent(any(AgentConversationService.ConversationDispatchFailedEvent.class));
+    }
+
+    @Test
+    void wecomFailedAckSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel("WECOM");
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        ConversationChannelSink sink = mock(ConversationChannelSink.class);
+        when(sinkRegistry.find("WECOM")).thenReturn(sink);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void failedAckRetryPublishesAgain() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        AgentConversationTurnDO first = processingInboundTurn(77L);
+        first.setSubmittedUserId(701L);
+        AgentConversationTurnDO second = processingInboundTurn(77L);
+        second.setSubmittedUserId(701L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(first, second);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1, 1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verify(publisher, times(2)).publishEvent(any(AgentConversationService.ConversationDispatchFailedEvent.class));
+    }
+
+    @Test
+    void lateFailedAckAfterTerminalTurnSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        AgentConversationTurnDO terminal = processingInboundTurn(77L);
+        terminal.setStatus("FAILED");
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(terminal);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
 
         verifyNoInteractions(publisher);
     }

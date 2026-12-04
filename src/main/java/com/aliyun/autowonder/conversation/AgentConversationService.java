@@ -788,6 +788,10 @@ public class AgentConversationService {
                 publishCanceledStatusEvent(tenantId, conversationId, turnId);
             } else {
                 publishAckTerminalStatusEvent(tenantId, conversationId, turnId, status);
+                if ("FAILED".equalsIgnoreCase(status)
+                        && WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())) {
+                    publishDispatchFailed(conv, inboundTurn, error);
+                }
             }
             PendingChannelReply channelReply = null;
             if (replyToChannel) {
