@@ -223,8 +223,9 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
     });
   }, []);
   const processing = conversation.data?.processingStatus === 'PROCESSING' || conversation.data?.processingStatus === 'QUEUED';
-  // 停止只撤当前 PROCESSING 轮次；QUEUED 时撤队头会误删排队消息。
+  // 只读成员与非 owner 不可操作；owner 未加载时不误判。
   const canOperateConversation = canWrite && conversation.data?.owner !== false;
+  // 停止只撤当前 PROCESSING 轮次；QUEUED 时撤队头会误删排队消息。
   const stoppable = canOperateConversation && conversation.data?.processingStatus === 'PROCESSING'
     && conversation.data?.cancelSupported === true && conversation.data?.processingTurnId != null;
   // 计数取最新详情快照，避免历史分页窗口变化导致数量漂移。
