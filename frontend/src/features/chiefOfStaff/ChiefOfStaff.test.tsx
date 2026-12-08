@@ -1177,7 +1177,7 @@ describe('Chief of Staff guided setup', () => {
     expect(await screen.findByText(/初始化请求已预填到输入框/)).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: '输入消息' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '停止回复' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '发送' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
   });
 
   it('prefills the initialization prompt and sends it with the reserved identity', async () => {
@@ -1522,5 +1522,96 @@ describe('Chief of Staff action plan timeline', () => {
   it('hides the pending notice for an archived conversation', async () => {
     await open({ archivedAt: '2026-01-01T00:00:00Z' }, [plan('5', 200, 'PENDING')]);
     expect(screen.queryByText(/条操作计划等待确认/)).not.toBeInTheDocument();
+  });
+});
+
+describe('Chief of Staff 运行中发送与排队可见', () => {
+  const inbound = (id: number, content: string, status: string): api.Conversation['turns'][number] =>
+    ({ id, direction: 'IN', content, status, error: null, gmtCreate: '' });
+  function activeConversation(
+    processingStatus: string,
+    processingTurnId: number | null,
+    turns: api.Conversation['turns'] = [inbound(200, 'Question', 'PROCESSING')],
+  ) {
+    return { ...conversation, cancelSupported: true, processingStatus, processingTurnId, turns } as api.Conversation;
+  }
+  async function openConversation(data: api.Conversation, visibleText: string) {
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValue(data);
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText(visibleText);
+    return user;
+  }
+
+  it('sends a follow-up while processing and renders it queued with the count', async () => {
+    const active = activeConversation('PROCESSING', 200);
+    const queued = { ...active, turns: [...active.turns, inbound(201, 'Follow-up', 'QUEUED')] } as api.Conversation;
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValueOnce(active).mockResolvedValue(queued);
+    const user = userEvent.setup(); mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText('Question');
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), 'Follow-up');
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+      100, 'Follow-up', expect.any(String), '/workitems/128'));
+    expect(await screen.findByText('排队中')).toBeInTheDocument();
+    expect(await screen.findByText('1 条排队中')).toBeInTheDocument();
+  });
+
+  it('counts queued inbound turns from the latest snapshot and hides at zero', async () => {
+    const queuedOnly = activeConversation('QUEUED', 201, [inbound(201, 'Queued one', 'QUEUED')]);
+    await openConversation(queuedOnly, 'Queued one');
+    expect(screen.getByText('排队中')).toBeInTheDocument();
+    expect(screen.getByText('1 条排队中')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
+    // 仅有排队轮次时不能出现「停止回复」，避免误撤队头。
+    expect(screen.queryByRole('button', { name: '停止回复' })).not.toBeInTheDocument();
+
+    const query = clients[0].getQueryCache().findAll().find(q => q.state.data === queuedOnly)!;
+    const queuedTurns = (count: number) => [
+      inbound(201, 'Queued one', 'QUEUED'),
+      inbound(202, 'Queued two', 'QUEUED'),
+      inbound(203, 'Queued three', 'QUEUED'),
+    ].slice(0, count);
+    act(() => clients[0].setQueryData(query.queryKey, { ...queuedOnly, turns: queuedTurns(2) }));
+    expect(await screen.findByText('2 条排队中')).toBeInTheDocument();
+    expect(screen.getAllByText('排队中')).toHaveLength(2);
+    act(() => clients[0].setQueryData(query.queryKey, { ...queuedOnly, turns: queuedTurns(3) }));
+    expect(await screen.findByText('3 条排队中')).toBeInTheDocument();
+    expect(screen.getAllByText('排队中')).toHaveLength(3);
+    // 队头开始执行后徽标与计数消失，消息本身仍只渲染一条。
+    act(() => clients[0].setQueryData(query.queryKey, {
+      ...queuedOnly, processingStatus: 'PROCESSING', turns: [inbound(201, 'Queued one', 'PROCESSING')],
+    }));
+    await waitFor(() => expect(screen.queryByText(/条排队中/)).not.toBeInTheDocument());
+    expect(screen.queryByText('排队中')).not.toBeInTheDocument();
+    expect(screen.getAllByText('Queued one')).toHaveLength(1);
+  });
+
+  it('shows send and stop together while processing and stops the current turn', async () => {
+    const active = activeConversation('PROCESSING', 200);
+    const user = await openConversation(active, 'Question');
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '停止回复' }));
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 200));
+  });
+
+  it('submits only once on a rapid double click', async () => {
+    const active = activeConversation('PROCESSING', 200);
+    let resolveSend: (() => void) | undefined;
+    vi.mocked(api.sendMessage).mockReturnValue(new Promise<void>(resolve => { resolveSend = resolve; }));
+    const user = await openConversation(active, 'Question');
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), 'Again');
+    const send = screen.getByRole('button', { name: '发送' });
+    fireEvent.click(send);
+    fireEvent.click(send);
+
+    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(1));
+    await act(async () => { resolveSend?.(); });
   });
 });

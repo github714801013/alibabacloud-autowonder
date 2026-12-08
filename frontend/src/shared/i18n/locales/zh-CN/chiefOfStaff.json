@@ -65,6 +65,8 @@
   "restore": "恢复会话",
   "archive": "归档",
   "processing": "正在分析或调用工具…",
+  "queued": "排队中",
+  "queuedCount_other": "{{count}} 条排队中",
   "stop": "停止回复",
   "actionPlan": "操作计划",
   "planPending": "等待确认",
