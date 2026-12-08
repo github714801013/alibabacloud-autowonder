@@ -1677,6 +1677,54 @@ describe('Chief of Staff 运行中发送与排队可见', () => {
     expect(screen.queryByText('引用内容')).not.toBeInTheDocument();
   });
 
+  it('backfills the full withdrawn content when the history snapshot is truncated', async () => {
+    server.use(http.get('/api/platform/conversations/100/turns/201/content', () => HttpResponse.json({
+      success: true, code: '0', message: '', traceId: null,
+      data: { content: '完整原文', segmentIndex: 0, nextCursor: null, hasMore: false },
+    })));
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      { ...inbound(201, '截断的预览', 'QUEUED'), contentHasMore: true },
+    ]);
+    const user = await openConversation(active, 'Question');
+
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+
+    const textbox = screen.getByRole('textbox', { name: '输入消息' });
+    await waitFor(() => expect(textbox).toHaveValue('完整原文'));
+  });
+
+  it('does not backfill the withdrawn content after switching conversations', async () => {
+    const first = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+    ]);
+    const second = {
+      ...conversation, id: 101, title: 'Second conversation',
+      turns: [inbound(300, 'Second question', 'COMPLETED')],
+    } as api.Conversation;
+    vi.mocked(api.getConversation).mockImplementation(async id => id === 100 ? first : second);
+    vi.mocked(api.listConversations).mockResolvedValue([second]);
+    let releaseCancel: (() => void) | undefined;
+    vi.mocked(api.cancelTurn).mockReturnValue(new Promise<void>(resolve => { releaseCancel = resolve; }));
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    const user = userEvent.setup(); mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText('Queued A');
+    const queuedSection = screen.getByText('Queued A').closest('section') as HTMLElement;
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 201));
+
+    await user.click(screen.getByRole('button', { name: '历史会话' }));
+    await user.click(await screen.findByRole('button', { name: 'Second conversation' }));
+    await screen.findByText('Second question');
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), 'new draft');
+
+    await act(async () => { releaseCancel?.(); });
+
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue('new draft'));
+  });
+
   it('keeps the queued message and shows a readable error when withdrawal fails', async () => {
     const active = activeConversation('PROCESSING', 200, [
       inbound(200, 'Question', 'PROCESSING'),
@@ -1718,6 +1766,7 @@ describe('Chief of Staff 运行中发送与排队可见', () => {
     await waitFor(() => expect(screen.getByText('1 条排队中')).toBeInTheDocument());
     expect(screen.queryByText('2 条排队中')).toBeNull();
     expect(screen.getAllByRole('button', { name: '撤回' })).toHaveLength(1);
+    expect(screen.getByText('已撤回')).toBeInTheDocument();
   });
 
   it('stops only the processing turn and leaves queued messages alone', async () => {

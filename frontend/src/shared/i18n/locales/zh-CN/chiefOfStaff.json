@@ -68,6 +68,7 @@
   "queued": "排队中",
   "queuedCount_other": "{{count}} 条排队中",
   "withdraw": "撤回",
+  "withdrawn": "已撤回",
   "withdrawFailed": "撤回失败，请重试",
   "stop": "停止回复",
   "actionPlan": "操作计划",

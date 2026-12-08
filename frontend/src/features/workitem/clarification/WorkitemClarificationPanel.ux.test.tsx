@@ -55,6 +55,7 @@ interface MockConversation {
     content: string;
     status: string;
     error?: string | null;
+    contentHasMore?: boolean;
     attachments?: Array<Record<string, unknown>> | null;
   }>;
 }
@@ -80,14 +81,15 @@ function conversationPayload(conv: MockConversation) {
       content: t.content,
       status: t.status,
       error: t.error ?? null,
+      contentHasMore: t.contentHasMore ?? false,
       attachments: t.attachments ?? null,
       gmtCreate: '2026-01-01T00:00:00',
     })),
   };
 }
 
-function mockConversation(conv: MockConversation) {
-  const payload = conversationPayload(conv);
+function mockConversation(conv: MockConversation | MockConversation[]) {
+  const payloads = (Array.isArray(conv) ? conv : [conv]).map(conversationPayload);
   server.use(
     http.get('/api/squads', () =>
       HttpResponse.json({
@@ -105,10 +107,13 @@ function mockConversation(conv: MockConversation) {
       }),
     ),
     http.get('/api/workitems/:workitemId/clarification-conversations', () =>
-      HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: [payload] }),
+      HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: payloads }),
     ),
-    http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', () =>
-      HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: payload }),
+    http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', ({ params }) =>
+      HttpResponse.json({
+        success: true, code: '0', message: '', traceId: null,
+        data: payloads.find((item) => String(item.id) === params.conversationId) ?? payloads[0],
+      }),
     ),
     http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId/events', () =>
       HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: [] }),
@@ -745,7 +750,7 @@ describe('WorkitemClarificationPanel 排队消息撤回（验收 4 / 验收 5）
     await waitFor(() => expect(screen.getByTestId('clarification-queued-count')).toHaveTextContent('1 条排队中'));
     expect(within(turnContainer(9)).getByText('排队中')).toBeInTheDocument();
     expect(within(turnContainer(8)).queryByRole('button', { name: /撤\s*回/ })).toBeNull();
-    expect(within(turnContainer(8)).getByText('已终止')).toBeInTheDocument();
+    expect(within(turnContainer(8)).getByText('已撤回')).toBeInTheDocument();
   });
 
   it('撤回失败时提示可读错误，草稿与消息状态保持不变', async () => {
@@ -769,6 +774,67 @@ describe('WorkitemClarificationPanel 排队消息撤回（验收 4 / 验收 5）
     expect(screen.getByPlaceholderText('输入消息...')).toHaveValue('正在写的草稿');
     expect(within(turnContainer(8)).getByText('排队中')).toBeInTheDocument();
     expect(within(turnContainer(8)).getByRole('button', { name: /撤\s*回/ })).toBeEnabled();
+  });
+
+  it('历史快照被截断时撤回回填完整原文', async () => {
+    useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+    server.use(
+      http.post(CANCEL_PATH, () => okJson(null)),
+      http.get(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns/:turnId/content',
+        () => okJson({ content: '完整原文', segmentIndex: 0, nextCursor: null, hasMore: false }),
+      ),
+    );
+    await renderPanelWithConversation({
+      processingStatus: 'PROCESSING',
+      processingTurnId: 7,
+      cancelSupported: true,
+      turns: [
+        { id: 1, direction: 'IN', content: '帮我澄清需求', status: 'SUCCESS' },
+        { id: 7, direction: 'IN', content: '正在处理的追问', status: 'PROCESSING' },
+        { id: 8, direction: 'IN', content: '截断的预览', status: 'QUEUED', contentHasMore: true },
+      ],
+    });
+    await screen.findByText('帮我澄清需求');
+
+    fireEvent.click(within(turnContainer(8)).getByRole('button', { name: /撤\s*回/ }));
+
+    await waitFor(() => expect(screen.getByPlaceholderText('输入消息...')).toHaveValue('完整原文'));
+  });
+
+  it('撤回响应在切换会话后返回时不回填新会话', async () => {
+    useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+    let releaseCancel: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    server.use(http.post(CANCEL_PATH, async () => { await gate; return okJson(null); }));
+    writeClarificationPrefill('100', { squadId: 9, agentId: 42 });
+    mockConversation([
+      {
+        processingStatus: 'PROCESSING',
+        processingTurnId: 7,
+        cancelSupported: true,
+        turns: queuedTurns(),
+      },
+      { id: 2, turns: [{ id: 20, direction: 'IN', content: '会话二的消息', status: 'SUCCESS' }] },
+    ]);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <WorkitemClarificationPanel workitemId="100" />
+      </QueryClientProvider>,
+    );
+    await screen.findByText('排队消息A');
+    fireEvent.click(within(turnContainer(8)).getByRole('button', { name: /撤\s*回/ }));
+
+    const select = screen.getByTestId('clarification-conversation-select');
+    fireEvent.mouseDown(within(select).getByRole('combobox'));
+    fireEvent.click(await screen.findByText('会话 #2'));
+    await screen.findByText('会话二的消息');
+    await typeComposer('新会话草稿');
+
+    await act(async () => { releaseCancel?.(); await gate; });
+
+    await waitFor(() => expect(screen.getByPlaceholderText('输入消息...')).toHaveValue('新会话草稿'));
   });
 
   it('终止响应只取消当前 PROCESSING 轮次，排队消息与撤回入口保留', async () => {

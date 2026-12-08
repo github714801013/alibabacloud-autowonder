@@ -17,7 +17,7 @@ import { Button, message, Select, Tag, Typography } from 'antd';
 import {
   StopOutlined, PaperClipOutlined, ReloadOutlined,
 } from '@ant-design/icons';
-import { AutoConversationTurnContent, ConversationTurnCopyButton } from '@/shared/ui/AutoConversationTurnContent';
+import { AutoConversationTurnContent, ConversationTurnCopyButton, readConversationTurnText } from '@/shared/ui/AutoConversationTurnContent';
 import { useConversationTurnHistory } from '@/shared/ui/useConversationTurnHistory';
 import { AwStrokeIcon } from '@/shared/ui/AwStrokeIcon';
 import { composeQuotedContent } from '@/shared/ui/quote-block';
@@ -1405,7 +1405,7 @@ export function WorkitemClarificationPanel({
           return next;
         });
       });
-  }, [inputValue, quote, removeQuote, restoreQuote, conversationId, submitMutation,
+  }, [inputValue, quote, removeQuote, restoreQuote, conversationId, canWrite, submitMutation,
     isSubmittingCurrentConversation,
     isConversationLoading, conversationHistoryFailed, agentRestorePending,
     clearPendingAttachments, t, turnHistory.returnLatest, cancelAutoSend]);
@@ -1465,20 +1465,31 @@ export function WorkitemClarificationPanel({
   const [withdrawingTurnId, setWithdrawingTurnId] = useState<number | null>(null);
   const handleWithdrawQueuedTurn = useCallback((turn: ClarificationTurn) => {
     if (!conversationId || withdrawingTurnId != null || cancelMutation.isPending) return;
+    const submittedConversationId = conversationId;
     setWithdrawingTurnId(turn.id);
     cancelMutation.mutate(turn.id, {
-      onSuccess: () => {
+      onSuccess: async () => {
+        // 切换会话后不得把旧会话的撤回结果回填到新会话。
+        if (conversationIdRef.current !== submittedConversationId) return;
+        // 历史快照超长会截断；撤回要回填完整原文，按轮次内容接口补齐。
+        const content = turn.contentHasMore
+          ? await readConversationTurnText(`/api/workitems/${workitemId}/clarification-conversations/${submittedConversationId}`,
+            submittedConversationId, turn.id, new AbortController().signal).catch(() => turn.content ?? '')
+          : turn.content ?? '';
+        if (conversationIdRef.current !== submittedConversationId) return;
         // 先移除活动引用卡再回填：发出去的正文可能自带引用块，避免重发时叠加两份引用。
         removeQuote();
-        setInputValue(turn.content ?? '');
+        setInputValue(content);
         composerRef.current?.focus();
       },
       onError: () => {
-        message.error(i18n.t('workitem:clarification.withdrawFailed'));
+        if (conversationIdRef.current === submittedConversationId) {
+          message.error(i18n.t('workitem:clarification.withdrawFailed'));
+        }
       },
       onSettled: () => setWithdrawingTurnId(null),
     });
-  }, [conversationId, withdrawingTurnId, cancelMutation, removeQuote]);
+  }, [conversationId, withdrawingTurnId, cancelMutation, removeQuote, workitemId]);
 
   const handleRetryTurn = useCallback((turnId: number) => {
     if (!conversationId || retryMutation.isPending) return;
@@ -2222,8 +2233,8 @@ export function WorkitemClarificationPanel({
                 />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {/* 停止只取消当前 PROCESSING 轮次；QUEUED 时不能误撤队头（C1）；只读成员不可操作。 */}
-                {canWrite && isProcessing && cancelSupported && convData?.processingTurnId != null ? (
+                {/* 停止只取消当前 PROCESSING 轮次；QUEUED 时不能误撤队头（C1）；流已终态时详情滞后不得重现停止；只读成员不可操作。 */}
+                {canWrite && isProcessing && !streamedTurnTerminated && cancelSupported && convData?.processingTurnId != null ? (
                   <Button
                     size="small"
                     className="aw-cl-send"
@@ -2308,10 +2319,12 @@ function TurnBubble({
   const isUser = turn.direction === 'IN' || turn.direction === 'INBOUND';
   const hasContent = !!turn.content && turn.content.trim().length > 0;
 
-  // 用户侧排队轮次带「排队中」徽标；其余状态沿用既有映射。
+  // 用户侧排队轮次带「排队中」徽标；撤回取消的用户轮次带「已撤回」，其余状态沿用既有映射。
   const statusTag = isUser && turn.status === 'QUEUED'
     ? <Tag>{t('clarification.queuedBadge')}</Tag>
-    : turn.status === 'CANCELED' ? <Tag>{t('clarification.stopped')}</Tag> : null;
+    : turn.status === 'CANCELED'
+      ? <Tag>{t(isUser ? 'clarification.withdrawn' : 'clarification.stopped')}</Tag>
+      : null;
 
   const ownedContent = conversationNotice(turn.display?.content, 'content', t);
   const ownedError = conversationNotice(turn.display?.error, 'error', t);

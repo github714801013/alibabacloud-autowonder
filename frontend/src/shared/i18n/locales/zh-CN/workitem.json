@@ -1295,6 +1295,7 @@
     "queuedCount_other": "{{count}} 条排队中",
     "readOnlyHint": "当前工作空间为只读，无法发送消息",
     "withdraw": "撤回",
+    "withdrawn": "已撤回",
     "withdrawFailed": "撤回失败，请重试",
     "copyMyMessage": "复制我的消息",
     "copyReply": "复制回复",

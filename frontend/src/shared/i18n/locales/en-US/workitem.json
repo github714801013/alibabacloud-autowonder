@@ -1331,6 +1331,7 @@
     "queuedCount_other": "{{count}} messages queued",
     "readOnlyHint": "This workspace is read-only. You cannot send messages.",
     "withdraw": "Withdraw",
+    "withdrawn": "Withdrawn",
     "withdrawFailed": "Could not withdraw the message. Please try again.",
     "copyMyMessage": "Copy my message",
     "copyReply": "Copy reply",

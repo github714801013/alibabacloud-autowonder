@@ -14,7 +14,7 @@ import { appendQuestionContext } from '@/features/workitem/clarification/continu
 import { useAuthStore } from '@/shared/auth/store';
 import { useRealtime } from '@/shared/realtime/useRealtime';
 import { useLocale } from '@/shared/i18n/LocaleProvider';
-import { AutoConversationTurnContent, ConversationTurnCopyButton } from '@/shared/ui/AutoConversationTurnContent';
+import { AutoConversationTurnContent, ConversationTurnCopyButton, readConversationTurnText } from '@/shared/ui/AutoConversationTurnContent';
 import { useConversationTurnHistory } from '@/shared/ui/useConversationTurnHistory';
 import { composeQuotedContent } from '@/shared/ui/quote-block';
 import { QuoteCard, QuotePill, useTextQuote } from '@/shared/ui/TextQuote';
@@ -51,6 +51,7 @@ import './chiefOfStaff.css';
 interface Preference { conversationId: number | null; x: number; y: number; width: number; height: number; docked: boolean; expanded: boolean; }
 const INBOUND = 'IN';
 const QUEUED = 'QUEUED';
+const CANCELED = 'CANCELED';
 const PENDING = 'PENDING';
 const pageKeys = {
   workitems: 'pages.workitems', agents: 'pages.agents', sdlcs: 'pages.sdlcs', repos: 'pages.repos',
@@ -529,15 +530,26 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
     onError: (error: Error) => { void message.error(error.message); } });
   // 撤回排队轮次：文本（含已序列化的引用块）原样回填，附件不恢复。
   const withdraw = useMutation({
-    mutationFn: (turn: { id: number; content: string }) => api.cancelTurn(prefs.conversationId!, turn.id),
-    onSuccess: (_result, turn) => {
+    mutationFn: (turn: { conversationId: number; id: number; content: string; contentHasMore?: boolean }) =>
+      api.cancelTurn(turn.conversationId, turn.id),
+    onSuccess: async (_result, turn) => {
+      refresh();
+      // 切换会话后不得把旧会话的撤回结果回填到新会话。
+      if (currentConversationId.current !== turn.conversationId) return;
+      // 历史快照超长会截断；撤回要回填完整原文，按轮次内容接口补齐。
+      const content = turn.contentHasMore
+        ? await readConversationTurnText(`/api/platform/conversations/${turn.conversationId}`,
+          turn.conversationId, turn.id, new AbortController().signal).catch(() => turn.content)
+        : turn.content;
+      if (currentConversationId.current !== turn.conversationId) return;
       // 先清活动引用卡，避免回填文本里的序列化引用与旧引用叠加成两份。
       removeQuote();
-      setDraft(turn.content);
+      setDraft(content);
       inputRef.current?.focus();
-      refresh();
     },
-    onError: () => { void message.error(t('withdrawFailed')); },
+    onError: (_error, turn) => {
+      if (currentConversationId.current === turn.conversationId) void message.error(t('withdrawFailed'));
+    },
   });
   const submit = useMutation({ mutationFn: async (preset: string | void) => {
     const text = preset ?? draft;
@@ -835,7 +847,8 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
             <div className="aw-chief-message-heading" data-quote-ignore>
               {turn.direction !== INBOUND && <div className="aw-chief-secondary">{t('name')}</div>}
               {turn.direction === INBOUND && turn.status === QUEUED && <Tag>{t('queued')}</Tag>}
-              <div className="aw-chief-message-actions">{turn.direction === INBOUND && turn.status === QUEUED && canOperateConversation && <Button type="text" size="small" disabled={withdraw.isPending} loading={withdraw.isPending && withdraw.variables?.id === turn.id} onClick={() => withdraw.mutate({ id: turn.id, content: turn.content })}>{t('withdraw')}</Button>}{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
+              {turn.direction === INBOUND && turn.status === CANCELED && <Tag>{t('withdrawn')}</Tag>}
+              <div className="aw-chief-message-actions">{turn.direction === INBOUND && turn.status === QUEUED && canOperateConversation && <Button type="text" size="small" disabled={withdraw.isPending} loading={withdraw.isPending && withdraw.variables?.id === turn.id} onClick={() => withdraw.mutate({ conversationId: prefs.conversationId!, id: turn.id, content: turn.content, contentHasMore: turn.contentHasMore })}>{t('withdraw')}</Button>}{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
             </div>
             {turn.direction === INBOUND ? <><AutoConversationTurnContent base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} enabled={open} /><div data-quote-ignore><ChiefTurnEvents key={`${prefs.conversationId}:${turn.id}`} onContentChange={followContent} onSettledQuestions={recordSettledQuestions} onExpiredQuestions={recordExpiredQuestions} scope={scopedKey} conversationId={prefs.conversationId!} turnId={turn.id} processing={processing && turn.id === conversation.data?.processingTurnId}
                 questionHistory={conversation.data?.questionHistory ?? conversation.data?.answerDeliveries}
