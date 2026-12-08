@@ -159,6 +159,7 @@ describe('ChiefOfStaff 会话重试', () => {
 
     await waitFor(() => {
       expect(screen.queryByText('conversation actor capabilities unavailable')).toBeNull();
+      expect(screen.queryByRole('button', { name: /重试/ })).toBeNull();
     });
   });
 
