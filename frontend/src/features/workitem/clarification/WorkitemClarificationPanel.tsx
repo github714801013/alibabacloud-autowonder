@@ -1460,6 +1460,25 @@ export function WorkitemClarificationPanel({
     });
   }, [conversationId, convData?.processingTurnId, cancelMutation]);
 
+  // 撤回排队消息：只取消该轮，成功后把原文回填输入框并聚焦；附件不随撤回恢复。
+  const [withdrawingTurnId, setWithdrawingTurnId] = useState<number | null>(null);
+  const handleWithdrawQueuedTurn = useCallback((turn: ClarificationTurn) => {
+    if (!conversationId || withdrawingTurnId != null || cancelMutation.isPending) return;
+    setWithdrawingTurnId(turn.id);
+    cancelMutation.mutate(turn.id, {
+      onSuccess: () => {
+        // 先移除活动引用卡再回填：发出去的正文可能自带引用块，避免重发时叠加两份引用。
+        removeQuote();
+        setInputValue(turn.content ?? '');
+        composerRef.current?.focus();
+      },
+      onError: () => {
+        message.error(i18n.t('workitem:clarification.withdrawFailed'));
+      },
+      onSettled: () => setWithdrawingTurnId(null),
+    });
+  }, [conversationId, withdrawingTurnId, cancelMutation, removeQuote]);
+
   const handleRetryTurn = useCallback((turnId: number) => {
     if (!conversationId || retryMutation.isPending) return;
     retryMutation.mutate(turnId, {
@@ -1877,6 +1896,11 @@ export function WorkitemClarificationPanel({
                       loading: retryMutation.isPending,
                       onRetry: () => handleRetryTurn(turn.id),
                     } : undefined}
+                    withdraw={(turn.direction === 'IN' || turn.direction === 'INBOUND')
+                      && (turn.status ?? '').toUpperCase() === 'QUEUED' ? {
+                        loading: withdrawingTurnId === turn.id,
+                        onWithdraw: () => handleWithdrawQueuedTurn(turn),
+                      } : undefined}
                     detailToggle={
                       <OutboundTurnDetailToggle
                         workitemId={workitemId}
@@ -2259,7 +2283,7 @@ function OutboundTurnDetailToggle({ workitemId, conversationId, turns, index, co
 }
 
 function TurnBubble({
-  turn, agentName, detailToggle, workitemId, conversationId, artifacts, onArtifactClick, retry,
+  turn, agentName, detailToggle, workitemId, conversationId, artifacts, onArtifactClick, retry, withdraw,
 }: {
   turn: ClarificationTurn;
   agentName?: string;
@@ -2269,6 +2293,7 @@ function TurnBubble({
   artifacts: Artifact[];
   onArtifactClick: (artifact: Artifact) => void;
   retry?: { loading: boolean; onRetry: () => void };
+  withdraw?: { loading: boolean; onWithdraw: () => void };
 }) {
   const { t } = useTranslation('workitem');
   const isUser = turn.direction === 'IN' || turn.direction === 'INBOUND';
@@ -2318,6 +2343,18 @@ function TurnBubble({
           {/* 纯附件消息没有文字内容：附件块就是整条消息，不渲染空 Markdown。 */}
           {hasContent ? <AutoConversationTurnContent base={`/api/workitems/${workitemId}/clarification-conversations/${conversationId}`} conversationId={conversationId!} turn={turn} className="aw-clarify-md" /> : null}
           {errorText}
+          {/* 撤回只对仍在排队的用户消息提供；成功后原文回填输入框。 */}
+          {withdraw ? (
+            <Button
+              size="small"
+              loading={withdraw.loading}
+              disabled={withdraw.loading}
+              onClick={withdraw.onWithdraw}
+              style={{ marginTop: 8 }}
+            >
+              {t('clarification.withdraw')}
+            </Button>
+          ) : null}
           {/* 投递失败的原地重试：复用原轮次，只给最新一条失败入站消息。 */}
           {retry ? (
             <Button

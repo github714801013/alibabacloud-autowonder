@@ -1329,6 +1329,8 @@
     "queuedBadge": "Queued",
     "queuedCount_one": "{{count}} message queued",
     "queuedCount_other": "{{count}} messages queued",
+    "withdraw": "Withdraw",
+    "withdrawFailed": "Could not withdraw the message. Please try again.",
     "copyMyMessage": "Copy my message",
     "copyReply": "Copy reply",
     "noResponse": "(No content returned)",

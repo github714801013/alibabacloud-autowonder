@@ -350,6 +350,65 @@ describe('WorkitemClarificationPanel ACP 交互接线', () => {
     await waitFor(() => expect(replyBody).toEqual({ action: 'decline', content: null }));
   });
 
+  // 验收 6：跳过只结算答题卡；卡片关闭后输入行恢复，Agent 仍处理时可继续发送并排队。
+  // 详情回声可能仍带旧 pending 卡片，已结算的 requestId 不得重新出卡。
+  it('跳过后输入行恢复，处理中可发送排队消息且不重复出卡', async () => {
+    const card = {
+      requestId: 'req-1', turnId: 3, mode: 'form', message: '选一个',
+      requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '',
+    };
+    const processingTurns = [{ id: 3, direction: 'INBOUND', content: '请给方案', status: 'PROCESSING' }];
+    let submitted: { content?: string } | null = null;
+    await renderPanel({
+      acpInteractionSupported: true,
+      processingStatus: 'PROCESSING',
+      processingTurnId: 3,
+      pendingElicitations: [card],
+      turns: processingTurns,
+    });
+    server.use(
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply',
+        () => ok(null),
+      ),
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+        async ({ request }) => {
+          submitted = await request.json() as { content?: string } | null;
+          return ok(null);
+        },
+      ),
+      http.get(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId',
+        () => ok(payloadOf({
+          acpInteractionSupported: true,
+          processingStatus: 'PROCESSING',
+          processingTurnId: 3,
+          // 回声延迟：详情仍带回旧 pending 卡片，但本端已结算，不能再出卡。
+          pendingElicitations: [card],
+          turns: [
+            ...processingTurns,
+            { id: 8, direction: 'IN', content: '跳过后继续', status: 'QUEUED' },
+          ],
+        })),
+      ),
+    );
+
+    fireEvent.click(await screen.findByTestId('elicitation-skip-req-1'));
+
+    // 卡片关闭后输入行恢复，处理中仍可发送。
+    await screen.findByPlaceholderText('输入消息...');
+    await typeComposer('跳过后继续');
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+
+    await waitFor(() => expect(submitted).toMatchObject({ content: '跳过后继续' }));
+    await waitFor(() => expect(screen.getByTestId('clarification-queued-count'))
+      .toHaveTextContent('1 条排队中'));
+    expect(screen.getByText('排队中')).toBeInTheDocument();
+    expect(screen.queryByTestId('elicitation-wizard-req-1')).toBeNull();
+    expect(screen.queryByTestId('elicitation-skip-req-1')).toBeNull();
+  });
+
   it('reports a transient reply failure and leaves the card answerable', async () => {
     await renderPanel({
       acpInteractionSupported: true,

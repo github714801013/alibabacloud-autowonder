@@ -1293,6 +1293,8 @@
     "stopped": "已终止",
     "queuedBadge": "排队中",
     "queuedCount_other": "{{count}} 条排队中",
+    "withdraw": "撤回",
+    "withdrawFailed": "撤回失败，请重试",
     "copyMyMessage": "复制我的消息",
     "copyReply": "复制回复",
     "noResponse": "（未返回内容）",
