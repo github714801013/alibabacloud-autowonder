@@ -1291,6 +1291,8 @@
     "sendMessage": "发送消息",
     "send": "发送",
     "stopped": "已终止",
+    "queuedBadge": "排队中",
+    "queuedCount_other": "{{count}} 条排队中",
     "copyMyMessage": "复制我的消息",
     "copyReply": "复制回复",
     "noResponse": "（未返回内容）",

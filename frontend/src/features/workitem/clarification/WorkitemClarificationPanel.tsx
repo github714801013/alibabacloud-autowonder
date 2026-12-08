@@ -645,8 +645,9 @@ export function WorkitemClarificationPanel({
   const { t: sharedT } = useTranslation('shared');
   const historyLatestLabel = sharedT('conversationContent.latest');
 
-  // 输入行整体禁用口径：发送门禁、附件选择/上传/移除共用，避免某一入口在回复中仍可用。
-  const composerDisabled = isSubmittingCurrentConversation || isCreatingConversation || isReplying
+  // 输入行整体禁用口径：发送门禁、附件选择/上传/移除共用。
+  // PROCESSING/QUEUED 不再禁用输入：运行中发送的消息由服务端排入 FIFO 队列。
+  const composerDisabled = isSubmittingCurrentConversation || isCreatingConversation
     || isConversationLoading || conversationHistoryFailed || agentRestorePending;
   const { quote, truncated, pill, acceptPill, removeQuote, restoreQuote } = useTextQuote({
     containerRef: scrollRef,
@@ -656,14 +657,16 @@ export function WorkitemClarificationPanel({
   });
   // 只给最新一条失败的用户消息提供重试；会话仍在处理/排队时不显示。
   const retryableTurnId = useMemo(() => {
-    if (!canWrite || composerDisabled) return null;
+    // composerDisabled 已不再包含 isReplying，这里显式按会话状态兜底：
+    // 详情快照可能还没带回活跃轮次，不能只看 turns 判断。
+    if (!canWrite || composerDisabled || isReplying) return null;
     const latestInbound = [...turns].reverse()
       .find((turn) => !isOutboundTurnDirection(turn.direction));
     if (!latestInbound || (latestInbound.status ?? '').toUpperCase() !== 'FAILED') return null;
     const hasActiveInbound = turns.some((turn) => !isOutboundTurnDirection(turn.direction)
       && isClarificationReplyingStatus((turn.status ?? '').toUpperCase()));
     return hasActiveInbound ? null : latestInbound.id;
-  }, [canWrite, composerDisabled, turns]);
+  }, [canWrite, composerDisabled, isReplying, turns]);
   const [retryingInboundId, setRetryingInboundId] = useState<number | null>(null);
   const hiddenFailedOutboundIds = useMemo(
     () => hiddenFailedOutboundTurnIds(turns, retryingInboundId),
@@ -673,6 +676,13 @@ export function WorkitemClarificationPanel({
   // 上传中或上传失败的附件都不能随消息发送：宁可拦住，也不让消息静默丢附件。
   const hasBlockingAttachments = pendingAttachments.some((item) => !item.attachment);
   const canSendMessage = inputValue.trim().length > 0 || readyAttachments.length > 0 || quote != null;
+  // 排队计数取最新详情快照，不用可翻页的历史窗口，避免翻页/窗口变化时计数漂移。
+  const queuedTurnCount = useMemo(
+    () => (convData?.turns ?? []).filter(
+      (turn) => turn.direction === 'IN' && (turn.status ?? '').toUpperCase() === 'QUEUED',
+    ).length,
+    [convData?.turns],
+  );
 
   const addPendingFiles = useCallback((files: File[], info?: { containsDirectory?: boolean }) => {
     if (info?.containsDirectory) {
@@ -834,12 +844,14 @@ export function WorkitemClarificationPanel({
   const showReplyingIndicator = !!conversationId
     && !streamedTurnTerminated
     && (isSubmittingCurrentConversation || isReplying);
-  // 流已终态但详情仍在途：底栏挂「同步中 + 重试」，避免用户对着空回复干等。
-  const streamTerminalAwaitingDetail = !!conversationId && streamedTurnTerminated && isReplying;
+  // 流已终态但详情仍在途：输入仍不可用时底栏挂「同步中 + 重试」；
+  // 处理中/排队中已允许继续发送，此时不再提示「输入暂不可用」。
+  const streamTerminalAwaitingDetail = !!conversationId && streamedTurnTerminated
+    && isReplying && composerDisabled;
 
   // 流已给出本轮终态、详情却还停在 PROCESSING/QUEUED：静默自动补齐详情（事件触发的
-  // 失效与 3s 轮询会收敛），不额外占用消息区。不在此开放发送：服务端尚未结算就解除
-  // 并发门禁会造成重复提交（工单 55851）。
+  // 失效与 3s 轮询会收敛），不额外占用消息区。处理中/排队中允许继续发送，
+  // 服务端按 FIFO 入队，不再依赖本地并发门禁。
 
   const queryClient = useQueryClient();
   const previousProcessingStatusRef = useRef<string | null>(null);
@@ -1345,11 +1357,11 @@ export function WorkitemClarificationPanel({
       return;
     }
     if (!content && attachmentIds.length === 0) return;
-    // R2: 回复期间禁止发送；历史加载失败/恢复身份未落定时禁止发送：
-    // 前者不能在未知历史上凭空对话（缺陷一），后者会话归属还没校验完就发消息
-    // 可能把消息发进错误数字人的会话（缺陷二）。
+    // 历史加载失败/恢复身份未落定时禁止发送：前者不能在未知历史上凭空对话（缺陷一），
+    // 后者会话归属还没校验完就发消息可能把消息发进错误数字人的会话（缺陷二）。
+    // 回复进行中允许发送，服务端按 FIFO 入队。
     // 提交中只拦当前会话自己的在飞请求：旧会话的 POST 不应阻塞新会话（工单 55851）。
-    if (!submittedConversationId || isSubmittingCurrentConversation || isReplying
+    if (!submittedConversationId || isSubmittingCurrentConversation
       || isConversationLoading || conversationHistoryFailed || agentRestorePending) return;
     // 同一次草稿的失败重试复用 clientMessageId：服务端据此去重，超时重发不会产生两条消息。
     const signature = `${content}\u0000${attachmentIds.join(',')}`;
@@ -1393,7 +1405,7 @@ export function WorkitemClarificationPanel({
         });
       });
   }, [inputValue, quote, removeQuote, restoreQuote, conversationId, submitMutation,
-    isSubmittingCurrentConversation, isReplying,
+    isSubmittingCurrentConversation,
     isConversationLoading, conversationHistoryFailed, agentRestorePending,
     clearPendingAttachments, t, turnHistory.returnLatest, cancelAutoSend]);
 
@@ -1884,9 +1896,9 @@ export function WorkitemClarificationPanel({
                     onSettledQuestions={recordHistoricalQuestions}
                     refreshKey={[...(convData?.pendingElicitations ?? []), ...(convData?.answerDeliveries ?? [])].filter(card => card.turnId === turn.id).map(card => `${card.requestId}:${card.status}`).join('|')}
                     deliveryStatuses={convData?.answerDeliveries}
-                    canContinue={canWrite && !composerDisabled && !displayedElicitation}
+                    canContinue={canWrite && !composerDisabled && !isReplying && !displayedElicitation}
                     onContinue={entry => {
-                      if (!canWrite || composerDisabled || displayedElicitation) return;
+                      if (!canWrite || composerDisabled || isReplying || displayedElicitation) return;
                       // 超时/取消/跳过的题保留表单，走本地向导按文本补答；其余按官方拼回输入区。
                       if (entry.status === 'EXPIRED' || entry.status === 'CANCELED' || entry.status === 'DECLINED'
                         || entry.action === 'cancel' || entry.action === 'decline') setHistoryQuestion(entry);
@@ -1999,6 +2011,11 @@ export function WorkitemClarificationPanel({
           />
         ) : (
         <div className="aw-cl-foot" style={immersiveEnabled && composerHidden ? { display: 'none' } : undefined}>
+          {queuedTurnCount > 0 && (
+            <div data-testid="clarification-queued-count" role="status" aria-live="polite">
+              {t('clarification.queuedCount', { count: queuedTurnCount })}
+            </div>
+          )}
           {streamTerminalAwaitingDetail && (
             <div
               data-testid="clarification-settling-notice"
@@ -2171,18 +2188,20 @@ export function WorkitemClarificationPanel({
                   data-testid="clarification-send-mode-select"
                 />
               </div>
-              {showReplyingIndicator && cancelSupported && convData?.processingTurnId != null ? (
-                <Button
-                  size="small"
-                  className="aw-cl-send"
-                  danger
-                  icon={<StopOutlined />}
-                  onClick={handleCancelReply}
-                  loading={cancelMutation.isPending}
-                >
-                  {t('clarification.stopResponse')}
-                </Button>
-              ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {/* 停止只取消当前 PROCESSING 轮次；QUEUED 时不能误撤队头（C1）。 */}
+                {isProcessing && cancelSupported && convData?.processingTurnId != null ? (
+                  <Button
+                    size="small"
+                    className="aw-cl-send"
+                    danger
+                    icon={<StopOutlined />}
+                    onClick={handleCancelReply}
+                    loading={cancelMutation.isPending}
+                  >
+                    {t('clarification.stopResponse')}
+                  </Button>
+                ) : null}
                 <Button
                   size="small"
                   className="aw-cl-send"
@@ -2195,7 +2214,7 @@ export function WorkitemClarificationPanel({
                 >
                   {t('clarification.send')}
                 </Button>
-              )}
+              </div>
             </div>
             </div>
           </div>
@@ -2255,7 +2274,10 @@ function TurnBubble({
   const isUser = turn.direction === 'IN' || turn.direction === 'INBOUND';
   const hasContent = !!turn.content && turn.content.trim().length > 0;
 
-  const statusTag = turn.status === 'CANCELED' ? <Tag>{t('clarification.stopped')}</Tag> : null;
+  // 用户侧排队轮次带「排队中」徽标；其余状态沿用既有映射。
+  const statusTag = isUser && turn.status === 'QUEUED'
+    ? <Tag>{t('clarification.queuedBadge')}</Tag>
+    : turn.status === 'CANCELED' ? <Tag>{t('clarification.stopped')}</Tag> : null;
 
   const ownedContent = conversationNotice(turn.display?.content, 'content', t);
   const ownedError = conversationNotice(turn.display?.error, 'error', t);

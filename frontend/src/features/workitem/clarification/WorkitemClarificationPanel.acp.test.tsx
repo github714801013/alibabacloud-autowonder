@@ -1040,13 +1040,13 @@ describe('WorkitemClarificationPanel 卡片异常结束与输入恢复（工单 
     emit(2, 'text', { type: 'text', content: '既然问题卡片被取消，我用文字汇总' });
     emit(3, 'status', { type: 'status', status: 'completed' });
 
-    // 卡片撤下、回复指示隐藏；正常同步静默进行，详情未结算时仍禁用输入。
+    // 卡片撤下、回复指示隐藏；正常同步静默进行，详情未结算时输入仍可继续追加。
     await waitFor(() =>
       expect(screen.queryByTestId('elicitation-wizard-req-canceled')).toBeNull());
     await waitFor(() =>
       expect(screen.queryByTestId('clarification-replying-indicator')).toBeNull());
     expect(screen.queryByTestId('clarification-settling-notice')).toBeNull();
-    expect(screen.getByPlaceholderText('输入消息...')).toBeDisabled();
+    expect(screen.getByPlaceholderText('输入消息...')).toBeEnabled();
 
     // 后端结算：提示消失、输入可用（无需退出澄清再进入）
     mockPanel({
