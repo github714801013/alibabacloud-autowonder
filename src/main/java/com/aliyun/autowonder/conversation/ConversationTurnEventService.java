@@ -37,6 +37,7 @@ public class ConversationTurnEventService {
     private ConversationElicitationService conversationElicitationService;
     private ConversationEventDisplayPreparationService displayPreparationService;
 
+    @Autowired
     public ConversationTurnEventService(AgentConversationTurnEventDao eventDao,
             AgentConversationDao convDao, AgentConversationTurnDao turnDao) {
         this(eventDao, convDao, turnDao, Ticker.systemTicker());

@@ -11,6 +11,7 @@ import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,6 +38,14 @@ class ConversationTurnEventServiceTest {
         service = new ConversationTurnEventService(eventDao, convDao, turnDao);
         service.setBrowserEventPublisher(publisher);
         service.setConversationElicitationService(elicitationService);
+    }
+
+    // 多构造器时 Spring 仅在显式标注 @Autowired 的生产构造器上注入，缺失会导致启动期无参构造失败。
+    @Test
+    void productionConstructorIsAutowiredForSpring() throws Exception {
+        assertNotNull(ConversationTurnEventService.class.getDeclaredConstructor(
+                AgentConversationTurnEventDao.class, AgentConversationDao.class,
+                AgentConversationTurnDao.class).getAnnotation(Autowired.class));
     }
 
     @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
