@@ -153,6 +153,11 @@ function emit(eventSeq: number, eventType: string, payload: unknown, turnId = 3)
   });
 }
 
+// 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+beforeEach(() => {
+  useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+});
+
 describe('WorkitemClarificationPanel ACP 交互接线', () => {
   beforeEach(() => {
     detailCalls = 0;
@@ -1274,7 +1279,7 @@ describe('durable clarification history', () => {
     fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
     fireEvent.click(screen.getByTestId('elicitation-submit-q-5-0'));
     await waitFor(() => expect(sends).toBe(1));
-    expect(sentContent).toBe('首选技术栈：Next.js 全栈');
+    expect(sentContent).toBe('Q1 首选技术栈：Next.js 全栈');
     expect(replies).toBe(0);
     expect((screen.getByPlaceholderText('输入消息...') as HTMLTextAreaElement).value).toBe('Keep my draft');
   });
@@ -1300,7 +1305,7 @@ describe('durable clarification history', () => {
     fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
     fireEvent.click(screen.getByTestId('elicitation-submit-q-7-0'));
     await waitFor(() => expect(sends).toBe(1));
-    expect(sentContent).toBe('首选技术栈：Next.js 全栈');
+    expect(sentContent).toBe('Q1 首选技术栈：Next.js 全栈');
     expect(replies).toBe(0);
   });
   it('opens a user-declined question in the composer editor and replies as text', async () => {
@@ -1325,7 +1330,7 @@ describe('durable clarification history', () => {
     fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
     fireEvent.click(screen.getByTestId('elicitation-submit-q-8-0'));
     await waitFor(() => expect(sends).toBe(1));
-    expect(sentContent).toBe('首选技术栈：Next.js 全栈');
+    expect(sentContent).toBe('Q1 首选技术栈：Next.js 全栈');
     expect(replies).toBe(0);
   });
 });
@@ -1385,7 +1390,7 @@ describe('超时答题卡的保留与文本回复', () => {
 
     fireEvent.click(screen.getByTestId('elicitation-option-q0-1'));
     fireEvent.click(screen.getByTestId('elicitation-submit-req-late'));
-    await waitFor(() => expect(sentContent).toBe('首选技术栈：Vite + Spring'));
+    await waitFor(() => expect(sentContent).toBe('Q1 首选技术栈：Vite + Spring'));
     await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-req-late')).toBeNull());
     expect(await screen.findByPlaceholderText('输入消息...')).toBeInTheDocument();
   });

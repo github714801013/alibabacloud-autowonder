@@ -647,7 +647,8 @@ export function WorkitemClarificationPanel({
 
   // 输入行整体禁用口径：发送门禁、附件选择/上传/移除共用。
   // PROCESSING/QUEUED 不再禁用输入：运行中发送的消息由服务端排入 FIFO 队列。
-  const composerDisabled = isSubmittingCurrentConversation || isCreatingConversation
+  // 只读成员没有写权限：输入、附件、引用、发送与停止一起禁用。
+  const composerDisabled = !canWrite || isSubmittingCurrentConversation || isCreatingConversation
     || isConversationLoading || conversationHistoryFailed || agentRestorePending;
   const { quote, truncated, pill, acceptPill, removeQuote, restoreQuote } = useTextQuote({
     containerRef: scrollRef,
@@ -1361,7 +1362,7 @@ export function WorkitemClarificationPanel({
     // 后者会话归属还没校验完就发消息可能把消息发进错误数字人的会话（缺陷二）。
     // 回复进行中允许发送，服务端按 FIFO 入队。
     // 提交中只拦当前会话自己的在飞请求：旧会话的 POST 不应阻塞新会话（工单 55851）。
-    if (!submittedConversationId || isSubmittingCurrentConversation
+    if (!submittedConversationId || !canWrite || isSubmittingCurrentConversation
       || isConversationLoading || conversationHistoryFailed || agentRestorePending) return;
     // 同一次草稿的失败重试复用 clientMessageId：服务端据此去重，超时重发不会产生两条消息。
     const signature = `${content}\u0000${attachmentIds.join(',')}`;
@@ -1896,7 +1897,7 @@ export function WorkitemClarificationPanel({
                       loading: retryMutation.isPending,
                       onRetry: () => handleRetryTurn(turn.id),
                     } : undefined}
-                    withdraw={(turn.direction === 'IN' || turn.direction === 'INBOUND')
+                    withdraw={canWrite && (turn.direction === 'IN' || turn.direction === 'INBOUND')
                       && (turn.status ?? '').toUpperCase() === 'QUEUED' ? {
                         loading: withdrawingTurnId === turn.id,
                         onWithdraw: () => handleWithdrawQueuedTurn(turn),
@@ -2095,6 +2096,14 @@ export function WorkitemClarificationPanel({
               disabled={composerDisabled}
               onRemove={removePendingAttachment}
             />
+            {!canWrite && (
+              <Typography.Text
+                type="secondary"
+                data-testid="clarification-read-only-hint"
+              >
+                {t('clarification.readOnlyHint')}
+              </Typography.Text>
+            )}
             <div className={composerDisabled ? 'aw-cl-input is-disabled' : 'aw-cl-input'}>
             <span className="aw-cl-grip" aria-hidden="true" />
             <div className="aw-cl-resize">
@@ -2213,8 +2222,8 @@ export function WorkitemClarificationPanel({
                 />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {/* 停止只取消当前 PROCESSING 轮次；QUEUED 时不能误撤队头（C1）。 */}
-                {isProcessing && cancelSupported && convData?.processingTurnId != null ? (
+                {/* 停止只取消当前 PROCESSING 轮次；QUEUED 时不能误撤队头（C1）；只读成员不可操作。 */}
+                {canWrite && isProcessing && cancelSupported && convData?.processingTurnId != null ? (
                   <Button
                     size="small"
                     className="aw-cl-send"

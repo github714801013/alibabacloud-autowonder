@@ -1329,6 +1329,7 @@
     "queuedBadge": "Queued",
     "queuedCount_one": "{{count}} message queued",
     "queuedCount_other": "{{count}} messages queued",
+    "readOnlyHint": "This workspace is read-only. You cannot send messages.",
     "withdraw": "Withdraw",
     "withdrawFailed": "Could not withdraw the message. Please try again.",
     "copyMyMessage": "Copy my message",

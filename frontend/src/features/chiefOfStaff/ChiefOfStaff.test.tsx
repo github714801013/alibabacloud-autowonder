@@ -1742,3 +1742,131 @@ describe('Chief of Staff 运行中发送与排队可见', () => {
     expect(api.cancelTurn).not.toHaveBeenCalled();
   });
 });
+
+describe('Chief of Staff 权限与边界（验收 9 / 12）', () => {
+  const inbound = (id: number, content: string, status: string): api.Conversation['turns'][number] =>
+    ({ id, direction: 'IN', content, status, error: null, gmtCreate: '' });
+  const active = (overrides: Partial<api.Conversation>): api.Conversation =>
+    ({ ...conversation, ...overrides } as api.Conversation);
+
+  async function openWith(data: api.Conversation, visibleText: string) {
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValue(data);
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText(visibleText);
+    return user;
+  }
+
+  it('disables the composer and queue actions with a reason for read-only members', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Project', description: '' }, 'READ_ONLY');
+    stubRangeRect();
+    await openWith(active({
+      processingStatus: 'PROCESSING', processingTurnId: 200, cancelSupported: true,
+      turns: [
+        inbound(200, 'Question', 'PROCESSING'),
+        inbound(201, 'Queued A', 'QUEUED'),
+        { id: 300, direction: 'OUT', content: '这是数字人的历史回复', status: 'COMPLETED', error: null, gmtCreate: '' },
+      ],
+    }), 'Queued A');
+
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByText('当前工作空间为只读，无法发送消息')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '添加图片' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '停止回复' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '撤回' })).toBeNull();
+
+    // 引用也不可用：选中历史回复不出现引用操作。
+    selectText(screen.getByText('这是数字人的历史回复'));
+    expect(screen.queryByRole('button', { name: '引用此内容' })).toBeNull();
+  });
+
+  it('disables the composer and queue actions when the user is not the conversation owner', async () => {
+    await openWith(active({
+      owner: false,
+      processingStatus: 'PROCESSING', processingTurnId: 200, cancelSupported: true,
+      turns: [inbound(200, 'Question', 'PROCESSING'), inbound(201, 'Queued A', 'QUEUED')],
+    }), 'Queued A');
+
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByText('只有会话所有者可以发送消息')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '停止回复' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '撤回' })).toBeNull();
+  });
+
+  it('keeps the composer editable while the owner field has not loaded', async () => {
+    const user = await openWith(active({ turns: [inbound(200, 'Question', 'SUCCESS')] }), 'Question');
+    const input = screen.getByRole('textbox', { name: '输入消息' });
+    expect(input).toBeEnabled();
+
+    await user.type(input, 'Hello');
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+  });
+
+  it('disables the composer and shows the reason for an archived conversation', async () => {
+    await openWith(active({
+      archivedAt: '2026-01-01T00:00:00Z',
+      turns: [inbound(200, 'Question', 'SUCCESS')],
+    }), 'Question');
+
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByText('会话已归档 · 恢复后可继续提问')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('disables the composer and shows the reason when the conversation fails to load', async () => {
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockRejectedValue(new Error('boom'));
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+
+    expect(await screen.findByText('对话加载失败 · 重试后可继续提问')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('disables the composer and shows the reason until setup is ready', async () => {
+    vi.mocked(api.setupStatus).mockResolvedValue({ ...ready, ready: false, skillsConfigured: false });
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+
+    expect(await screen.findByText('完成配置后即可开始对话')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('does not send empty or whitespace-only drafts', async () => {
+    const user = await openWith(active({ turns: [inbound(200, 'Question', 'SUCCESS')] }), 'Question');
+    const input = screen.getByRole('textbox', { name: '输入消息' });
+
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    await user.type(input, '   ');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('keeps send disabled while an image upload is in flight', async () => {
+    let resolveUpload: ((image: api.ConversationImage) => void) | undefined;
+    vi.mocked(api.uploadImage).mockReturnValue(new Promise(resolve => { resolveUpload = resolve; }));
+    const user = await openWith(active({ turns: [inbound(200, 'Question', 'SUCCESS')] }), 'Question');
+    const input = screen.getByRole('textbox', { name: '输入消息' });
+    fireEvent.paste(input, { clipboardData: { items: [], files: [new File(['png'], 'screenshot.png', { type: 'image/png' })] } });
+    await waitFor(() => expect(api.uploadImage).toHaveBeenCalled());
+    await user.type(input, 'Uploading');
+
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(api.sendMessage).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveUpload!({ id: 'image-1', name: 'screenshot.png', contentType: 'image/png', size: 8, url: 'https://example.test/1.png' });
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+  });
+});

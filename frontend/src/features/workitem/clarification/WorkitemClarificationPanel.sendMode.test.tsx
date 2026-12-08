@@ -13,6 +13,7 @@ import { WorkitemClarificationPanel } from './WorkitemClarificationPanel';
 import { mockLatestClarificationConversation } from '@/test/mocks/clarificationLatest';
 import { clearClarificationPrefill, writeClarificationPrefill } from './prefill';
 import { CLARIFICATION_SEND_MODE_KEY, SEND_MODE_LABELS } from './sendMode';
+import { useAuthStore } from '@/shared/auth/store';
 
 type RealtimeCallback = (event: { type: string; payload: unknown }) => void;
 const realtime = vi.hoisted(() => ({ callback: null as RealtimeCallback | null }));
@@ -22,6 +23,11 @@ vi.mock('@/shared/realtime/useRealtime', () => ({
     realtime.callback = opts.onEvent;
   },
 }));
+
+// 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+beforeEach(() => {
+  useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+});
 
 function ok(data: unknown) {
   return HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data });

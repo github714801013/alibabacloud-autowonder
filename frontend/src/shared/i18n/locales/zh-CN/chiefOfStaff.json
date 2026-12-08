@@ -85,6 +85,8 @@
   "composerDisabledSetup": "完成配置后即可开始对话",
   "composerDisabledArchived": "会话已归档 · 恢复后可继续提问",
   "composerDisabledError": "对话加载失败 · 重试后可继续提问",
+  "composerDisabledReadOnly": "当前工作空间为只读，无法发送消息",
+  "composerDisabledNotOwner": "只有会话所有者可以发送消息",
   "send": "发送",
   "posix": "macOS / Linux",
   "contextHeader": "关联当前页面 · {{page}}",

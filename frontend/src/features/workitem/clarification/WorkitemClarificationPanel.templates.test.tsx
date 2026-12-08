@@ -6,6 +6,7 @@ import { server } from '@/test/mocks/server';
 import type { PromptTemplateCatalog } from '@/features/settings/clarificationPromptTemplates';
 import { WorkitemClarificationPanel } from './WorkitemClarificationPanel';
 import { readClarificationPrefill, writeClarificationPrefill } from './prefill';
+import { useAuthStore } from '@/shared/auth/store';
 
 type RealtimeCallback = (event: { type: string; payload: unknown }) => void;
 const realtime = vi.hoisted(() => ({ callback: null as RealtimeCallback | null }));
@@ -15,6 +16,11 @@ vi.mock('@/shared/realtime/useRealtime', () => ({
     realtime.callback = opts.onEvent;
   },
 }));
+
+// 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+beforeEach(() => {
+  useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+});
 
 function apiOk<T>(data: T) {
   return { success: true, code: '0', message: '', traceId: null, data };

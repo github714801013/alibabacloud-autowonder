@@ -308,6 +308,8 @@ describe('WorkitemClarificationPanel', () => {
     window.localStorage.clear();
     realtime.callback = null;
     realtime.all.clear();
+    // 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+    useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
   });
 
   // 选中页是「小队下拉 + 成员卡片按钮」，不再有第二级 agent 下拉。

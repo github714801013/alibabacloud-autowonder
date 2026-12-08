@@ -88,6 +88,8 @@
   "composerDisabledSetup": "Finish setup to start chatting",
   "composerDisabledArchived": "Conversation archived · Restore it to continue",
   "composerDisabledError": "Couldn't load the conversation · Retry to continue",
+  "composerDisabledReadOnly": "This workspace is read-only. You cannot send messages.",
+  "composerDisabledNotOwner": "Only the conversation owner can send messages.",
   "send": "Send",
   "posix": "macOS / Linux",
   "contextHeader": "Current page · {{page}}",

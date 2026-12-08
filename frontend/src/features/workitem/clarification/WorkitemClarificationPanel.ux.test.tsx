@@ -1,10 +1,10 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
 import { useAuthStore } from '@/shared/auth/store';
-import { typeComposer } from './composerTestUtils';
+import { pressComposerKey, typeComposer } from './composerTestUtils';
 import { selectText, stubRangeRect } from '@/test/selection';
 import { WorkitemClarificationPanel, isNearScrollBottom } from './WorkitemClarificationPanel';
 import { mockLatestClarificationConversation } from '@/test/mocks/clarificationLatest';
@@ -21,6 +21,11 @@ vi.mock('@/shared/realtime/useRealtime', () => ({
     realtime.callback = opts.onEvent;
   },
 }));
+
+// 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+beforeEach(() => {
+  useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+});
 
 function okJson(data: unknown) {
   return HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data });
@@ -807,6 +812,127 @@ describe('WorkitemClarificationPanel 排队消息撤回（验收 4 / 验收 5）
     await waitFor(() => expect(screen.getByTestId('clarification-queued-count')).toHaveTextContent('2 条排队中'));
     expect(within(turnContainer(8)).getByRole('button', { name: /撤\s*回/ })).toBeEnabled();
     expect(within(turnContainer(9)).getByRole('button', { name: /撤\s*回/ })).toBeEnabled();
+  });
+});
+
+describe('WorkitemClarificationPanel 权限与边界（验收 9 / 12）', () => {
+  function turnContainer(id: number): HTMLElement {
+    return document.querySelector(`[data-turn-id="${id}"]`) as HTMLElement;
+  }
+
+  afterEach(() => {
+    clearClarificationPrefill('100');
+    useAuthStore.setState({ accessLevel: null, readOnlyDomains: [] });
+    vi.restoreAllMocks();
+  });
+
+  it('只读成员不能输入、发送、附件、引用、停止或撤回，并显示原因', async () => {
+    useAuthStore.setState({ accessLevel: 'READ_ONLY', readOnlyDomains: [] });
+    stubRangeRect();
+    await renderPanelWithConversation({
+      processingStatus: 'PROCESSING',
+      processingTurnId: 7,
+      cancelSupported: true,
+      turns: [
+        { id: 1, direction: 'IN', content: '帮我澄清需求', status: 'SUCCESS' },
+        { id: 2, direction: 'OUT', content: '这是可以引用的历史回复', status: 'SUCCESS' },
+        { id: 7, direction: 'IN', content: '正在处理的追问', status: 'PROCESSING' },
+        { id: 8, direction: 'IN', content: '排队消息A', status: 'QUEUED' },
+      ],
+    });
+
+    await screen.findByText('排队消息A');
+    expect(screen.getByPlaceholderText('输入消息...')).toBeDisabled();
+    expect(screen.getByTestId('clarification-read-only-hint'))
+      .toHaveTextContent('当前工作空间为只读，无法发送消息');
+    expect(screen.getByTestId('clarification-attach')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.queryByText('终止响应')).toBeNull();
+    expect(within(turnContainer(8)).queryByRole('button', { name: /撤\s*回/ })).toBeNull();
+
+    // 引用也不可用：选中历史回复不出现引用操作。
+    selectText(screen.getByText('这是可以引用的历史回复'));
+    expect(screen.queryByRole('button', { name: '引用此内容' })).toBeNull();
+  });
+
+  it('只读成员触发 Enter 也不会发出消息', async () => {
+    useAuthStore.setState({ accessLevel: 'READ_ONLY', readOnlyDomains: [] });
+    let turnCalls = 0;
+    server.use(http.post(
+      '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+      () => {
+        turnCalls += 1;
+        return okJson(null);
+      },
+    ));
+    await renderPanelWithConversation({
+      turns: [{ id: 1, direction: 'IN', content: '你好', status: 'SUCCESS' }],
+    });
+    await screen.findByText('你好');
+
+    await typeComposer('只读也要拦截');
+    pressComposerKey({ key: 'Enter' });
+    await act(async () => {});
+
+    expect(turnCalls).toBe(0);
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
+  it('空内容或仅空白时发送键禁用且 Enter 不发送', async () => {
+    let turnCalls = 0;
+    server.use(http.post(
+      '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+      () => {
+        turnCalls += 1;
+        return okJson(null);
+      },
+    ));
+    await renderPanelWithConversation({
+      turns: [{ id: 1, direction: 'IN', content: '你好', status: 'SUCCESS' }],
+    });
+    await screen.findByText('你好');
+
+    const send = screen.getByRole('button', { name: '发送消息' });
+    expect(send).toBeDisabled();
+    await typeComposer('   ');
+    expect(send).toBeDisabled();
+    pressComposerKey({ key: 'Enter' });
+    await act(async () => {});
+
+    expect(turnCalls).toBe(0);
+  });
+
+  it('队头开始执行后徽标与计数随最新详情快照消失，消息只渲染一次', async () => {
+    const { queryClient } = await renderPanelWithConversation({
+      processingStatus: 'PROCESSING',
+      processingTurnId: 7,
+      turns: [
+        { id: 1, direction: 'IN', content: '你好', status: 'SUCCESS' },
+        { id: 8, direction: 'IN', content: '排队消息A', status: 'QUEUED' },
+      ],
+    });
+    await screen.findByText('排队消息A');
+    expect(screen.getByTestId('clarification-queued-count')).toHaveTextContent('1 条排队中');
+    expect(within(turnContainer(8)).getByText('排队中')).toBeInTheDocument();
+    expect(screen.getAllByText('排队消息A')).toHaveLength(1);
+
+    const query = queryClient.getQueryCache().findAll().find(
+      (entry) => Array.isArray((entry.state.data as MockConversation | undefined)?.turns),
+    )!;
+    act(() => {
+      queryClient.setQueryData(query.queryKey, {
+        ...(query.state.data as Record<string, unknown>),
+        processingTurnId: 8,
+        turns: [
+          { id: 1, direction: 'IN', content: '你好', status: 'SUCCESS' },
+          { id: 8, direction: 'IN', content: '排队消息A', status: 'PROCESSING' },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId('clarification-queued-count')).toBeNull());
+    expect(screen.queryByText('排队中')).toBeNull();
+    expect(screen.getAllByText('排队消息A')).toHaveLength(1);
   });
 });
 

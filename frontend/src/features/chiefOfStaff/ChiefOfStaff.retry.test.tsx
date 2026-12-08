@@ -180,4 +180,31 @@ describe('ChiefOfStaff 会话重试', () => {
     expect(within(userMessage.closest('section') as HTMLElement)
       .queryByRole('button', { name: /重试/ })).toBeNull();
   });
+
+  it('only offers retry on the latest failed inbound message and never sends a new one', async () => {
+    vi.mocked(api.getConversation).mockResolvedValue(conversation({
+      turns: [
+        turn({ id: 11, direction: 'IN', content: '旧失败消息', status: 'FAILED', error: null }),
+        turn({ id: 13, direction: 'IN', content: '最新失败消息', status: 'FAILED', error: null }),
+      ],
+    }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '打开 Chief of Staff' }));
+    const latest = await screen.findByText('最新失败消息');
+    expect(screen.getByText('旧失败消息')).toBeInTheDocument();
+
+    const buttons = screen.getAllByRole('button', { name: /重试/ });
+    expect(buttons).toHaveLength(1);
+    expect(within(latest.closest('section') as HTMLElement)
+      .getByRole('button', { name: /重试/ })).toBeInTheDocument();
+    // 系统不自动重试：点击前不会调用重试接口。
+    expect(api.retryTurn).not.toHaveBeenCalled();
+
+    fireEvent.click(buttons[0]);
+
+    await waitFor(() => expect(api.retryTurn).toHaveBeenCalledWith(100, 13));
+    expect(api.retryTurn).toHaveBeenCalledTimes(1);
+    // 重试复用同一轮次，不经过发送接口，不会产生重复消息。
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
 });

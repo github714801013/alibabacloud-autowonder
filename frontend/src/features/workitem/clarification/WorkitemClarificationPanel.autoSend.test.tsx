@@ -5,6 +5,7 @@ import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
 import { WorkitemClarificationPanel } from './WorkitemClarificationPanel';
 import { writeClarificationPrefill } from './prefill';
+import { useAuthStore } from '@/shared/auth/store';
 
 type RealtimeCallback = (event: { type: string; payload: unknown }) => void;
 const realtime = vi.hoisted(() => ({ callback: null as RealtimeCallback | null }));
@@ -14,6 +15,11 @@ vi.mock('@/shared/realtime/useRealtime', () => ({
     realtime.callback = opts.onEvent;
   },
 }));
+
+// 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+beforeEach(() => {
+  useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+});
 
 const BOOTSTRAP_PROMPT = '请通过平台 MCP 读取工单 #100，与我进行需求澄清。';
 

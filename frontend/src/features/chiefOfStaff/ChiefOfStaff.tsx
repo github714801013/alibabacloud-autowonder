@@ -224,7 +224,8 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
   }, []);
   const processing = conversation.data?.processingStatus === 'PROCESSING' || conversation.data?.processingStatus === 'QUEUED';
   // 停止只撤当前 PROCESSING 轮次；QUEUED 时撤队头会误删排队消息。
-  const stoppable = conversation.data?.processingStatus === 'PROCESSING'
+  const canOperateConversation = canWrite && conversation.data?.owner !== false;
+  const stoppable = canOperateConversation && conversation.data?.processingStatus === 'PROCESSING'
     && conversation.data?.cancelSupported === true && conversation.data?.processingTurnId != null;
   // 计数取最新详情快照，避免历史分页窗口变化导致数量漂移。
   const queuedCount = (conversation.data?.turns ?? [])
@@ -578,7 +579,7 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
     }
   }, onError: (error: Error) => { void message.error(error.message); } });
   function sendNow() {
-    if (sendLock.current) return;
+    if (sendLock.current || inputDisabled) return;
     sendLock.current = true;
     submit.mutate();
   }
@@ -698,12 +699,16 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
       ? t('composerDisabledArchived')
       : !setup.data?.ready
         ? t('composerDisabledSetup')
-        : null;
+        : !canWrite
+          ? t('composerDisabledReadOnly')
+          : conversation.data?.owner === false
+            ? t('composerDisabledNotOwner')
+            : null;
   const inputDisabled = inputDisabledReason !== null;
   const { quote, truncated, pill, acceptPill, removeQuote } = useTextQuote({
     containerRef: scroll,
     enabled: open && composerVisible && !!setup.data?.ready && !conversation.data?.archivedAt && !conversation.error
-      && !submit.isPending && !upload.isPending,
+      && canOperateConversation && !submit.isPending && !upload.isPending,
     resetKey: prefs.conversationId,
     onAccept: () => inputRef.current?.focus(),
   });
@@ -829,7 +834,7 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
             <div className="aw-chief-message-heading" data-quote-ignore>
               {turn.direction !== INBOUND && <div className="aw-chief-secondary">{t('name')}</div>}
               {turn.direction === INBOUND && turn.status === QUEUED && <Tag>{t('queued')}</Tag>}
-              <div className="aw-chief-message-actions">{turn.direction === INBOUND && turn.status === QUEUED && <Button type="text" size="small" disabled={withdraw.isPending} loading={withdraw.isPending && withdraw.variables?.id === turn.id} onClick={() => withdraw.mutate({ id: turn.id, content: turn.content })}>{t('withdraw')}</Button>}{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
+              <div className="aw-chief-message-actions">{turn.direction === INBOUND && turn.status === QUEUED && canOperateConversation && <Button type="text" size="small" disabled={withdraw.isPending} loading={withdraw.isPending && withdraw.variables?.id === turn.id} onClick={() => withdraw.mutate({ id: turn.id, content: turn.content })}>{t('withdraw')}</Button>}{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
             </div>
             {turn.direction === INBOUND ? <><AutoConversationTurnContent base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} enabled={open} /><div data-quote-ignore><ChiefTurnEvents key={`${prefs.conversationId}:${turn.id}`} onContentChange={followContent} onSettledQuestions={recordSettledQuestions} onExpiredQuestions={recordExpiredQuestions} scope={scopedKey} conversationId={prefs.conversationId!} turnId={turn.id} processing={processing && turn.id === conversation.data?.processingTurnId}
                 questionHistory={conversation.data?.questionHistory ?? conversation.data?.answerDeliveries}
