@@ -50,6 +50,7 @@ import './chiefOfStaff.css';
 
 interface Preference { conversationId: number | null; x: number; y: number; width: number; height: number; docked: boolean; expanded: boolean; }
 const INBOUND = 'IN';
+const QUEUED = 'QUEUED';
 const PENDING = 'PENDING';
 const pageKeys = {
   workitems: 'pages.workitems', agents: 'pages.agents', sdlcs: 'pages.sdlcs', repos: 'pages.repos',
@@ -148,6 +149,8 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
   const [os, setOs] = useState<'posix' | 'windows'>('posix');
   const pendingMessage = useRef<{ content: string; id: string; path: string | null; imageIds: string[] } | null>(null);
   const scenarioSending = useRef(false);
+  // 双击或回车连发会在 isPending 回渲染前再次进入发送，用同步锁保证一次只提交一条。
+  const sendLock = useRef(false);
   // 引导发送前预留的去重标识；同一次发送的重试必须复用它，成功后清空。
   const reservedClientMessageId = useRef<string | null>(null);
   // 引导已创建的会话：重复准备发送时复用，不新建第二个初始化对话。
@@ -220,6 +223,12 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
     });
   }, []);
   const processing = conversation.data?.processingStatus === 'PROCESSING' || conversation.data?.processingStatus === 'QUEUED';
+  // 停止只撤当前 PROCESSING 轮次；QUEUED 时撤队头会误删排队消息。
+  const stoppable = conversation.data?.processingStatus === 'PROCESSING'
+    && conversation.data?.cancelSupported === true && conversation.data?.processingTurnId != null;
+  // 计数取最新详情快照，避免历史分页窗口变化导致数量漂移。
+  const queuedCount = (conversation.data?.turns ?? [])
+    .filter(turn => turn.direction === INBOUND && turn.status === QUEUED).length;
   const refresh = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: scopedKey, predicate: query => query.queryKey[3] !== 'turnEvents' });
   }, [queryClient, scopedKey]);
@@ -540,7 +549,7 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
     pendingMessage.current = null; reservedClientMessageId.current = null; setDraft(''); setImages([]); removeQuote(); setHistory(false); refresh();
     emitGuideEvent({ type: 'send-succeeded', ...sent });
   }, onError: (error: Error) => { void message.error(error.message); emitGuideEvent({ type: 'send-failed' }); },
-    onSettled: () => { scenarioSending.current = false; } });
+    onSettled: () => { scenarioSending.current = false; sendLock.current = false; } });
   const upload = useMutation({ mutationFn: async (files: File[]) => {
     const verdict = validateImageSelection(files, { existingCount: images.length, existingTotalBytes: images.reduce((sum, image) => sum + image.size, 0) });
     if (!verdict.ok) throw new Error(verdict.message);
@@ -556,6 +565,11 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
       setImages(current => [...current, image]);
     }
   }, onError: (error: Error) => { void message.error(error.message); } });
+  function sendNow() {
+    if (sendLock.current) return;
+    sendLock.current = true;
+    submit.mutate();
+  }
   function toggleDock(event: MouseEvent<HTMLButtonElement>) {
     if (suppressClick.current) { suppressClick.current = false; return; }
     const docking = !prefs.docked;
@@ -677,7 +691,7 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
   const { quote, truncated, pill, acceptPill, removeQuote } = useTextQuote({
     containerRef: scroll,
     enabled: open && composerVisible && !!setup.data?.ready && !conversation.data?.archivedAt && !conversation.error
-      && !submit.isPending && !upload.isPending && !processing,
+      && !submit.isPending && !upload.isPending,
     resetKey: prefs.conversationId,
     onAccept: () => inputRef.current?.focus(),
   });
@@ -802,6 +816,7 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
           {turnHistory.turns.filter(turn => !hiddenFailedOutbound.has(turn.id)).map(turn => <section key={turn.id} data-turn-id={turn.id} data-quote-message className={`aw-chief-message ${turn.direction === INBOUND ? 'aw-chief-user' : ''}`}>
             <div className="aw-chief-message-heading" data-quote-ignore>
               {turn.direction !== INBOUND && <div className="aw-chief-secondary">{t('name')}</div>}
+              {turn.direction === INBOUND && turn.status === QUEUED && <Tag>{t('queued')}</Tag>}
               <div className="aw-chief-message-actions">{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
             </div>
             {turn.direction === INBOUND ? <><AutoConversationTurnContent base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} enabled={open} /><div data-quote-ignore><ChiefTurnEvents key={`${prefs.conversationId}:${turn.id}`} onContentChange={followContent} onSettledQuestions={recordSettledQuestions} onExpiredQuestions={recordExpiredQuestions} scope={scopedKey} conversationId={prefs.conversationId!} turnId={turn.id} processing={processing && turn.id === conversation.data?.processingTurnId}
@@ -915,17 +930,18 @@ function Assistant({ userId, workspaceId, hideLauncher }: { userId: number; work
             />
           </div>
         )}
+        {queuedCount > 0 && <div className="aw-chief-secondary" role="status" aria-live="polite" style={{ marginBottom: 8 }}>{t('queuedCount', { count: queuedCount })}</div>}
         <div className={`aw-chief-input-shell${inputDisabled ? ' aw-chief-input-disabled' : ''}`} onPaste={event => { const files = filesFromClipboard(event.clipboardData).filter(file => file.type.startsWith('image/')); if (files.length && !inputDisabled && !upload.isPending && !submit.isPending) { event.preventDefault(); upload.mutate(files); } }}>
           {!!images.length && <div className="aw-chief-images">{images.map(image => <div className="aw-chief-image-draft" key={image.id}><img src={image.url} alt={image.name} /><Button type="text" size="small" icon={<AwStrokeIcon name="x" />} aria-label={t('removeImage', { name: image.name })} onClick={() => setImages(current => current.filter(item => item.id !== image.id))} /></div>)}</div>}
-          <Input.TextArea ref={inputRef} id="aw-chief-composer-input" aria-label={t('input')} aria-describedby={inputDisabled ? 'aw-chief-composer-note' : undefined} value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); if ((draft.trim() || images.length || quote) && !submit.isPending && !upload.isPending && !processing && !inputDisabled) submit.mutate(); } }} placeholder={t('placeholder')} autoSize={{ minRows: 2, maxRows: 5 }} disabled={inputDisabled} />
+          <Input.TextArea ref={inputRef} id="aw-chief-composer-input" aria-label={t('input')} aria-describedby={inputDisabled ? 'aw-chief-composer-note' : undefined} value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); if ((draft.trim() || images.length || quote) && !submit.isPending && !upload.isPending && !inputDisabled) sendNow(); } }} placeholder={t('placeholder')} autoSize={{ minRows: 2, maxRows: 5 }} disabled={inputDisabled} />
           <div className="aw-chief-input-tools">
             <input ref={filePicker} type="file" accept={IMAGE_ACCEPT} multiple hidden aria-label={t('uploadImage')} onChange={e => { const files = Array.from(e.target.files || []); e.target.value = ''; if (files.length && !inputDisabled) upload.mutate(files); }} />
             <Button type="text" size="small" icon={<PictureOutlined />} aria-label={t('uploadImage')} loading={upload.isPending} disabled={inputDisabled || submit.isPending || upload.isPending} onClick={() => filePicker.current?.click()} />
             {inputDisabled
               ? <span className="aw-chief-composer-note" id="aw-chief-composer-note"><LockOutlined aria-hidden="true" />{inputDisabledReason}</span>
               : <span className="aw-chief-secondary">{t('privateSaved')}</span>}
-            {processing && conversation.data?.cancelSupported ? <Button className="aw-chief-send" type="text" shape="circle" size="small" icon={<StopOutlined />} aria-label={t('stop')} loading={perform.isPending} onClick={() => perform.mutate(() => api.cancelTurn(prefs.conversationId!, conversation.data!.processingTurnId!))} />
-              : <Button className="aw-chief-send" type="primary" shape="circle" size="small" aria-label={t('send')} icon={<AwStrokeIcon name="up" />} loading={submit.isPending} disabled={(!draft.trim() && !images.length && !quote) || upload.isPending || processing || inputDisabled} onClick={() => submit.mutate()} />}
+            {stoppable && <Button className="aw-chief-send" type="text" shape="circle" size="small" icon={<StopOutlined />} aria-label={t('stop')} loading={perform.isPending} onClick={() => perform.mutate(() => api.cancelTurn(prefs.conversationId!, conversation.data!.processingTurnId!))} />}
+            <Button className="aw-chief-send" type="primary" shape="circle" size="small" aria-label={t('send')} icon={<AwStrokeIcon name="up" />} loading={submit.isPending} disabled={(!draft.trim() && !images.length && !quote) || upload.isPending || inputDisabled} style={stoppable ? { marginLeft: 0 } : undefined} onClick={sendNow} />
           </div>
         </div>
         </div>
