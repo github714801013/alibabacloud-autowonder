@@ -5,6 +5,7 @@ import { server } from '@/test/mocks/server';
 import { summaryPage } from '@/test/mocks/handlers';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { message } from 'antd';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '@/shared/auth/store';
 import { i18n } from '@/shared/i18n';
@@ -1613,5 +1614,131 @@ describe('Chief of Staff 运行中发送与排队可见', () => {
 
     await waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(1));
     await act(async () => { resolveSend?.(); });
+  });
+
+  it('offers withdraw only on queued messages and cancels that turn', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+      inbound(202, 'Queued B', 'QUEUED'),
+    ]);
+    const user = await openConversation(active, 'Queued A');
+    const processingSection = screen.getByText('Question').closest('section') as HTMLElement;
+    const queuedSection = screen.getByText('Queued A').closest('section') as HTMLElement;
+    expect(within(processingSection).queryByRole('button', { name: '撤回' })).toBeNull();
+
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 201));
+    expect(api.cancelTurn).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Queued B')).toBeInTheDocument();
+  });
+
+  it('backfills the withdrawn content and focuses the composer without restoring attachments', async () => {
+    const content = '正文\n\n> 引用内容';
+    const queued = {
+      ...inbound(201, content, 'QUEUED'),
+      images: [{ id: 'img-1', name: 'shot.png', contentType: 'image/png', size: 12, url: 'https://example.test/shot.png' }],
+    };
+    const active = activeConversation('PROCESSING', 200, [inbound(200, 'Question', 'PROCESSING'), queued]);
+    const user = await openConversation(active, 'Question');
+
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+
+    const textbox = screen.getByRole('textbox', { name: '输入消息' });
+    await waitFor(() => expect(textbox).toHaveValue(content));
+    expect(document.activeElement).toBe(textbox);
+    expect(api.uploadImage).not.toHaveBeenCalled();
+    expect(document.querySelector('.aw-chief-composer img')).toBeNull();
+  });
+
+  it('clears an active quote card before backfilling the withdrawn content', async () => {
+    const content = '> 早前的引用\n\n排队正文';
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, content, 'QUEUED'),
+      { id: 300, direction: 'OUT', content: '这是数字人的历史回复', status: 'COMPLETED', error: null, gmtCreate: '' },
+    ]);
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValue(active);
+    stubRangeRect();
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    const reply = await screen.findByText('这是数字人的历史回复');
+    selectText(reply);
+    await user.click(screen.getByRole('button', { name: '引用此内容' }));
+    expect(screen.getByText('引用内容')).toBeInTheDocument();
+
+    const queuedSection = screen.getByText('排队正文').closest('section') as HTMLElement;
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue(content));
+    expect(screen.queryByText('引用内容')).not.toBeInTheDocument();
+  });
+
+  it('keeps the queued message and shows a readable error when withdrawal fails', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+    ]);
+    vi.mocked(api.cancelTurn).mockRejectedValue(new Error('network down'));
+    const errorSpy = vi.spyOn(message, 'error').mockImplementation(() => undefined as unknown as ReturnType<typeof message.error>);
+    const user = await openConversation(active, 'Queued A');
+
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('撤回失败，请重试'));
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue('');
+    expect(screen.getByText('1 条排队中')).toBeInTheDocument();
+    errorSpy.mockRestore();
+  });
+
+  it('decrements the queued count from the refreshed detail snapshot after withdrawal', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+      inbound(202, 'Queued B', 'QUEUED'),
+    ]);
+    const afterWithdraw = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'CANCELED'),
+      inbound(202, 'Queued B', 'QUEUED'),
+    ]);
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValueOnce(active).mockResolvedValue(afterWithdraw);
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText('2 条排队中');
+
+    const queuedSection = screen.getByText('Queued A').closest('section') as HTMLElement;
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(screen.getByText('1 条排队中')).toBeInTheDocument());
+    expect(screen.queryByText('2 条排队中')).toBeNull();
+    expect(screen.getAllByRole('button', { name: '撤回' })).toHaveLength(1);
+  });
+
+  it('stops only the processing turn and leaves queued messages alone', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+    ]);
+    const user = await openConversation(active, 'Question');
+
+    await user.click(screen.getByRole('button', { name: '停止回复' }));
+
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 200));
+    expect(api.cancelTurn).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Queued A')).toBeInTheDocument();
+  });
+
+  it('never offers stop or cancels anything while only queued turns exist', async () => {
+    const queuedOnly = activeConversation('QUEUED', 201, [inbound(201, 'Queued one', 'QUEUED')]);
+    await openConversation(queuedOnly, 'Queued one');
+
+    expect(screen.queryByRole('button', { name: '停止回复' })).toBeNull();
+    expect(api.cancelTurn).not.toHaveBeenCalled();
   });
 });

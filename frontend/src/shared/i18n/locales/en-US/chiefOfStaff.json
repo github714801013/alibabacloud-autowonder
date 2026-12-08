@@ -70,6 +70,8 @@
   "queued": "Queued",
   "queuedCount_one": "{{count}} message queued",
   "queuedCount_other": "{{count}} messages queued",
+  "withdraw": "Withdraw",
+  "withdrawFailed": "Could not withdraw the message. Please try again.",
   "stop": "Stop reply",
   "actionPlan": "Action plan",
   "planPending": "Awaiting confirmation",
