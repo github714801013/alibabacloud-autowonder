@@ -60,6 +60,35 @@
 			event_time = VALUES(event_time)
     </insert>
 
+    <!-- 进度事件批量 upsert：降低逐帧写入放大；detail_json 保留已有 truncated 快照. -->
+    <insert id="insertBatch" parameterType="java.util.List">
+		INSERT INTO dispatch_runtime_event
+			(tenant_id, workitem_id, dispatch_id, agent_id, event_id, seq, event_type, step_id, step_key,
+             step_order, step_name, message, error, detail_json, event_time)
+        VALUES
+        <foreach collection="list" item="event" separator=",">
+			(#{event.tenantId}, #{event.workitemId}, #{event.dispatchId}, #{event.agentId}, #{event.eventId},
+             #{event.seq}, #{event.eventType}, #{event.stepId}, #{event.stepKey}, #{event.stepOrder},
+             #{event.stepName}, #{event.message}, #{event.error}, #{event.detailJson}, #{event.eventTime})
+        </foreach>
+		ON DUPLICATE KEY UPDATE
+			seq = VALUES(seq),
+			event_type = VALUES(event_type),
+			step_id = VALUES(step_id),
+			step_key = VALUES(step_key),
+			step_order = VALUES(step_order),
+			step_name = VALUES(step_name),
+			message = VALUES(message),
+			error = VALUES(error),
+			detail_json = CASE
+				WHEN COALESCE(JSON_UNQUOTE(JSON_EXTRACT(VALUES(detail_json), '$.truncated')), 'false') = 'true'
+					AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(detail_json, '$.truncated')), 'false') != 'true'
+				THEN detail_json
+				ELSE VALUES(detail_json)
+			END,
+			event_time = VALUES(event_time)
+    </insert>
+
     <select id="listByWorkitem" databaseId="autowonder-source-aware" resultMap="runtimeEventMap">
         SELECT <include refid="cols"/> FROM dispatch_runtime_event e
         WHERE e.tenant_id = #{tenantId} AND e.workitem_id = #{workitemId}

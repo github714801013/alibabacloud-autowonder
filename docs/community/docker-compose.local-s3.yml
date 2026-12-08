@@ -1,0 +1,107 @@
+name: autowonder-local-s3
+
+x-native-platform: &native-platform
+  platform: ${DOCKER_DEFAULT_PLATFORM:-}
+x-rustfs-image: &rustfs-image rustfs/rustfs:1.0.7
+x-rustfs-credentials: &rustfs-credentials
+  RUSTFS_ACCESS_KEY: ${AUTOWONDER_LOCAL_S3_ACCESS_KEY_ID:?Run docs/community/local-s3.sh init}
+  RUSTFS_SECRET_KEY: ${AUTOWONDER_LOCAL_S3_ACCESS_KEY_SECRET:?Run docs/community/local-s3.sh init}
+x-local-s3-bucket: &local-s3-bucket autowonder-local
+
+services:
+  mysql:
+    <<: *native-platform
+    ports: !reset []
+    environment:
+      MYSQL_ROOT_PASSWORD: ${AUTOWONDER_LOCAL_MYSQL_ROOT_PASSWORD:?Run docs/community/local-s3.sh init}
+    volumes:
+      - ./data/local-s3/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql -h127.0.0.1 -u\"$$MYSQL_USER\" -D\"$$MYSQL_DATABASE\" -Nse 'SELECT 1'"]
+
+  redis:
+    <<: *native-platform
+    ports: !reset []
+
+  rustfs:
+    <<: *native-platform
+    image: *rustfs-image
+    environment:
+      <<: *rustfs-credentials
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+    ports:
+      - "127.0.0.1:${AUTOWONDER_S3_PORT:-9000}:9000"
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:9000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  rustfs-init:
+    <<: *native-platform
+    image: *rustfs-image
+    environment:
+      <<: *rustfs-credentials
+      S3_BUCKET: *local-s3-bucket
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        signed_curl() {
+          printf 'user = "%s:%s"\n' "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" |
+            curl --config - --silent --show-error --max-time 15 \
+              --aws-sigv4 "aws:amz:us-east-1:s3" "$$@"
+        }
+        bucket_url="http://rustfs:9000/$$S3_BUCKET"
+        status="$$(signed_curl --head --output /dev/null --write-out '%{http_code}' "$$bucket_url")"
+        case "$$status" in
+          200) ;;
+          404) signed_curl --fail-with-body --request PUT "$$bucket_url" ;;
+          *) printf 'Bucket check failed (HTTP %s)\n' "$$status" >&2; exit 1 ;;
+        esac
+        printf 'Bucket ready: %s\n' "$$S3_BUCKET"
+
+  autowonder:
+    <<: *native-platform
+    env_file: !override
+      - application.env.example
+      - .env.local-s3
+    build:
+      args:
+        # Pin the multi-platform index so Compose can select amd64 or arm64.
+        AUTOWONDER_RUNTIME_IMAGE: eclipse-temurin:21-jre-jammy@sha256:a1f290685211bdddc1bae17d9de360807e6e2c21db84111d9420416786905e9c
+    environment:
+      AUTOWONDER_VERSION: ${AUTOWONDER_VERSION:?Run docs/community/local-s3.sh deploy}
+      AUTOWONDER_PUBLIC_BASE_URL: ${AUTOWONDER_LOCAL_PUBLIC_BASE_URL:-http://127.0.0.1:${AUTOWONDER_APP_PORT:-7001}}
+      AUTOWONDER_SLS_ENABLED: "false"
+      AUTOWONDER_AONE_ENABLED: "false"
+      OSS_ENABLED: "false"
+      OSS_BUCKET: *local-s3-bucket
+      OSS_TASK_PKG_BUCKET: *local-s3-bucket
+      OSS_ARTIFACT_BUCKET: *local-s3-bucket
+      OSS_SKILL_BUCKET: *local-s3-bucket
+      OSS_BACKUP_BUCKET: *local-s3-bucket
+      OSS_ENDPOINT: ""
+      OSS_PUBLIC_ENDPOINT: ""
+      OSS_ACCESS_KEY_ID: ""
+      OSS_ACCESS_KEY_SECRET: ""
+      S3_ENABLED: "true"
+      S3_ENDPOINT: http://rustfs:9000
+      S3_PUBLIC_ENDPOINT: ${AUTOWONDER_S3_PUBLIC_ENDPOINT:-http://127.0.0.1:${AUTOWONDER_S3_PORT:-9000}}
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: ${AUTOWONDER_LOCAL_S3_ACCESS_KEY_ID:?Run docs/community/local-s3.sh init}
+      S3_ACCESS_KEY_SECRET: ${AUTOWONDER_LOCAL_S3_ACCESS_KEY_SECRET:?Run docs/community/local-s3.sh init}
+    ports: !override
+      - "127.0.0.1:${AUTOWONDER_APP_PORT:-7001}:7001"
+    depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
+
+volumes:
+  rustfs-data:

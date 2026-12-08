@@ -1,11 +1,21 @@
 package com.aliyun.autowonder.conversation;
 
+import com.google.common.base.Ticker;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -830,6 +840,105 @@ class ConversationTurnEventServiceTest {
         assertEquals(2, page.rows().size());
         assertEquals(9L, page.nextAfterId());
         assertFalse(page.hasMore());
+    }
+
+    @Test
+    void precheckRejectsTurnThatIsMissingOrNoLongerProcessing() {
+        assertTrue(service.isRejectable(1L, 10L, 20L, 1));
+        when(turnDao.findByConversationTurn(1L, 10L, 20L))
+                .thenReturn(turn(20L, "PROCESSING", 2), turn(20L, "SUCCESS", 2));
+
+        assertFalse(service.isRejectable(1L, 10L, 20L, 2));
+        assertTrue(service.isRejectable(1L, 10L, 20L, 2));
+        verify(turnDao, never()).findByConversationTurnForUpdate(anyLong(), anyLong(), anyLong());
+        verifyNoInteractions(eventDao);
+    }
+
+    @Test
+    void precheckRejectsMissingGenerationAndStaleAttempt() {
+        AgentConversationTurnDO turn = turn(20L, "PROCESSING", 2);
+        when(turnDao.findByConversationTurn(1L, 10L, 20L)).thenReturn(turn);
+
+        assertTrue(service.isRejectable(1L, 10L, 20L, 1));
+        turn.setDispatchAttempt(null);
+        assertTrue(service.isRejectable(1L, 10L, 20L, 0));
+        turn.setDispatchAttempt(2);
+        assertFalse(service.isRejectable(1L, 10L, 20L, 2));
+        assertFalse(service.isRejectable(1L, 10L, 20L, 0));
+    }
+
+    @Test
+    void staleRejectionLogIsSampledPerSixtySecondWindow() {
+        MutableTicker ticker = new MutableTicker();
+        ConversationTurnEventService sampled =
+                new ConversationTurnEventService(eventDao, convDao, turnDao, ticker);
+        when(turnDao.findByConversationTurn(1L, 10L, 20L))
+                .thenReturn(turn(20L, "PROCESSING", 2));
+
+        List<String> warns = captureWarns(() -> {
+            for (int i = 0; i < 100; i++) {
+                assertTrue(sampled.isRejectable(1L, 10L, 20L, 1));
+            }
+            ticker.advanceSeconds(61);
+            assertTrue(sampled.isRejectable(1L, 10L, 20L, 1));
+        });
+
+        assertEquals(2, warns.stream().filter(message -> message.contains("stale attempt")).count());
+    }
+
+    private static AgentConversationTurnDO turn(long id, String status, Integer attempt) {
+        AgentConversationTurnDO turn = new AgentConversationTurnDO();
+        turn.setId(id);
+        turn.setStatus(status);
+        turn.setDispatchAttempt(attempt);
+        return turn;
+    }
+
+    private static List<String> captureWarns(Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(ConversationTurnEventService.class);
+        Level previousLevel = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.WARN);
+        try {
+            action.run();
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previousLevel);
+            appender.stop();
+        }
+        return appender.events.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .toList();
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("conversation-turn-event-test", null, PatternLayout.createDefaultLayout(), true,
+                    Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
+    }
+
+    private static final class MutableTicker extends Ticker {
+        private long nanos;
+
+        @Override
+        public long read() {
+            return nanos;
+        }
+
+        private void advanceSeconds(long seconds) {
+            nanos += TimeUnit.SECONDS.toNanos(seconds);
+        }
     }
 
     private AgentConversationTurnEventDO event(int attempt, long seq, int chunkIndex, int chunkCount,

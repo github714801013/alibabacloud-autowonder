@@ -232,8 +232,69 @@ class InboundFrameRouterConversationTest {
                 + "\"eventSeq\":2,\"chunkIndex\":0,\"chunkCount\":1,"
                 + "\"eventType\":\"status\",\"payloadFragment\":\"{\\\"status\\\":\\\"running\\\"}\"}");
 
-        verifyNoInteractions(eventService);
+        verify(eventService).isRejectable(1L, 77L, 55L, 1);
+        verify(eventService, never()).persistReliableEvent(anyLong(), anyLong(), anyLong(), anyLong(),
+                anyInt(), anyLong(), anyInt(), anyInt(), anyString(), anyString());
+        verify(eventService, never()).persistEvent(anyLong(), anyLong(), anyLong(), anyLong(),
+                anyInt(), anyLong(), anyInt(), anyInt(), anyString(), anyString());
         verify(es, never()).sendText(anyString());
+    }
+
+    @Test
+    void staleReliableEventIsAckedWithoutFlushOrPersist() throws Exception {
+        ExecutorSession es = mock(ExecutorSession.class);
+        when(es.getTenantId()).thenReturn(1L);
+        when(es.getExecutorId()).thenReturn(9L);
+        com.aliyun.autowonder.conversation.ConversationTurnEventService eventService =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventService.class);
+        com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue queue =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 1)).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":9,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"status\",\"payloadFragment\":\"{\\\"status\\\":\\\"running\\\"}\"}");
+
+        verify(eventService).isRejectable(1L, 77L, 55L, 1);
+        verify(queue, never()).flushAndWait(anyLong(), anyLong());
+        verify(eventService, never()).persistReliableEvent(anyLong(), anyLong(), anyLong(), anyLong(),
+                anyInt(), anyLong(), anyInt(), anyInt(), anyString(), anyString());
+        var sent = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(es).sendText(sent.capture());
+        var ack = com.aliyun.autowonder.json.JSON.parseObject(sent.getValue());
+        assertEquals("CONVERSATION_DELIVERY_ACK", ack.getString("type"));
+        assertEquals("CONVERSATION_TURN_EVENT", ack.getString("frameType"));
+        assertEquals(9L, ack.getLongValue("eventSeq"));
+    }
+
+    @Test
+    void currentReliableEventStillFlushesAndPersists() throws Exception {
+        ExecutorSession es = mock(ExecutorSession.class);
+        when(es.getTenantId()).thenReturn(1L);
+        when(es.getExecutorId()).thenReturn(9L);
+        com.aliyun.autowonder.conversation.ConversationTurnEventService eventService =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventService.class);
+        com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue queue =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 2)).thenReturn(false);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":2,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":7,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"status\",\"payloadFragment\":\"{\\\"status\\\":\\\"running\\\"}\"}");
+
+        var ordered = inOrder(eventService, queue);
+        ordered.verify(eventService).isRejectable(1L, 77L, 55L, 2);
+        ordered.verify(queue).flushAndWait(1L, 55L);
+        ordered.verify(eventService).persistReliableEvent(1L, 9L, 77L, 55L, 2, 7L, 0, 1,
+                "status", "{\"status\":\"running\"}");
+        verify(es).sendText(anyString());
     }
 
     @Test

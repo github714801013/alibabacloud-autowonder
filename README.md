@@ -22,8 +22,43 @@ Enterprises and organizations can fully self-host AutoWonder on their own
 infrastructure and connect it to their internal office and production networks.
 They can also deploy it in a cloud VPC.
 
-For a quick proof of concept (POC), use the
-[Alibaba Cloud deployment Skill](skills/deploying-autowonder-on-alibaba-cloud/SKILL.md).
+## Quick Start
+
+### Local deployment
+
+To get AutoWonder running locally with Docker Compose, follow the
+[Local Deployment Quickstart](local-deploy-quickstart.md) or copy the prompt
+below into your local agent: qoder/qwenwork/codex/claude code ...
+
+```text
+In a clean temporary directory, run `git clone https://github.com/aliyun/alibabacloud-autowonder.git`.
+Use only the root-level `local-deploy-quickstart.md` to build and start the cloned
+version of AutoWonder with a dedicated Compose project and available ports.
+
+Confirm that AutoWonder, MySQL, Redis, and the local RustFS service are healthy.
+In AutoWonder, upload, preview, and download an attachment, then verify that
+the downloaded content matches the original.
+
+Report the access URL, total elapsed time, and verification results. Flag any
+missing, unclear, or unusable steps in the guide and include relevant
+redacted error messages.
+```
+
+### Alibaba Cloud deployment
+
+For a standardized deployment on Alibaba Cloud, use our
+[deployment and upgrade Skill](skills/deploying-autowonder-on-alibaba-cloud/SKILL.md).
+You can also copy the prompt below into your local agent: qoder/qwenwork/codex/claude code ...
+
+```text
+Clone https://github.com/aliyun/alibabacloud-autowonder.git and use the Alibaba
+Cloud deployment skill at skills/deploying-autowonder-on-alibaba-cloud/SKILL.md
+to collect the required information for a new deployment. Once I confirm the
+deployment plan and estimated cost, deploy and verify AutoWonder Community on
+Alibaba Cloud, then report the access URL and verification results.
+```
+
+For more deployment details, see the [community runtime guide](docs/community/README.md).
 
 ## Collaboration Model
 
@@ -52,8 +87,8 @@ nodes and private data services.
 
 | Digital workers | Recommended model | Context |
 | --- | --- | --- |
-| Development, Testing, Code Review | `DeepSeek-V4.1-Flash` | 1M |
-| DBA, Conflict Resolution, Requirements Clarification | `DeepSeek-V4.1-Flash` | 1M |
+| Development, Testing, Code Review | `Qwen4-Max` | 1M |
+| DBA, Conflict Resolution, Requirements Clarification | `Qwen4-Max` | 1M |
 
 Use the equivalent model name provided by the selected executor.
 
@@ -64,10 +99,6 @@ Use the equivalent model name provided by the selected executor.
     <img src="docs/images/autowonder-getting-started.png" alt="Get started with AutoWonder" width="1048">
   </a>
 </p>
-
-Deployment details are in the
-[community runtime guide](docs/community/README.md) and the
-[Alibaba Cloud deployment Skill](skills/deploying-autowonder-on-alibaba-cloud/SKILL.md).
 
 To connect an executor, follow the [client Runtime guide (Chinese)](docs/runtime-usage.md).
 

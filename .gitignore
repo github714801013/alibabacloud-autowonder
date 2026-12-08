@@ -89,5 +89,13 @@ docs/superpowers/
 # Sanitized E2E reports survive Maven clean; never commit runtime evidence.
 .e2e-results/
 
+# Local community deployment state (docs/community/docker-compose.yml): secrets and database files
+/docs/community/.env
+/docs/community/.env.local-s3*
+/docs/community/application.env
+/docs/community/data/
+# Database backups written by docs/community/upgrade-db.sh
+/docs/community/backups/
+
 # docs/engineering 全部不托管
 docs/engineering/*

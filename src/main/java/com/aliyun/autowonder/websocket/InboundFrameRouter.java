@@ -456,18 +456,27 @@ public class InboundFrameRouter {
                     boolean reliable = "status".equals(eventType)
                             || (eventType != null && eventType.startsWith("acp_elicitation"));
                     if (reliable) {
+                        long conversationId = json.getLongValue("conversationId");
+                        long turnId = json.getLongValue("turnId");
+                        int dispatchAttempt = json.getIntValue("dispatchAttempt");
+                        // 事务外先拒收 stale/终态事件，避免为旧代次打开行锁和排空缓冲。
+                        if (conversationTurnEventService.isRejectable(es.getTenantId(), conversationId,
+                                turnId, dispatchAttempt)) {
+                            confirmConversationDelivery(es, json);
+                            break;
+                        }
                         if (conversationTurnEventIngestQueue != null
                                 && !conversationTurnEventIngestQueue.flushAndWait(es.getTenantId(),
-                                json.getLongValue("turnId"))) {
+                                turnId)) {
                             log.warn("reliable conversation event deferred: pending events not persisted "
                                             + "tenantId={} turnId={}",
-                                    es.getTenantId(), json.getLongValue("turnId"));
+                                    es.getTenantId(), turnId);
                             break;
                         }
                     conversationTurnEventService.persistReliableEvent(es.getTenantId(), es.getExecutorId(),
-                            json.getLongValue("conversationId"),
-                            json.getLongValue("turnId"),
-                            json.getIntValue("dispatchAttempt"),
+                            conversationId,
+                            turnId,
+                            dispatchAttempt,
                             json.getLongValue("eventSeq"),
                             json.getIntValue("chunkIndex"),
                             json.getIntValue("chunkCount"),

@@ -4,6 +4,9 @@ import com.aliyun.autowonder.common.error.BizException;
 import com.aliyun.autowonder.common.error.ErrorCode;
 import com.aliyun.autowonder.json.JSON;
 import com.aliyun.autowonder.websocket.ConversationRealtimePublisher;
+import com.google.common.base.Ticker;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,6 +16,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class ConversationTurnEventService {
@@ -20,19 +24,34 @@ public class ConversationTurnEventService {
     private static final Logger log = LoggerFactory.getLogger(ConversationTurnEventService.class);
     /** 按轮次取事件的硬上限。一轮 token 级 chunk 可达数千行，不能裸查。 */
     static final int MAX_TURN_EVENTS = 5000;
+    /** 拒收日志按 60 秒窗口、最多 1 万条键采样，防止日志量随拒收事件线性增长。 */
+    private static final long REJECTION_LOG_WINDOW_SECONDS = 60L;
+    private static final long REJECTION_LOG_MAX_ENTRIES = 10_000L;
 
     private final AgentConversationTurnEventDao eventDao;
     private final AgentConversationDao convDao;
     private final AgentConversationTurnDao turnDao;
+    /** 同一 (turnId, attempt) 在窗口内只输出一条 WARN，避免 stale 事件风暴写满日志。 */
+    private final Cache<RejectionKey, Boolean> rejectionLogCache;
     private ConversationBrowserEventPublisher browserEventPublisher;
     private ConversationElicitationService conversationElicitationService;
     private ConversationEventDisplayPreparationService displayPreparationService;
 
     public ConversationTurnEventService(AgentConversationTurnEventDao eventDao,
             AgentConversationDao convDao, AgentConversationTurnDao turnDao) {
+        this(eventDao, convDao, turnDao, Ticker.systemTicker());
+    }
+
+    ConversationTurnEventService(AgentConversationTurnEventDao eventDao,
+            AgentConversationDao convDao, AgentConversationTurnDao turnDao, Ticker ticker) {
         this.eventDao = eventDao;
         this.convDao = convDao;
         this.turnDao = turnDao;
+        this.rejectionLogCache = CacheBuilder.newBuilder()
+                .expireAfterWrite(REJECTION_LOG_WINDOW_SECONDS, TimeUnit.SECONDS)
+                .maximumSize(REJECTION_LOG_MAX_ENTRIES)
+                .ticker(ticker)
+                .build();
     }
 
     @Autowired(required = false)
@@ -52,6 +71,28 @@ public class ConversationTurnEventService {
         this.displayPreparationService = displayPreparationService;
     }
 
+    /**
+     * 事务外只读预检：stale/终态事件在取行锁和开事务之前即可拒绝，避免旧代次持续占用连接。
+     * 预检与 {@link #persistReliableEvent} 之间仍存在竞态，由后者的事务内复核兜底。
+     */
+    public boolean isRejectable(long tenantId, long conversationId, long turnId, int dispatchAttempt) {
+        AgentConversationTurnDO turn = turnDao.findByConversationTurn(tenantId, conversationId, turnId);
+        if (turn == null || !"PROCESSING".equals(turn.getStatus())) {
+            logRejected(conversationId, turnId, dispatchAttempt, "no active turn");
+            return true;
+        }
+        int effectiveAttempt = effectiveDispatchAttempt(dispatchAttempt, turn);
+        if (effectiveAttempt <= 0) {
+            logRejected(conversationId, turnId, dispatchAttempt, "no dispatch generation");
+            return true;
+        }
+        if (isStaleAttempt(dispatchAttempt, turn)) {
+            logRejected(conversationId, turnId, dispatchAttempt, "stale attempt");
+            return true;
+        }
+        return false;
+    }
+
     @org.springframework.transaction.annotation.Transactional
     public void persistReliableEvent(long tenantId, long executorId, long conversationId,
             long turnId, int dispatchAttempt, long eventSeq, int chunkIndex, int chunkCount,
@@ -59,19 +100,16 @@ public class ConversationTurnEventService {
         // Serialize critical side effects against cancellation/re-dispatch of this turn.
         AgentConversationTurnDO turn = turnDao.findByConversationTurnForUpdate(tenantId, conversationId, turnId);
         if (turn == null || !"PROCESSING".equals(turn.getStatus())) {
-            log.warn("conversation event rejected: no active turn tenantId={} conversationId={} turnId={}",
-                    tenantId, conversationId, turnId);
+            logRejected(conversationId, turnId, dispatchAttempt, "no active turn");
             return;
         }
         int effectiveAttempt = effectiveDispatchAttempt(dispatchAttempt, turn);
         if (effectiveAttempt <= 0) {
-            log.warn("conversation event rejected: no dispatch generation conversationId={} turnId={}",
-                    conversationId, turnId);
+            logRejected(conversationId, turnId, dispatchAttempt, "no dispatch generation");
             return;
         }
         if (isStaleAttempt(dispatchAttempt, turn)) {
-            log.warn("conversation event rejected: stale attempt conversationId={} turnId={} attempt={}",
-                    conversationId, turnId, dispatchAttempt);
+            logRejected(conversationId, turnId, dispatchAttempt, "stale attempt");
             return;
         }
         persistEvent(tenantId, executorId, conversationId, turnId, effectiveAttempt, eventSeq,
@@ -92,28 +130,23 @@ public class ConversationTurnEventService {
         AgentConversationDO conv = convDao.findById(tenantId, conversationId);
         if (conv == null || conv.getExecutorId() == null
                 || conv.getExecutorId() != executorId) {
-            log.warn("conversation event rejected: executor mismatch tenantId={} conversationId={} "
-                    + "executorId={} expectedExecutorId={}",
-                    tenantId, conversationId, executorId,
-                    conv != null ? conv.getExecutorId() : null);
+            logRejected(conversationId, turnId, dispatchAttempt, "executor mismatch executorId="
+                    + executorId + " expectedExecutorId=" + (conv != null ? conv.getExecutorId() : null));
             return;
         }
         AgentConversationTurnDO turn = turnDao.findProcessingInbound(tenantId, conversationId);
         if (turn == null || turn.getId() != turnId) {
-            log.warn("conversation event rejected: no active turn tenantId={} conversationId={} turnId={}",
-                    tenantId, conversationId, turnId);
+            logRejected(conversationId, turnId, dispatchAttempt, "no active turn");
             return;
         }
 
         int effectiveAttempt = effectiveDispatchAttempt(dispatchAttempt, turn);
         if (effectiveAttempt <= 0) {
-            log.warn("conversation event rejected: no dispatch generation conversationId={} turnId={}",
-                    conversationId, turnId);
+            logRejected(conversationId, turnId, dispatchAttempt, "no dispatch generation");
             return;
         }
         if (isStaleAttempt(dispatchAttempt, turn)) {
-            log.warn("conversation event rejected: stale attempt conversationId={} turnId={} attempt={}",
-                    conversationId, turnId, dispatchAttempt);
+            logRejected(conversationId, turnId, dispatchAttempt, "stale attempt");
             return;
         }
 
@@ -251,20 +284,18 @@ public class ConversationTurnEventService {
         int maxAttempt = 0;
         for (var event : ordered) {
             if (event.executorId() != expectedExecutorId || event.conversationId() != conversationId) {
-                log.warn("conversation event batch entry rejected: executor or conversation mismatch "
-                        + "tenantId={} turnId={} conversationId={} executorId={} expectedExecutorId={}",
-                        tenantId, turnId, event.conversationId(), event.executorId(), expectedExecutorId);
+                logRejected(conversationId, turnId, event.dispatchAttempt(),
+                        "executor or conversation mismatch executorId=" + event.executorId()
+                                + " expectedExecutorId=" + expectedExecutorId);
                 continue;
             }
             int effectiveAttempt = effectiveDispatchAttempt(event.dispatchAttempt(), turn);
             if (effectiveAttempt <= 0) {
-                log.warn("conversation event rejected: no dispatch generation conversationId={} turnId={}",
-                        conversationId, turnId);
+                logRejected(conversationId, turnId, event.dispatchAttempt(), "no dispatch generation");
                 continue;
             }
             if (isStaleAttempt(event.dispatchAttempt(), turn)) {
-                log.warn("conversation event rejected: stale attempt conversationId={} turnId={} attempt={}",
-                        conversationId, turnId, event.dispatchAttempt());
+                logRejected(conversationId, turnId, event.dispatchAttempt(), "stale attempt");
                 continue;
             }
             accepted.add(new AcceptedBatchEvent(event, effectiveAttempt));
@@ -455,6 +486,19 @@ public class ConversationTurnEventService {
     }
 
     private record AcceptedBatchEvent(ConversationTurnEventIngestQueue.Event event, int attempt) {
+    }
+
+    /** 采样键：同一轮次与派发代次的重复拒收共用一个日志窗口。 */
+    private record RejectionKey(long turnId, int attempt) {
+    }
+
+    /** 首次拒收立即记录，窗口内重复拒收静默，窗口过期后重新记录一条。 */
+    private void logRejected(long conversationId, long turnId, int dispatchAttempt, String reason) {
+        RejectionKey key = new RejectionKey(turnId, dispatchAttempt);
+        if (rejectionLogCache.asMap().putIfAbsent(key, Boolean.TRUE) == null) {
+            log.warn("conversation event rejected: {} conversationId={} turnId={} attempt={}",
+                    reason, conversationId, turnId, dispatchAttempt);
+        }
     }
 
     private int effectiveDispatchAttempt(int frameAttempt, AgentConversationTurnDO turn) {

@@ -124,6 +124,8 @@ write_lifecycle_env() {
     printf 'AW_E2E_NETWORK=%q\n' "$AW_E2E_NETWORK"
     printf 'AW_E2E_STATE_DIR=%q\n' "$AW_E2E_STATE_DIR"
     printf 'AW_E2E_APP_IMAGE=%q\n' "$AW_E2E_APP_IMAGE"
+    printf 'AW_E2E_MINIO_IMAGE=%q\n' "$AW_E2E_MINIO_IMAGE"
+    printf 'AW_E2E_MC_IMAGE=%q\n' "$AW_E2E_MC_IMAGE"
     printf 'AW_E2E_RUNTIME_ENV=%q\n' "$AW_APP_ENV"
     printf 'AW_E2E_LOG_DIR=%q\n' "$AW_LOG_DIR"
     printf 'AW_E2E_STARTUP_TIMEOUT=%q\n' "$startup_timeout"

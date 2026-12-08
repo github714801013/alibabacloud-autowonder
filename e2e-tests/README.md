@@ -76,7 +76,8 @@ exporting it before running a script.
 | `AW_E2E_APP_PORT` | `7001` | the service's own port |
 | `AW_E2E_MYSQL_IMAGE` | `mysql:8.0` | |
 | `AW_E2E_REDIS_IMAGE` | `redis:7-alpine` | |
-| `AW_E2E_MINIO_IMAGE` | `quay.io/minio/minio:latest` | |
+| `AW_E2E_MINIO_IMAGE` | `quay.io/minio/minio:latest` | S3 server image; see "Registry egress" |
+| `AW_E2E_MC_IMAGE` | `quay.io/minio/mc:latest` | `mc` client, must provide an `mc` entrypoint |
 | `AW_E2E_OFFICIAL_IMAGE_MIRROR` | `public.ecr.aws/docker/library` | fallback for Docker Official Images |
 | `AW_E2E_BUCKET` | `aw-e2e-autowonder` | object storage bucket |
 | `AW_E2E_JAR` | `target/auto-wonder.jar` | artefact under test |
@@ -99,7 +100,14 @@ how each is handled.
 **Registry egress.** `registry-1.docker.io` is unreachable on some networks. Each
 Docker Official Image is therefore pulled from `public.ecr.aws/docker/library/...`
 as a fallback and retagged locally. That is a public AWS endpoint, not an internal
-one. MinIO comes from `quay.io`, which is reachable where Docker Hub is not.
+one. The fallback covers only Docker Official Images. It does not cover the
+application image build (`docker/dockerfile:1`, `maven`, `eclipse-temurin` all
+come from Docker Hub), and it does not cover MinIO: on 2026-11-30
+`quay.io/minio/minio:latest` and `quay.io/minio/mc:latest` were refused with
+`unauthorized`, so the defaults may not be pullable. When either pull fails, point
+`AW_E2E_MINIO_IMAGE` and `AW_E2E_MC_IMAGE` at an S3-compatible server and client
+image you can pull (the client must provide an `mc` entrypoint), and configure a
+registry mirror on the Docker daemon for the build.
 
 **Architecture pins.** The community compose file pins `platform: linux/amd64` for
 MySQL and Redis. On arm64 hosts compose honours that pin strictly and

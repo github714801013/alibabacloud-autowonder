@@ -1,0 +1,86 @@
+# Single-file local deployment: MySQL + Redis + AutoWonder.
+#
+#   docs/community/init-env.sh                      # creates .env with fresh secrets
+#   $EDITOR docs/community/.env                     # fill in the OSS_* values
+#   docs/community/build.sh                         # builds the image, upgrades the database, starts the stack
+#
+# .env (copied from application.env.example) is both the variable source for the
+# ${...} references below and the environment of the server container. The MySQL
+# password is interpolated once and passed to both services, so it stays defined
+# once in .env even when the variable is also exported in the shell. MySQL data lives in ./data/mysql on the host;
+# `docker compose down` keeps it, only deleting the directory drops it.
+# --wait is what makes `up` return once the server answers on 7001; without it
+# compose returns as soon as the containers are started.
+name: autowonder-community
+
+services:
+  mysql:
+    image: mysql:8.0
+    platform: linux/amd64
+    environment:
+      MYSQL_DATABASE: autowonder
+      MYSQL_USER: autowonder
+      MYSQL_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:?docs/community/.env not found or SPRING_DATASOURCE_PASSWORD unset. Run docs/community/init-env.sh first.}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-root-me}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:33060:3306"
+    volumes:
+      - ${AUTOWONDER_DATA_DIR:-./data}/mysql:/var/lib/mysql
+      - ../autowonder-schema.sql:/docker-entrypoint-initdb.d/001-autowonder-schema.sql:ro
+      # The full schema already contains every migration of this checkout; the
+      # hook records them so upgrade-db.sh applies only what a newer one adds.
+      - ./record-schema-history.sh:/docker-entrypoint-initdb.d/002-record-schema-history.sh:ro
+      - ../migration:/autowonder-migration:ro
+    # Over TCP: the temporary server that runs the init scripts only listens on
+    # the socket, and upgrade-db.sh connects over TCP.
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-change-root-me}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:63790:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  autowonder:
+    # Built from this checkout on first `up`. Once a published image exists, point
+    # AUTOWONDER_IMAGE at it (or change the default) and `up` will pull instead.
+    # The localhost/ prefix keeps Podman from resolving the short name against a
+    # different local image or docker.io. build.sh also tags each build with the
+    # Git version; AUTOWONDER_IMAGE_TAG selects one of those to roll back to.
+    image: ${AUTOWONDER_IMAGE:-localhost/autowonder-community:${AUTOWONDER_IMAGE_TAG:-local}}
+    platform: linux/amd64
+    build:
+      context: ../..
+      dockerfile: APP-META/docker-config/Dockerfile
+    env_file: .env
+    # Same interpolated value as MYSQL_PASSWORD above, so an exported
+    # SPRING_DATASOURCE_PASSWORD cannot give the two services different passwords.
+    environment:
+      SPRING_DATASOURCE_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:?docs/community/.env not found or SPRING_DATASOURCE_PASSWORD unset. Run docs/community/init-env.sh first.}
+    ports:
+      - "7001:7001"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Without this, `up --wait` returns as soon as the container is running,
+    # before Spring answers on 7001.
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:7001/checkpreload.htm"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    restart: unless-stopped

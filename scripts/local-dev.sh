@@ -17,16 +17,15 @@ set +a
 export REPO_ROOT="$root"
 source "$root/e2e-tests/lib/common.sh"
 aw_e2e_init_runtime
+# Replay the port resolution init persisted. Without it common.sh re-resolves,
+# picks free ports that disagree with the containers already running, and
+# overwrites the persisted resolution.
+set -a
+aw_e2e_load_resolved
+set +a
 case "$action" in
   start)
-    aw_e2e_start_dependencies
-    aw_e2e_storage_start
-    count="$(aw_e2e_compose exec -T mysql sh -ec 'MYSQL_PWD="$(cat /run/e2e-secrets/mysql-password)" exec mysql -N -B -uroot autowonderdev -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()"')"
-    # Bootstrap only an empty database. Existing data is updated by application migrations.
-    if [[ "$count" == 0 ]]; then
-      aw_e2e_compose exec -T mysql sh -ec 'MYSQL_PWD="$(cat /run/e2e-secrets/mysql-password)" exec mysql -uroot autowonderdev' < "$root/docs/autowonder-schema.sql"
-      aw_e2e_compose exec -T mysql sh -ec 'MYSQL_PWD="$(cat /run/e2e-secrets/mysql-password)" exec mysql -uroot autowonderdev' < "$root/e2e-tests/bootstrap-admin.sql"
-    fi
+    aw_e2e_compose up -d --wait mysql redis minio
     aw_e2e_compose up -d app
     printf 'Local URL: http://127.0.0.1:%s\nData: %s\n' "$RESOLVED_APP_PORT" "$AW_RUN_DIR"
     ;;
@@ -36,8 +35,8 @@ case "$action" in
     skip_frontend=false
     [[ "$action" != backend ]] || skip_frontend=true
     env -u NODE_OPTIONS mvn -B -DskipTests -DskipFrontend="$skip_frontend" -DskipGitCommitId=true -f "$root/pom.xml" package
-    "$DOCKER" build --platform "$AW_E2E_PLATFORM" --build-arg "AW_E2E_JRE_IMAGE=$AW_E2E_JRE_IMAGE" \
-      -f "$root/e2e-tests/Dockerfile.internal" -t "$AW_E2E_APP_IMAGE" --load "$root"
+    "$DOCKER" build --platform linux/amd64 --load \
+      -f "$root/APP-META/docker-config/Dockerfile" -t "$AW_E2E_APP_IMAGE" "$root"
     aw_e2e_compose up -d --force-recreate --no-deps app
     ;;
   ui)

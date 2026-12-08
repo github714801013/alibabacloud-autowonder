@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+ARG AUTOWONDER_RUNTIME_IMAGE=harbor.saas.ch999.cn:1088/common/jiuji-java-semeru-jdk21:20260421@sha256:1c316b04dacbf86adcf268ada6c5e298df5b637671b3b1538cbdb648a5eb9af9
 FROM --platform=$BUILDPLATFORM maven:3.9.9-eclipse-temurin-21 AS build
 
 # npm 包走国内镜像，覆盖 frontend/.npmrc 固定的 registry.npmjs.org，避免 npm ci 空闲超时。
@@ -26,13 +27,13 @@ COPY docs ./docs
 COPY scripts ./scripts
 COPY APP-META ./APP-META
 RUN --mount=type=cache,target=/root/.m2 \
-    --mount=type=cache,target=/workspace/target/npm-cache \
+    --mount=type=cache,target=/root/.cache/auto-wonder/npm \
     mvn -B -s /opt/maven-settings.xml -DskipGitCommitId=true -DskipTests \
         -Dnode.download.root=https://npmmirror.com/mirrors/node/ \
         -Dnpm.download.root=https://registry.npmmirror.com/npm/-/ \
         package
 
-FROM harbor.saas.ch999.cn:1088/common/jiuji-java-semeru-jdk21:20260421@sha256:1c316b04dacbf86adcf268ada6c5e298df5b637671b3b1538cbdb648a5eb9af9
+FROM ${AUTOWONDER_RUNTIME_IMAGE}
 
 RUN addgroup -S autowonder && \
     adduser -S -G autowonder -h /app autowonder && \

@@ -229,6 +229,22 @@ class DispatchServiceResultTest {
     }
 
     @Test
+    void onResultFlushesBufferedProgressBeforeTerminalTransition() {
+        DispatchDO running = at(DispatchStatus.RUNNING);
+        running.setExecutorId(9L);
+        when(dispatchDao.findById(500L)).thenReturn(running);
+        DispatchProgressEventBatcher batcher = mock(DispatchProgressEventBatcher.class);
+        service.setProgressEventBatcher(batcher);
+
+        service.onResult(TENANT, 9L, 500L, true, "done", null, false);
+
+        var ordered = inOrder(batcher, dispatchDao);
+        ordered.verify(batcher).flush(500L);
+        ordered.verify(dispatchDao).updateStatus(eq(500L), eq(TENANT), eq(DispatchStatus.SUCCEEDED),
+                any(), any(), any(), eq("done"), isNull(), anyInt(), anyLong());
+    }
+
+    @Test
     void telemetryStartsAfterCommitWithoutHoldingTheResultThread() throws Exception {
         var telemetry = mock(com.aliyun.autowonder.evolution.EvolutionTelemetryEvidenceLiteService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "telemetryEvidenceService", telemetry);

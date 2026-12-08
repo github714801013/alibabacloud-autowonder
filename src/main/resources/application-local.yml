@@ -20,7 +20,9 @@ spring:
   datasource:
     username: ${SPRING_DATASOURCE_USERNAME:autowonder}
     password: ${SPRING_DATASOURCE_PASSWORD:}
-    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://127.0.0.1:3306/autowonder?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai}
+    # MySQL 8.0 defaults to caching_sha2_password; without allowPublicKeyRetrieval
+    # a non-SSL first connection fails with "Public Key Retrieval is not allowed".
+    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://127.0.0.1:3306/autowonder?useUnicode=true&characterEncoding=utf-8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}
     driver-class-name: com.mysql.cj.jdbc.Driver
   redis-meta:
     host: ${REDIS_HOST:127.0.0.1}

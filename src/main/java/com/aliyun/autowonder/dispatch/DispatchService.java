@@ -81,6 +81,7 @@ public class DispatchService {
     private final AuditLogService auditLogService;
     private final ExecutorRegistry executorRegistry;
     private TransactionTemplate tx;
+    private DispatchProgressEventBatcher progressEventBatcher;
     private final EvolutionTelemetryEvidenceLiteService telemetryEvidenceService;
 	private final EvolutionTrialAssignmentLiteService trialAssignmentService;
     private AgentEnvironmentVariableRefDao environmentVariableRefDao;
@@ -164,6 +165,11 @@ public class DispatchService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
         this.tx = transactionManager == null ? null : new TransactionTemplate(transactionManager);
+    }
+
+    @Autowired(required = false)
+    public void setProgressEventBatcher(DispatchProgressEventBatcher progressEventBatcher) {
+        this.progressEventBatcher = progressEventBatcher;
     }
 
     @Autowired
@@ -1924,10 +1930,17 @@ public class DispatchService {
         event.setEventId(runtimeEventId == null || d.getExecutorId() == null ? runtimeEventId
                 : "runtime:" + d.getExecutorId() + ":"
                 + com.aliyun.autowonder.util.MessageDigestUtil.sha256Hex(runtimeEventId));
-        event.setSeq(detail.getLong("seq"));
+        event.setSeq(firstLong(detail, "seq"));
         event.setEventType(eventType);
-        event.setStepId(detail.getLong("stepId"));
-        event.setStepKey(firstText(detail, "stepKey", "stepCode", "code", "step"));
+        Long stepId = firstLong(detail, "stepId");
+        event.setStepId(stepId);
+        String stepKey = firstText(detail, "stepKey", "stepCode", "code", "step");
+        // 非数字 stepId（如 root）不能落 BIGINT 列，保留原值到 step_key 供排查与展示。
+        if (stepKey == null && stepId == null && detail.get("stepId") != null) {
+            String rawStepId = String.valueOf(detail.get("stepId"));
+            stepKey = rawStepId.isBlank() ? null : truncateCodePoints(rawStepId, 128);
+        }
+        event.setStepKey(stepKey);
         event.setStepOrder(firstInt(detail, "stepOrder", "order"));
         event.setStepName(firstText(detail, "stepName", "name", "title"));
         event.setMessage(truncateCodePoints(
@@ -1943,8 +1956,21 @@ public class DispatchService {
                     d.getId(), d.getAgentId(), d.getWorkitemId(), eventType);
         }
         event.setEventTime(detail.getDate("eventTime"));
+        // 进度事件在结果提交后进入批量缓冲；无提交作用域时保持同步写入，避免测试/直调丢事件。
+        if (progressEventBatcher != null
+                && ResultCommitActions.defer("runtime-event:" + d.getId(),
+                        () -> progressEventBatcher.offer(d, event, () -> publishRuntimeEvent(d, event)))) {
+            return;
+        }
         runtimeEventDao.insert(event);
         ResultCommitActions.defer("runtime-event:" + d.getId(), () -> publishRuntimeEvent(d, event));
+    }
+
+    /** 系统/终态事件写入前冲刷同 dispatch 的缓冲，保证事件顺序与 seq 连续。 */
+    private void flushRuntimeEvents(long dispatchId) {
+        if (progressEventBatcher != null) {
+            progressEventBatcher.flush(dispatchId);
+        }
     }
 
     private void publishRuntimeEvent(DispatchDO d, DispatchRuntimeEventDO event) {
@@ -2066,11 +2092,37 @@ public class DispatchService {
         return null;
     }
 
+    /** 读取首个可解析为 long 的字段；非数字值（如 stepId=root）返回 null，不让整帧失败。 */
+    private Long firstLong(JSONObject json, String... keys) {
+        for (String key : keys) {
+            Object value = json.get(key);
+            if (value == null) {
+                continue;
+            }
+            if (value instanceof Number number) {
+                return number.longValue();
+            }
+            try {
+                return Long.valueOf(value.toString().trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return null;
+    }
+
+    /** 读取首个可解析为 int 的字段；非数字值返回 null，避免进度帧因可选字段回滚。 */
     private Integer firstInt(JSONObject json, String... keys) {
         for (String key : keys) {
-            Integer value = json.getInteger(key);
-            if (value != null) {
-                return value;
+            Object value = json.get(key);
+            if (value == null) {
+                continue;
+            }
+            if (value instanceof Number number) {
+                return number.intValue();
+            }
+            try {
+                return Integer.valueOf(value.toString().trim());
+            } catch (NumberFormatException ignored) {
             }
         }
         return null;
@@ -2080,6 +2132,7 @@ public class DispatchService {
     public boolean rejectProtocolResult(long workspaceId, long executorId, long dispatchId, String reason) {
         DispatchDO row = loadInboundRow(workspaceId, executorId, dispatchId);
         if (row == null) return false;
+        flushRuntimeEvents(dispatchId);
         if (DispatchStatus.isTerminal(row.getStatus()) && !DispatchStatus.SUCCEEDED.equals(row.getStatus())) return true;
         if (!transition(row, DispatchStatus.FAILED, null, null, null, null, reason)) return false;
         ResultCommitActions.cancel("succeeded:" + dispatchId);
@@ -2121,6 +2174,7 @@ public class DispatchService {
         if (d == null) {
             return false;
         }
+        flushRuntimeEvents(dispatchId);
         if (DispatchStatus.PAUSING.equals(d.getStatus())
                 || DispatchStatus.PAUSED.equals(d.getStatus())
                 || DispatchStatus.PAUSE_FAILED.equals(d.getStatus())) {
@@ -2342,6 +2396,7 @@ public class DispatchService {
     }
 
     void recordRuntimeRecoveryEvent(DispatchDO source, DispatchDO replacement) {
+        flushRuntimeEvents(source.getId());
         DispatchRuntimeEventDO event = new DispatchRuntimeEventDO();
         event.setTenantId(source.getTenantId());
         event.setWorkitemId(source.getWorkitemId());
@@ -2376,6 +2431,7 @@ public class DispatchService {
 
     private void recordExecutorFailoverEvent(DispatchDO dispatch, long executorId,
             String failureCategory, String error) {
+        flushRuntimeEvents(dispatch.getId());
         String detailError = "Runtime " + executorId + " · " + failureCategory
                 + (error == null || error.isBlank() ? "" : " · " + error);
         JSONObject detail = new JSONObject()
@@ -2404,6 +2460,7 @@ public class DispatchService {
 
     private void recordPrepareRetryEvent(DispatchDO dispatch, Long executorId, String error,
             int attempt, int maxAttempts) {
+        flushRuntimeEvents(dispatch.getId());
         DispatchRuntimeEventDO event = new DispatchRuntimeEventDO();
         event.setTenantId(dispatch.getTenantId());
         event.setWorkitemId(dispatch.getWorkitemId());

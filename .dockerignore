@@ -13,3 +13,7 @@ frontend/tsconfig.tsbuildinfo
 /deploy/dist
 /deploy/logs
 /deploy/minio-data
+docs/community/.env
+docs/community/.env.local-s3*
+docs/community/backups
+docs/community/data

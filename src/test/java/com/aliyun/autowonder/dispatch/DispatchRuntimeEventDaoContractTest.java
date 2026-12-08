@@ -90,6 +90,36 @@ class DispatchRuntimeEventDaoContractTest {
     }
 
     @Test
+    void batchUpsertKeepsIdempotentKeyAndTruncatedDetailSemantics() throws Exception {
+        org.apache.ibatis.session.Configuration config = new org.apache.ibatis.session.Configuration();
+        try (var input = getClass().getResourceAsStream("/mapping/DispatchRuntimeEventDao.xml")) {
+            new org.apache.ibatis.builder.xml.XMLMapperBuilder(input, config,
+                    "mapping/DispatchRuntimeEventDao.xml", config.getSqlFragments()).parse();
+        }
+        String statement = DispatchRuntimeEventDao.class.getName() + ".insertBatch";
+        assertTrue(config.hasStatement(statement));
+        DispatchRuntimeEventDO first = new DispatchRuntimeEventDO();
+        first.setTenantId(1L);
+        first.setWorkitemId(2L);
+        first.setDispatchId(3L);
+        DispatchRuntimeEventDO second = new DispatchRuntimeEventDO();
+        second.setTenantId(1L);
+        second.setWorkitemId(2L);
+        second.setDispatchId(3L);
+
+        String sql = config.getMappedStatement(statement)
+                .getBoundSql(java.util.Map.of("list", java.util.List.of(first, second))).getSql();
+
+        assertTrue(sql.contains("INSERT INTO dispatch_runtime_event"));
+        assertTrue(sql.contains("ON DUPLICATE KEY UPDATE"));
+        assertTrue(sql.contains("seq = VALUES(seq)"));
+        assertTrue(sql.contains("detail_json = CASE"));
+        assertTrue(sql.contains("$.truncated"));
+        org.junit.jupiter.api.Assertions.assertEquals(30L,
+                sql.chars().filter(character -> character == '?').count());
+    }
+
+    @Test
     void activityTimelineUsesPersistentArrivalOrderWithoutSequenceFallback() throws Exception {
         String xml = new String(getClass().getResourceAsStream(
                 "/mapping/DispatchRuntimeEventDao.xml").readAllBytes(), StandardCharsets.UTF_8);

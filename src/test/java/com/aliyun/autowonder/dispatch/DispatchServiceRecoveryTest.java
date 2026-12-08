@@ -75,6 +75,24 @@ class DispatchServiceRecoveryTest {
     }
 
     @Test
+    void runtimeRecoveryFlushesBufferedProgressBeforeReadingMaxSeq() {
+        DispatchDO source = dispatch(55L, DispatchStatus.RUNNING, 2);
+        DispatchDO replacement = dispatch(56L, DispatchStatus.PENDING, 3);
+        DispatchRuntimeEventDO prior = new DispatchRuntimeEventDO();
+        prior.setSeq(41L);
+        when(runtimeEvents.listByDispatch(100L, 55L)).thenReturn(List.of(prior));
+        DispatchProgressEventBatcher batcher = mock(DispatchProgressEventBatcher.class);
+        service.setProgressEventBatcher(batcher);
+
+        service.recordRuntimeRecoveryEvent(source, replacement);
+
+        var ordered = inOrder(batcher, runtimeEvents);
+        ordered.verify(batcher).flush(55L);
+        ordered.verify(runtimeEvents).listByDispatch(100L, 55L);
+        ordered.verify(runtimeEvents).insert(any(DispatchRuntimeEventDO.class));
+    }
+
+    @Test
     void createsNewFencedRecoveryAttemptFromLatestFailedDispatch() {
         DispatchDO source = dispatch(55L, DispatchStatus.FAILED, 2);
         when(dispatchDao.findById(55L)).thenReturn(source);
