@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
+import { useAuthStore } from '@/shared/auth/store';
 import { typeComposer } from './composerTestUtils';
 import { WorkitemClarificationPanel, isNearScrollBottom } from './WorkitemClarificationPanel';
 import { mockLatestClarificationConversation } from '@/test/mocks/clarificationLatest';
@@ -124,13 +125,16 @@ async function renderPanelWithConversation(conv: MockConversation) {
 describe('WorkitemClarificationPanel 回复体验（R1/R2/R3/R4）', () => {
   afterEach(() => {
     clearClarificationPrefill('100');
+    useAuthStore.setState({ accessLevel: null, readOnlyDomains: [] });
     vi.restoreAllMocks();
   });
 
-  it('R1+R2: 回复中展示动态指示且输入框与发送均禁用', async () => {
+  it('R1+R2: 回复中展示动态指示，输入与发送仍可用且与终止并存', async () => {
+    useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
     await renderPanelWithConversation({
       processingStatus: 'PROCESSING',
       processingTurnId: 7,
+      cancelSupported: true,
       turns: [{ id: 1, direction: 'IN', content: '帮我澄清需求', status: 'SUCCESS' }],
     });
 
@@ -138,20 +142,98 @@ describe('WorkitemClarificationPanel 回复体验（R1/R2/R3/R4）', () => {
     expect(indicator.textContent).toContain('Agent-X');
 
     const textarea = screen.getByPlaceholderText('输入消息...');
-    expect(textarea).toBeDisabled();
-    // 回复中不展示发送按钮，也没有可用的发送入口
-    expect(screen.queryByText('终止响应')).toBeNull();
+    expect(textarea).toBeEnabled();
+    expect(screen.getByTestId('clarification-attach')).toBeEnabled();
+    // 发送与终止同时可见：发送按钮不因回复中隐藏，也不因回复中禁用
+    expect(screen.getByText('终止响应')).toBeInTheDocument();
+    await typeComposer('运行中追加需求');
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
   });
 
-  it('R1: 排队中（QUEUED）同样展示回复指示', async () => {
+  it('R1: 排队中（QUEUED）同样展示回复指示，输入可用且不显示终止', async () => {
     await renderPanelWithConversation({
       processingStatus: 'QUEUED',
       processingTurnId: null,
+      cancelSupported: true,
       turns: [{ id: 1, direction: 'IN', content: '你好', status: 'SUCCESS' }],
     });
 
     expect(await screen.findByTestId('clarification-replying-indicator')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('输入消息...')).toBeDisabled();
+    expect(screen.getByPlaceholderText('输入消息...')).toBeEnabled();
+    // QUEUED 只表示排队，停止只能取消 PROCESSING 的当前轮（C1），不得在这里误撤队头
+    expect(screen.queryByText('终止响应')).toBeNull();
+  });
+
+  it('PROCESSING 中发送：消息入历史并显示「排队中」徽标与排队计数', async () => {
+    useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+    let queued = false;
+    let submitted: { content?: string } | null = null;
+    const queuedTurn = { id: 8, direction: 'IN', content: '运行中追加', status: 'QUEUED' };
+    const processing = conversationPayload({
+      processingStatus: 'PROCESSING',
+      processingTurnId: 7,
+      cancelSupported: true,
+      turns: [
+        { id: 1, direction: 'IN', content: '帮我澄清需求', status: 'SUCCESS' },
+        { id: 2, direction: 'OUT', content: '先确认一下目标', status: 'SUCCESS' },
+        { id: 7, direction: 'IN', content: '正在处理的追问', status: 'PROCESSING' },
+      ],
+    });
+    const withQueued = conversationPayload({
+      processingStatus: 'PROCESSING',
+      processingTurnId: 7,
+      cancelSupported: true,
+      turns: [
+        { id: 1, direction: 'IN', content: '帮我澄清需求', status: 'SUCCESS' },
+        { id: 2, direction: 'OUT', content: '先确认一下目标', status: 'SUCCESS' },
+        { id: 7, direction: 'IN', content: '正在处理的追问', status: 'PROCESSING' },
+        queuedTurn,
+      ],
+    });
+    const { textarea } = await renderPanelWithConversation({
+      processingStatus: 'PROCESSING',
+      processingTurnId: 7,
+      cancelSupported: true,
+      turns: [
+        { id: 1, direction: 'IN', content: '帮我澄清需求', status: 'SUCCESS' },
+        { id: 2, direction: 'OUT', content: '先确认一下目标', status: 'SUCCESS' },
+        { id: 7, direction: 'IN', content: '正在处理的追问', status: 'PROCESSING' },
+      ],
+    });
+    await screen.findByTestId('clarification-replying-indicator');
+    server.use(
+      http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', () =>
+        okJson(queued ? withQueued : processing)),
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+        async ({ request }) => {
+          submitted = await request.json() as { content?: string } | null;
+          queued = true;
+          return okJson(null);
+        }),
+    );
+
+    expect(textarea).toBeEnabled();
+    await typeComposer('运行中追加');
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+
+    await waitFor(() => expect(submitted).toMatchObject({ content: '运行中追加' }));
+    await waitFor(() => expect(screen.getByTestId('clarification-queued-count'))
+      .toHaveTextContent('1 条排队中'));
+    const bubbles = screen.getAllByTestId('clarification-user-bubble');
+    const queuedBubble = bubbles.find((bubble) => bubble.textContent?.includes('运行中追加'));
+    expect(queuedBubble).toBeDefined();
+    // 徽标在气泡外的同一条消息 meta 行里
+    expect(within(queuedBubble!.closest('.aw-clarify-msg') as HTMLElement)
+      .getByText('排队中')).toBeInTheDocument();
+  });
+
+  it('无排队消息时不显示排队计数', async () => {
+    await renderPanelWithConversation({
+      turns: [{ id: 1, direction: 'IN', content: '你好', status: 'SUCCESS' }],
+    });
+
+    expect(await screen.findByText('你好')).toBeInTheDocument();
+    expect(screen.queryByTestId('clarification-queued-count')).toBeNull();
   });
 
   it('R3: runtime 支持取消时展示「终止响应」按钮，不支持时隐藏', async () => {
@@ -244,9 +326,9 @@ describe('WorkitemClarificationPanel 回复体验（R1/R2/R3/R4）', () => {
     );
 
     await screen.findByPlaceholderText('输入消息...');
-    // 等待会话详情加载完成（回复指示出现），此时输入框才进入禁用态
+    // 等待会话详情加载完成（回复指示出现）；处理中不再禁用输入
     await screen.findByTestId('clarification-replying-indicator');
-    expect(screen.getByPlaceholderText('输入消息...')).toBeDisabled();
+    expect(screen.getByPlaceholderText('输入消息...')).toBeEnabled();
 
     fireEvent.click(await screen.findByText('终止响应'));
 
@@ -317,7 +399,8 @@ describe('WorkitemClarificationPanel 回复结束后的输入焦点（工单 533
     });
 
     await screen.findByTestId('clarification-replying-indicator');
-    expect(screen.getByPlaceholderText('输入消息...')).toBeDisabled();
+    expect(screen.getByPlaceholderText('输入消息...')).toBeEnabled();
+    // 回复中不抢焦点：进入面板的自动聚焦仍等本轮结束才发生
     expect(document.activeElement).not.toBe(document.querySelector('.ProseMirror'));
 
     // 回复完成落库：等价于终态实时事件触发的会话失效重拉
@@ -403,15 +486,15 @@ describe('WorkitemClarificationPanel 终态先于结算与跨会话隔离（工�
       ),
     );
     const textarea = await screen.findByPlaceholderText('输入消息...');
-    await waitFor(() => expect(textarea).toBeDisabled());
+    await waitFor(() => expect(textarea).toBeEnabled());
 
     emitTurnEvent(1, 'text', { type: 'text', content: '这是方案' }, 3);
     emitTurnEvent(2, 'status', { type: 'status', status: 'completed' }, 3);
 
-    // 不显示正常同步提示，详情未结算时仍不放开发送。
+    // 不显示正常同步提示；处理中允许继续发送，但不会自动提交任何内容。
     await waitFor(() => expect(screen.queryByTestId('clarification-replying-indicator')).toBeNull());
     expect(screen.queryByTestId('clarification-settling-notice')).toBeNull();
-    expect(textarea).toBeDisabled();
+    expect(textarea).toBeEnabled();
     expect(submitPaths).toHaveLength(0);
 
     // 自动轮询拉到结算后的详情，无需手动重试或退出重进。

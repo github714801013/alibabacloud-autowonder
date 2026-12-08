@@ -194,23 +194,25 @@ describe('需求澄清面板自动聚焦（FR-001~FR-004）', () => {
 
   it('FR-004: 输入行还在禁用态时不聚焦，等它真正可用后才把光标交过去', async () => {
     mockBackend();
-    let payload = {
-      ...conversationPayload(1, '正在回复'),
-      processingStatus: 'PROCESSING' as string | null,
-      processingTurnId: 11 as number | null,
-    };
+    let releaseDetail!: () => void;
+    const detailGate = new Promise<void>((resolve) => { releaseDetail = resolve; });
+    const payload = conversationPayload();
     server.use(
       http.get('/api/workitems/:workitemId/clarification-conversations', () => ok([payload])),
-      http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', () => ok(payload)),
+      http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', async () => {
+        await detailGate;
+        return ok(payload);
+      }),
     );
+    // 详情 handler 会匹配 `latest`，必须在其后重新注册「最近会话」兜底。
+    mockLatestClarificationConversation();
 
-    const { textarea, queryClient } = await openPanel();
+    const { textarea } = await openPanel();
     expect(textarea).toBeDisabled();
     await settle();
     expect(document.activeElement).not.toBe(document.querySelector('.ProseMirror'));
 
-    payload = { ...payload, processingStatus: null, processingTurnId: null };
-    queryClient.invalidateQueries();
+    releaseDetail();
 
     await waitFor(() => expect(textarea).not.toBeDisabled());
     await waitFor(() => expect(document.activeElement).toBe(document.querySelector('.ProseMirror')));
@@ -347,7 +349,7 @@ describe('需求澄清面板发送方式（FR-005~FR-010 / AC-03~AC-07）', () =
     expect(textarea).toHaveValue('没保存上');
   });
 
-  it('AC-03: 回复进行中只剩「终止响应」按钮时，发送方式入口依然在', async () => {
+  it('AC-03: 回复进行中发送与终止并存时，发送方式入口依然在', async () => {
     mockBackend();
     const processing = {
       ...conversationPayload(1, '正在回复'),
@@ -363,6 +365,7 @@ describe('需求澄清面板发送方式（FR-005~FR-010 / AC-03~AC-07）', () =
     await openPanel();
 
     expect(await screen.findByText('终止响应')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeInTheDocument();
     expect(currentSendModeLabel()).toBe(SEND_MODE_LABELS['shift-enter']);
   });
 });
@@ -529,7 +532,7 @@ describe('发送区底部操作行布局', () => {
     assertBottomActionsLayout();
   });
 
-  it('终止响应替换右侧发送按钮时保留左侧发送方式', async () => {
+  it('发送与终止响应并存时保留左侧发送方式', async () => {
     mockBackend();
     const processing = {
       ...conversationPayload(1, '正在回复'),
@@ -545,9 +548,8 @@ describe('发送区底部操作行布局', () => {
     await openPanel();
     const actions = screen.getByTestId('clarification-input-actions');
 
-    const stopButton = await within(actions).findByRole('button', { name: /终止响应/ });
-    expect(actions.lastElementChild).toBe(stopButton);
-    expect(within(actions).queryByRole('button', { name: '发送消息' })).not.toBeInTheDocument();
+    expect(await within(actions).findByRole('button', { name: /终止响应/ })).toBeInTheDocument();
+    expect(within(actions).getByRole('button', { name: '发送消息' })).toBeInTheDocument();
     expect(within(actions).getByTestId('clarification-send-mode-select')).toBeInTheDocument();
   });
 });

@@ -1131,6 +1131,42 @@ describe('WorkitemClarificationPanel', () => {
     useAuthStore.setState({ accessLevel: null });
   });
 
+  it('allows quoting an existing reply and sending while the conversation is processing', async () => {
+    writeClarificationPrefill('100', { squadId: 9, agentId: 42 });
+    mockSquads();
+    const processingConversation = {
+      id: 1, agentId: 42, agentName: 'Agent-X', channelConversationId: 'ch-1',
+      status: 'ACTIVE', executorOnline: true, streamingSupported: true,
+      cancelSupported: true, cliSessionRef: null,
+      processingStatus: 'PROCESSING', processingTurnId: 3,
+      lastTurnAt: '2026-01-01T00:00:02', gmtCreate: '2026-01-01T00:00:00',
+      turns: [
+        { id: 1, direction: 'IN', content: '你好，我想讨论需求', status: 'SUCCESS', error: null, gmtCreate: '2026-01-01T00:00:00' },
+        { id: 2, direction: 'OUT', content: '好的，请说说你的想法', status: 'SUCCESS', error: null, gmtCreate: '2026-01-01T00:00:01' },
+        { id: 3, direction: 'IN', content: '正在处理的追问', status: 'PROCESSING', error: null, gmtCreate: '2026-01-01T00:00:02' },
+      ],
+    };
+    server.use(
+      http.get('/api/workitems/:workitemId/clarification-conversations', () =>
+        HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: [processingConversation] })),
+      http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', () =>
+        HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: processingConversation })),
+      http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId/events', () =>
+        HttpResponse.json({ success: true, code: '0', message: '', traceId: null, data: [] })),
+    );
+    useAuthStore.getState().setAccessLevel('READ_WRITE');
+    stubRangeRect();
+    renderPanel();
+    const reply = await screen.findByText('好的，请说说你的想法');
+
+    selectText(reply);
+    fireEvent.click(screen.getByRole('button', { name: '引用此内容' }));
+    expect(await screen.findByText('引用内容')).toBeInTheDocument();
+    await typeComposer('运行中引用并追问');
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    useAuthStore.setState({ accessLevel: null });
+  });
+
   it('renders backend IN and INBOUND turns as user messages', async () => {
     writeClarificationPrefill('100', { squadId: 9, agentId: 42 });
     mockSquads();
@@ -1684,7 +1720,7 @@ describe('WorkitemClarificationPanel', () => {
     await waitFor(() => expect(selector).toHaveTextContent('会话 #303'));
   });
 
-  it('clears the draft on session change and keeps a processing session composer disabled', async () => {
+  it('clears the draft on session change without disabling a processing session composer', async () => {
     writeClarificationPrefill('100', { squadId: 9, agentId: 42 });
     mockSquads();
     const processing = makeConversation(202, '正在处理的会话消息', {
@@ -1704,7 +1740,7 @@ describe('WorkitemClarificationPanel', () => {
     renderPanel();
     const textarea = await screen.findByPlaceholderText('输入消息...');
     expect(await screen.findByText('正在处理的会话消息')).toBeInTheDocument();
-    expect(textarea).toBeDisabled();
+    expect(textarea).toBeEnabled();
 
     let selector = screen.getByTestId('clarification-conversation-select');
     fireEvent.mouseDown(within(selector).getByRole('combobox'));
@@ -1718,7 +1754,7 @@ describe('WorkitemClarificationPanel', () => {
     fireEvent.click(await screen.findByText(/会话 #202/));
 
     await waitFor(() => {
-      expect(textarea).toBeDisabled();
+      expect(textarea).toBeEnabled();
       expect(textarea).toHaveValue('');
     });
   });

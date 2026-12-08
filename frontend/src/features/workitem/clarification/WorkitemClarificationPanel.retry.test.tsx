@@ -235,4 +235,22 @@ describe('WorkitemClarificationPanel 会话重试', () => {
     // 旧失败气泡在它自己的 IN 仍为 FAILED 时保留，只是不再提供重试入口。
     expect(screen.getByText('conversation actor capabilities unavailable')).toBeInTheDocument();
   });
+
+  // 处理中/排队中隐藏重试必须只看会话状态：详情快照可能还没带回活跃轮次，
+  // 只看 turns 里的活跃入站会在这段窗口里错误地放出重试按钮。
+  it.each(['PROCESSING', 'QUEUED'])(
+    'hides retry while the conversation is %s even before the active turn is in the snapshot',
+    async (status) => {
+      mockConversation(() => conversation({
+        processingStatus: status,
+        processingTurnId: 11,
+        turns: [turn(11, 'IN', '请帮我确认需求', 'FAILED')],
+      }));
+
+      renderPanel();
+      const bubble = await waitForPanelReady();
+
+      expect(within(bubble).queryByRole('button', { name: /重试/ })).toBeNull();
+    },
+  );
 });
