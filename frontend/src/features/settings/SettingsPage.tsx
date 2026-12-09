@@ -25,6 +25,7 @@ import { AiCollaborationDefaultsPage } from './AiCollaborationDefaultsPage';
 import { getPlatformImChannels, PLATFORM_IM_CHANNELS_QUERY_KEY, selectedImProvider } from '@/features/platform/brandingApi';
 import { Alert } from 'antd';
 import { useAccessCommand } from '@/shared/auth/useAccessCommand';
+import { useAuthStore } from '@/shared/auth/store';
 
 
 type SettingSchema = {
@@ -92,10 +93,17 @@ function SettingFields({ schema }: { schema: SettingSchema[] }) {
   );
 }
 
-function useSettingsGroup(group: string, form: FormInstance<Record<string, string>>, schema: SettingSchema[]) {
+function useSettingsGroup(
+  group: string,
+  form: FormInstance<Record<string, string>>,
+  schema: SettingSchema[],
+  enabled = true,
+) {
   const query = useQuery({
     queryKey: ['settings', group],
     queryFn: () => listSettingsByGroup(group),
+    // 二次开发：通知配置已对普通成员开放，非管理员不请求 ADMIN 级的 /api/settings 接口，避免整页加载失败；上游同步时保留。
+    enabled,
   });
 
   useEffect(() => {
@@ -214,6 +222,8 @@ function NotifySettingsTab() {
   const { t } = useTranslation('settings');
   const queryClient = useQueryClient();
   const runAccessCommand = useAccessCommand();
+  // 二次开发：个人通知偏好对所有空间成员开放（含只读），平台「通知渠道」配置仍仅管理员可操作；上游同步时保留。
+  const isAdmin = useAuthStore((state) => state.accessLevel) === 'ADMIN';
   const [prefForm] = Form.useForm<Record<string, boolean>>();
   const [settingsForm] = Form.useForm<Record<string, string>>();
 
@@ -228,7 +238,7 @@ function NotifySettingsTab() {
     ...item, key: `${providerKey}_enabled`, labelKey: enableLabelKey,
   })), [providerKey, enableLabelKey]);
   const prefsQuery = useQuery({ queryKey: ['notify-prefs'], queryFn: listNotifyPrefs });
-  const settingsQuery = useSettingsGroup('NOTIFY', settingsForm, notifySettings);
+  const settingsQuery = useSettingsGroup('NOTIFY', settingsForm, notifySettings, isAdmin);
 
   useEffect(() => {
     const prefs = prefsQuery.data ?? [];
@@ -254,6 +264,11 @@ function NotifySettingsTab() {
         feishu: providerKey === 'feishu' && Boolean(prefValues[`${type}.feishu`]),
         wecom: providerKey === 'wecom' && Boolean(prefValues[`${type}.wecom`]),
       })));
+      // 二次开发：普通成员只保存个人偏好；平台配置接口为 ADMIN 级，仅管理员一并提交；上游同步时保留。
+      if (!isAdmin) {
+        await savePrefs;
+        return;
+      }
       const settingValues = settingsForm.getFieldsValue();
       await Promise.all([savePrefs, updateSettings('NOTIFY', buildSettingItems(notifySettings, settingValues))]);
     },
@@ -264,11 +279,11 @@ function NotifySettingsTab() {
     },
   });
 
-  if (channelQuery.isLoading || prefsQuery.isLoading || settingsQuery.isLoading) {
+  if (channelQuery.isLoading || prefsQuery.isLoading || (isAdmin && settingsQuery.isLoading)) {
     return <Spin />;
   }
 
-  if (channelQuery.isError || prefsQuery.isError || settingsQuery.isError) return <Alert type="error" message={t('notifyLoadFailed')} />;
+  if (channelQuery.isError || prefsQuery.isError || (isAdmin && settingsQuery.isError)) return <Alert type="error" message={t('notifyLoadFailed')} />;
 
   const prefColumns: ColumnsType<{ type: string; label: string }> = [
     { title: t('eventType'), dataIndex: 'label' },
@@ -293,25 +308,30 @@ function NotifySettingsTab() {
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
       <Row gutter={16}>
-        <Col xs={24} lg={14}>
+        <Col xs={24} lg={isAdmin ? 14 : 24}>
           <Card title={t('notifyPrefs')} size="small">
             <Form form={prefForm}>
               <Table rowKey="type" columns={prefColumns} dataSource={NOTIFY_TYPES.map(item => ({ ...item, label: t(item.labelKey) }))} pagination={false} size="small" />
             </Form>
           </Card>
         </Col>
-        <Col xs={24} lg={10}>
-          <Card title={t('notifyChannel')} size="small" data-testid="notify-settings-panel">
-            <Form form={settingsForm} layout="vertical">
-              <Alert type="info" message={t('providerHint', { provider: providerLabel })} style={{ marginBottom: 16 }} />
-              <SettingFields schema={notifySettings} />
-            </Form>
-          </Card>
-        </Col>
+        {/* 二次开发：平台通知渠道配置仅管理员可见，普通成员只操作个人偏好；上游同步时保留。 */}
+        {isAdmin && (
+          <Col xs={24} lg={10}>
+            <Card title={t('notifyChannel')} size="small" data-testid="notify-settings-panel">
+              <Form form={settingsForm} layout="vertical">
+                <Alert type="info" message={t('providerHint', { provider: providerLabel })} style={{ marginBottom: 16 }} />
+                <SettingFields schema={notifySettings} />
+              </Form>
+            </Card>
+          </Col>
+        )}
       </Row>
 
       <Button type="primary" icon={<AwStrokeIcon name="check" />} aria-label={t('saveNotify')} loading={saveMut.isPending} onClick={() =>
-        runAccessCommand('ADMIN', t('saveNotify'), () => saveMut.mutate())
+        isAdmin
+          ? runAccessCommand('ADMIN', t('saveNotify'), () => saveMut.mutate())
+          : saveMut.mutate()
       }>
         {t('saveNotify')}
       </Button>

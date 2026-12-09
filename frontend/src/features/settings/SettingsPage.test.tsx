@@ -325,3 +325,43 @@ it('defaults the conversation dispatch failure WeCom switch on and saves an expl
     type: 'CONVERSATION_DISPATCH_FAILED', inApp: true, wecom: false, dingtalk: false, feishu: false,
   }));
 });
+
+it.each(['READ_WRITE', 'READ_ONLY'] as const)(
+  'lets %s members save personal notification preferences without admin platform settings',
+  async (accessLevel) => {
+    const saved: { prefs?: { items: NotifyPrefItem[] } } = {};
+    let settingsLoaded = false;
+    let settingsSaved = false;
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'O', description: '' }, accessLevel);
+    useCommonSettingsHandlers([
+      http.get('/api/settings/NOTIFY', () => {
+        settingsLoaded = true;
+        return HttpResponse.json(apiOk([{ key: 'dingtalk_enabled', valueJson: 'true', secret: false }]));
+      }),
+      http.put('/api/settings/NOTIFY', () => {
+        settingsSaved = true;
+        return HttpResponse.json(apiOk(null));
+      }),
+      http.put('/api/notifications/prefs', async ({ request }) => {
+        saved.prefs = await request.json() as { items: NotifyPrefItem[] };
+        return HttpResponse.json(apiOk(null));
+      }),
+    ]);
+    renderPage();
+    await userEvent.click(await screen.findByRole('tab', { name: '通知配置' }));
+
+    // 个人偏好对所有空间成员可用；平台通知渠道卡片与 ADMIN 级设置请求都不出现。
+    expect(await screen.findByRole('switch', { name: '工单指派：站内' })).toBeInTheDocument();
+    expect(screen.queryByTestId('notify-settings-panel')).not.toBeInTheDocument();
+    expect(settingsLoaded).toBe(false);
+
+    await userEvent.click(screen.getByRole('button', { name: /保存通知配置/ }));
+
+    await waitFor(() => expect(saved.prefs?.items[0]).toEqual({
+      type: 'WORKITEM_ASSIGNED', inApp: true, dingtalk: false, feishu: false, wecom: false,
+    }));
+    expect(settingsSaved).toBe(false);
+    // 前序用例的 antd message 可能尚未消失，这里只确认保存成功提示已出现。
+    expect((await screen.findAllByText('通知配置已保存')).length).toBeGreaterThan(0);
+  },
+);
