@@ -44,6 +44,7 @@ public class DispatchRuntimeEventCleanupTask implements DisposableBean {
         this.executor = executor;
     }
 
+    /** 清理专用单线程执行器；daemon 线程不阻止应用退出。 */
     private static ExecutorService defaultExecutor() {
         return Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "dispatch-event-cleanup");
@@ -72,6 +73,7 @@ public class DispatchRuntimeEventCleanupTask implements DisposableBean {
         });
     }
 
+    /** 逐批删除过期 agent.message，直到单批删除数不足批大小；异常记录后结束本轮。 */
     private void cleanupExpired() {
         Calendar cal = Calendar.getInstance();
         cal.add(Calendar.DAY_OF_MONTH, -retentionDays);
@@ -91,6 +93,7 @@ public class DispatchRuntimeEventCleanupTask implements DisposableBean {
                 totalDeleted, cutoff.getTime(), retentionDays);
     }
 
+    /** 应用关闭时停止清理线程。 */
     @Override
     public void destroy() {
         if (executor instanceof ExecutorService executorService) {

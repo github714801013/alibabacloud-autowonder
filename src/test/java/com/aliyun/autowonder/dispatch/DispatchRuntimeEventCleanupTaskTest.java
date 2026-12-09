@@ -112,6 +112,25 @@ class DispatchRuntimeEventCleanupTaskTest {
     }
 
     @Test
+    void skipsRoundWhilePreviousCleanupStillRunning() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(1000, 0);
+        List<Runnable> queued = new ArrayList<>();
+        DispatchRuntimeEventCleanupTask task = new DispatchRuntimeEventCleanupTask(dao, 30, 1000, queued::add);
+
+        task.cleanup();
+        task.cleanup();
+        assertEquals(1, queued.size(), "上一轮未结束时不得重复提交");
+
+        queued.remove(0).run();
+        task.cleanup();
+        assertEquals(1, queued.size(), "上一轮结束后应允许提交新一轮");
+
+        queued.remove(0).run();
+        verify(dao, times(3)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
+    }
+
+    @Test
     void batchRuntimeExceptionEndsRoundWithoutPropagating() {
         DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000)))
