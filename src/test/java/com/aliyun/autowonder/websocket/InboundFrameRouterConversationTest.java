@@ -9,6 +9,7 @@ import com.aliyun.autowonder.guidance.GuidanceService;
 import com.aliyun.autowonder.guidance.InteractionWorkflowService;
 import com.aliyun.autowonder.skill.RuntimeMcpConnectionTestService;
 import javax.websocket.Session;
+import java.util.ArrayDeque;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -189,6 +190,104 @@ class InboundFrameRouterConversationTest {
         ordered.verify(queue).flushAndWait(1L, 55L);
         ordered.verify(eventService).persistReliableEvent(1L, 9L, 77L, 55L, 1, 2L, 0, 1,
                 "status", "{\"status\":\"running\"}");
+    }
+
+    @Test
+    void retransmittedTurnEventIsConfirmedWithoutEnteringQueueTwice() throws Exception {
+        Session ws = mock(Session.class);
+        javax.websocket.RemoteEndpoint.Basic basic = mock(javax.websocket.RemoteEndpoint.Basic.class);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        com.aliyun.autowonder.conversation.ConversationTurnEventService eventService =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventService.class);
+        com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue queue =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.class);
+        when(queue.offer(any(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event.class),
+                eq(es))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        String frame = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":1,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"text\",\"payloadFragment\":\"hi\"}";
+
+        router.route(es, frame);
+        router.route(es, frame);
+
+        verify(queue, times(1)).offer(
+                any(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event.class), eq(es));
+        var sent = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(basic, times(2)).sendText(sent.capture());
+        assertEquals("CONVERSATION_DELIVERY_ACK",
+                com.aliyun.autowonder.json.JSON.parseObject(sent.getAllValues().get(1)).getString("type"));
+    }
+
+    @Test
+    void inFlightTurnEventIsDroppedWithoutQueueingOrAck() throws Exception {
+        Session ws = mock(Session.class);
+        javax.websocket.RemoteEndpoint.Basic basic = mock(javax.websocket.RemoteEndpoint.Basic.class);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        when(ws.isOpen()).thenReturn(true);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        com.aliyun.autowonder.conversation.ConversationTurnEventService eventService =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventService.class);
+        com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue queue =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.class);
+        when(queue.offer(any(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event.class),
+                eq(es))).thenReturn(true);
+        SessionRegistry registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8));
+        String frame = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":1,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"text\",\"payloadFragment\":\"hi\"}";
+
+        router.route(es, frame);
+        router.route(es, frame);
+
+        assertEquals(1, tasks.size());
+        verifyNoInteractions(queue);
+        verify(basic, never()).sendText(anyString());
+
+        tasks.remove().run();
+        router.route(es, frame);
+
+        verify(queue, times(1)).offer(
+                any(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(basic, times(2)).sendText(anyString());
+    }
+
+    @Test
+    void bufferedRejectionAllowsRetransmissionAfterAbandon() throws Exception {
+        ExecutorSession es = mock(ExecutorSession.class);
+        when(es.getTenantId()).thenReturn(1L);
+        when(es.getExecutorId()).thenReturn(9L);
+        com.aliyun.autowonder.conversation.ConversationTurnEventService eventService =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventService.class);
+        com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue queue =
+                mock(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.class);
+        when(queue.offer(any(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event.class),
+                eq(es))).thenReturn(false, true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        String frame = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":3,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"text\",\"payloadFragment\":\"hi\"}";
+
+        router.route(es, frame);
+
+        verify(es, never()).sendText(anyString());
+
+        router.route(es, frame);
+
+        verify(queue, times(2)).offer(
+                any(com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(es, times(1)).sendText(anyString());
     }
 
     @Test

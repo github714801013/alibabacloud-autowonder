@@ -102,23 +102,32 @@ public class InboundFrameScheduler {
     }
 
     public void dispatch(ExecutorSession session, long dispatchId, String type, Runnable action) {
-        submit(new Key(session.getTenantId(), dispatchId, false, false), session, type, action);
+        submit(new Key(session.getTenantId(), dispatchId, false, false), session, type, action, null);
     }
 
     /**
      * 同一轮次的对话帧串行执行：事件与 ACK 保持到达顺序，同时不再占住 WebSocket 读线程。
      */
     public void dispatchConversation(ExecutorSession session, long turnId, String type, Runnable action) {
-        submit(new Key(session.getTenantId(), turnId, false, true), session, type, action);
+        dispatchConversation(session, turnId, type, action, null);
+    }
+
+    /** abandon 在帧未执行即被丢弃时调用（会话过期、入队或执行被拒、执行异常），用于释放入口去重标记。 */
+    public void dispatchConversation(ExecutorSession session, long turnId, String type, Runnable action,
+            Runnable abandon) {
+        submit(new Key(session.getTenantId(), turnId, false, true), session, type, action, abandon);
     }
 
     public void heartbeat(ExecutorSession session, Runnable action) {
-        submit(new Key(session.getTenantId(), session.getExecutorId(), true, false), session, "HEARTBEAT", action);
+        submit(new Key(session.getTenantId(), session.getExecutorId(), true, false), session, "HEARTBEAT", action, null);
     }
 
-    private void submit(Key key, ExecutorSession session, String type, Runnable action) {
-        if (!isCurrent(session)) return;
-        Pending item = new Pending(session, type, action, System.nanoTime(), MDC.getCopyOfContextMap());
+    private void submit(Key key, ExecutorSession session, String type, Runnable action, Runnable abandon) {
+        if (!isCurrent(session)) {
+            abandon(abandon);
+            return;
+        }
+        Pending item = new Pending(session, type, action, System.nanoTime(), MDC.getCopyOfContextMap(), abandon);
         boolean start = false;
         String rejectReason = null;
         synchronized (queues) {
@@ -179,8 +188,10 @@ public class InboundFrameScheduler {
                 }
             }
         }
-        if (rejectReason != null) reject(session, key, type, rejectReason);
-        else if (start) schedule(key, item);
+        if (rejectReason != null) {
+            abandon(abandon);
+            reject(session, key, type, rejectReason);
+        } else if (start) schedule(key, item);
     }
 
     /** 丢弃队首之外已排队的进度帧；队首正在执行，不能从结构中移除。 */
@@ -214,6 +225,7 @@ public class InboundFrameScheduler {
                 rejected = queue == null ? List.of() : List.copyOf(queue);
                 changePendingCount(key, -rejected.size());
             }
+            rejected.stream().map(Pending::abandon).forEach(InboundFrameScheduler::abandon);
             rejected.stream().map(Pending::session).distinct()
                     .forEach(session -> reject(session, key, item.type(), "EXECUTOR"));
         }
@@ -223,9 +235,11 @@ public class InboundFrameScheduler {
         long started = System.nanoTime();
         try {
             if (isCurrent(item.session())) item.action().run();
+            else abandon(item.abandon());
         } catch (RuntimeException failure) {
             log.error("inbound frame handling failed executorId={} {}={} type={}",
                     item.session().getExecutorId(), keyLabel(key), key.heartbeat() ? 0 : key.id(), item.type(), failure);
+            abandon(item.abandon());
         } finally {
             long finished = System.nanoTime();
             if ("TASK_RESULT".equals(item.type()) || finished - started >= TimeUnit.SECONDS.toNanos(1)) {
@@ -275,7 +289,11 @@ public class InboundFrameScheduler {
         if (conversationTasks instanceof ExecutorService service) service.shutdown();
     }
 
+    private static void abandon(Runnable abandon) {
+        if (abandon != null) abandon.run();
+    }
+
     private record Key(long tenantId, long id, boolean heartbeat, boolean conversation) {}
     private record Pending(ExecutorSession session, String type, Runnable action, long enqueued,
-                           Map<String, String> context) {}
+                           Map<String, String> context, Runnable abandon) {}
 }

@@ -266,6 +266,44 @@ class InboundFrameSchedulerTest {
     }
 
     @Test
+    void conversationFrameInvokesAbandonWhenSessionIsNoLongerCurrent() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(false);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8);
+        var session = session(100, 1, "busy");
+        var abandoned = new ArrayList<String>();
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT",
+                () -> fail("stale action must not execute"), () -> abandoned.add("event"));
+
+        assertEquals(List.of("event"), abandoned);
+        assertTrue(tasks.isEmpty());
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+    }
+
+    @Test
+    void conversationFrameAbandonsWhenExecutorPoolRejects() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var rejecting = new AtomicBoolean(true);
+        var tasks = new ArrayDeque<Runnable>();
+        Executor pool = task -> {
+            if (rejecting.get()) throw new RejectedExecutionException("full");
+            tasks.add(task);
+        };
+        var scheduler = new InboundFrameScheduler(registry, pool, pool, pool, pool, 8, 8, 8, 8);
+        var session = session(100, 1, "busy");
+        var abandoned = new AtomicBoolean();
+
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT",
+                () -> fail("rejected conversation action must not execute"), () -> abandoned.set(true));
+
+        assertTrue(abandoned.get());
+        assertTrue(tasks.isEmpty());
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
     void conversationPerTurnOverflowClosesSessionForReplay() throws Exception {
         var registry = mock(SessionRegistry.class);
         when(registry.isCurrent(any())).thenReturn(true);
