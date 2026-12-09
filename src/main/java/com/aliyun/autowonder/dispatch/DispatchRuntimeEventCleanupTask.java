@@ -42,7 +42,7 @@ public class DispatchRuntimeEventCleanupTask {
             do {
                 deleted = cleanupDao.deleteExpiredMessageBatch(cutoff, batchSize);
                 totalDeleted += deleted;
-            } while (deleted >= batchSize);
+            } while (batchSize > 0 && deleted >= batchSize);
         } catch (RuntimeException e) {
             // 单批失败不阻断调度，异常留给下一周期重试。
             log.warn("dispatch runtime event cleanup failed", e);

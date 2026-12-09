@@ -123,6 +123,16 @@ class DispatchRuntimeEventCleanupTaskTest {
     }
 
     @Test
+    void zeroBatchSizeDoesNotLoopForever() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(0))).thenReturn(0);
+
+        new DispatchRuntimeEventCleanupTask(dao, 30, 0).cleanup();
+
+        verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(0));
+    }
+
+    @Test
     void defaultCleanupSettingsDeclaredInCodeAndYml() throws Exception {
         Constructor<?> constructor = DispatchRuntimeEventCleanupTask.class.getConstructors()[0];
         List<String> valueDeclarations = Arrays.stream(constructor.getParameters())
