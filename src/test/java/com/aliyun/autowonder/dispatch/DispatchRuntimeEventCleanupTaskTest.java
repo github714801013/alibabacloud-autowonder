@@ -44,7 +44,7 @@ class DispatchRuntimeEventCleanupTaskTest {
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(1000, 1000, 300);
         long now = System.currentTimeMillis();
 
-        new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup();
+        new DispatchRuntimeEventCleanupTask(dao, 30, 1000, Runnable::run).cleanup();
 
         ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
         ArgumentCaptor<Integer> limit = ArgumentCaptor.forClass(Integer.class);
@@ -61,7 +61,7 @@ class DispatchRuntimeEventCleanupTaskTest {
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(0);
         long now = System.currentTimeMillis();
 
-        new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup();
+        new DispatchRuntimeEventCleanupTask(dao, 30, 1000, Runnable::run).cleanup();
 
         ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
         ArgumentCaptor<Integer> limit = ArgumentCaptor.forClass(Integer.class);
@@ -76,7 +76,7 @@ class DispatchRuntimeEventCleanupTaskTest {
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(250))).thenReturn(0);
         long now = System.currentTimeMillis();
 
-        new DispatchRuntimeEventCleanupTask(dao, 7, 250).cleanup();
+        new DispatchRuntimeEventCleanupTask(dao, 7, 250, Runnable::run).cleanup();
 
         ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
         ArgumentCaptor<Integer> limit = ArgumentCaptor.forClass(Integer.class);
@@ -91,7 +91,7 @@ class DispatchRuntimeEventCleanupTaskTest {
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(0);
 
         List<String> messages = captureInfoLogs(
-                () -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup());
+                () -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000, Runnable::run).cleanup());
 
         verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
         assertTrue(messages.stream().anyMatch(message -> message.contains("deleted=0")
@@ -103,7 +103,7 @@ class DispatchRuntimeEventCleanupTaskTest {
     void secondRunAfterCleanupDeletesZeroRows() {
         DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(1000, 400, 0);
-        DispatchRuntimeEventCleanupTask task = new DispatchRuntimeEventCleanupTask(dao, 30, 1000);
+        DispatchRuntimeEventCleanupTask task = new DispatchRuntimeEventCleanupTask(dao, 30, 1000, Runnable::run);
 
         task.cleanup();
         task.cleanup();
@@ -117,7 +117,7 @@ class DispatchRuntimeEventCleanupTaskTest {
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000)))
                 .thenThrow(new RuntimeException("db unavailable"));
 
-        assertDoesNotThrow(() -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup());
+        assertDoesNotThrow(() -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000, Runnable::run).cleanup());
 
         verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
     }
@@ -127,7 +127,7 @@ class DispatchRuntimeEventCleanupTaskTest {
         DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
         when(dao.deleteExpiredMessageBatch(any(Date.class), eq(0))).thenReturn(0);
 
-        new DispatchRuntimeEventCleanupTask(dao, 30, 0).cleanup();
+        new DispatchRuntimeEventCleanupTask(dao, 30, 0, Runnable::run).cleanup();
 
         verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(0));
     }
