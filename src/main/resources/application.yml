@@ -182,6 +182,10 @@ autowonder:
       retry-delay-ms: ${AUTOWONDER_DISPATCH_RECOVERY_RETRY_DELAY_MS:30000}
     binding:
       timeout-ms: ${AUTOWONDER_DISPATCH_BINDING_TIMEOUT_MS:1800000}
+    events:
+      retention-days: ${AUTOWONDER_DISPATCH_EVENTS_RETENTION_DAYS:30}
+      cleanup-batch-size: ${AUTOWONDER_DISPATCH_EVENTS_CLEANUP_BATCH_SIZE:1000}
+      cleanup-fixed-delay-ms: ${AUTOWONDER_DISPATCH_EVENTS_CLEANUP_FIXED_DELAY_MS:3600000}
   im:
     notification:
       dlq-stream-key: ${AUTOWONDER_IM_NOTIFICATION_DLQ_STREAM_KEY:autowonder:im-notification:dlq}

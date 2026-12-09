@@ -1,0 +1,155 @@
+package com.aliyun.autowonder.dispatch;
+
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class DispatchRuntimeEventCleanupTaskTest {
+
+    @Test
+    void deletesInBatchesUntilReturnedCountIsBelowBatchSize() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(1000, 1000, 300);
+        long now = System.currentTimeMillis();
+
+        new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup();
+
+        ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
+        ArgumentCaptor<Integer> limit = ArgumentCaptor.forClass(Integer.class);
+        verify(dao, times(3)).deleteExpiredMessageBatch(cutoff.capture(), limit.capture());
+        assertEquals(List.of(1000, 1000, 1000), limit.getAllValues());
+        for (Date value : cutoff.getAllValues()) {
+            assertCutoffApproximatelyDaysAgo(value, 30, now);
+        }
+    }
+
+    @Test
+    void defaultRetentionAndBatchSizeDriveCutoffAndLimit() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(0);
+        long now = System.currentTimeMillis();
+
+        new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup();
+
+        ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
+        ArgumentCaptor<Integer> limit = ArgumentCaptor.forClass(Integer.class);
+        verify(dao).deleteExpiredMessageBatch(cutoff.capture(), limit.capture());
+        assertEquals(1000, limit.getValue());
+        assertCutoffApproximatelyDaysAgo(cutoff.getValue(), 30, now);
+    }
+
+    @Test
+    void configuredRetentionAndBatchSizeOverrideDefaults() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(250))).thenReturn(0);
+        long now = System.currentTimeMillis();
+
+        new DispatchRuntimeEventCleanupTask(dao, 7, 250).cleanup();
+
+        ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
+        ArgumentCaptor<Integer> limit = ArgumentCaptor.forClass(Integer.class);
+        verify(dao).deleteExpiredMessageBatch(cutoff.capture(), limit.capture());
+        assertEquals(250, limit.getValue());
+        assertCutoffApproximatelyDaysAgo(cutoff.getValue(), 7, now);
+    }
+
+    @Test
+    void emptyResultEndsAfterSingleBatchAndLogsZeroStatistics() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(0);
+
+        List<String> messages = captureInfoLogs(
+                () -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup());
+
+        verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
+        assertTrue(messages.stream().anyMatch(message -> message.contains("deleted=0")
+                        && message.contains("retentionDays=30")),
+                "0 行删除也应记录统计日志，实际日志=" + messages);
+    }
+
+    @Test
+    void secondRunAfterCleanupDeletesZeroRows() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000))).thenReturn(1000, 400, 0);
+        DispatchRuntimeEventCleanupTask task = new DispatchRuntimeEventCleanupTask(dao, 30, 1000);
+
+        task.cleanup();
+        task.cleanup();
+
+        verify(dao, times(3)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
+    }
+
+    @Test
+    void batchRuntimeExceptionEndsRoundWithoutPropagating() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        when(dao.deleteExpiredMessageBatch(any(Date.class), eq(1000)))
+                .thenThrow(new RuntimeException("db unavailable"));
+
+        assertDoesNotThrow(() -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup());
+
+        verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
+    }
+
+    private static void assertCutoffApproximatelyDaysAgo(Date cutoff, int days, long nowMillis) {
+        long expected = Duration.ofDays(days).toMillis();
+        long actual = nowMillis - cutoff.getTime();
+        assertTrue(Math.abs(actual - expected) <= Duration.ofHours(2).toMillis(),
+                "cutoff 应约为 " + days + " 天前，实际毫秒差=" + actual);
+    }
+
+    private static List<String> captureInfoLogs(Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(DispatchRuntimeEventCleanupTask.class);
+        Level previousLevel = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            action.run();
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previousLevel);
+            appender.stop();
+        }
+        return appender.events.stream()
+                .filter(event -> event.getLevel() == Level.INFO)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .toList();
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("dispatch-runtime-event-cleanup-task-test", null,
+                    PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
+    }
+}
