@@ -214,6 +214,12 @@ describe('WorkitemClarificationPanel 回复体验（R1/R2/R3/R4）', () => {
       ],
     });
     await screen.findByTestId('clarification-replying-indicator');
+    // 处理中的用户轮次徽标显示「执行中」，与排队中的「排队中」区分。
+    const processingBubble = screen.getAllByTestId('clarification-user-bubble')
+      .find((bubble) => bubble.textContent?.includes('正在处理的追问'));
+    expect(processingBubble).toBeDefined();
+    expect(within(processingBubble!.closest('.aw-clarify-msg') as HTMLElement)
+      .getByText('执行中')).toBeInTheDocument();
     server.use(
       http.get('/api/workitems/:workitemId/clarification-conversations/:conversationId', () =>
         okJson(queued ? withQueued : processing)),
@@ -968,7 +974,7 @@ describe('WorkitemClarificationPanel 权限与边界（验收 9 / 12）', () => 
     expect(turnCalls).toBe(0);
   });
 
-  it('队头开始执行后徽标与计数随最新详情快照消失，消息只渲染一次', async () => {
+  it('队头开始执行后徽标切换为执行中并隐藏计数，消息只渲染一次', async () => {
     const { queryClient } = await renderPanelWithConversation({
       processingStatus: 'PROCESSING',
       processingTurnId: 7,
@@ -998,6 +1004,8 @@ describe('WorkitemClarificationPanel 权限与边界（验收 9 / 12）', () => 
 
     await waitFor(() => expect(screen.queryByTestId('clarification-queued-count')).toBeNull());
     expect(screen.queryByText('排队中')).toBeNull();
+    // 派发后同一位置切换为「执行中」，消息仍只渲染一次。
+    expect(within(turnContainer(8)).getByText('执行中')).toBeInTheDocument();
     expect(screen.getAllByText('排队消息A')).toHaveLength(1);
   });
 });

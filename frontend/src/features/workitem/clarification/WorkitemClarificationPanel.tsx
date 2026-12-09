@@ -2319,12 +2319,15 @@ function TurnBubble({
   const isUser = turn.direction === 'IN' || turn.direction === 'INBOUND';
   const hasContent = !!turn.content && turn.content.trim().length > 0;
 
-  // 用户侧排队轮次带「排队中」徽标；撤回取消的用户轮次带「已撤回」，其余状态沿用既有映射。
+  // 用户侧排队轮次带「排队中」徽标，开始执行后同一位置切换为「执行中」；
+  // 撤回取消的用户轮次带「已撤回」，其余状态沿用既有映射。
   const statusTag = isUser && turn.status === 'QUEUED'
     ? <Tag>{t('clarification.queuedBadge')}</Tag>
-    : turn.status === 'CANCELED'
-      ? <Tag>{t(isUser ? 'clarification.withdrawn' : 'clarification.stopped')}</Tag>
-      : null;
+    : isUser && turn.status === 'PROCESSING'
+      ? <Tag>{t('clarification.processingBadge')}</Tag>
+      : turn.status === 'CANCELED'
+        ? <Tag>{t(isUser ? 'clarification.withdrawn' : 'clarification.stopped')}</Tag>
+        : null;
 
   const ownedContent = conversationNotice(turn.display?.content, 'content', t);
   const ownedError = conversationNotice(turn.display?.error, 'error', t);

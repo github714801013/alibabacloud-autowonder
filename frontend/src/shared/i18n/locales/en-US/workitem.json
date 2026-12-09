@@ -1327,6 +1327,7 @@
     "send": "Send",
     "stopped": "Stopped",
     "queuedBadge": "Queued",
+    "processingBadge": "Running",
     "queuedCount_one": "{{count}} message queued",
     "queuedCount_other": "{{count}} messages queued",
     "readOnlyHint": "This workspace is read-only. You cannot send messages.",

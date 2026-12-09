@@ -1292,6 +1292,7 @@
     "send": "发送",
     "stopped": "已终止",
     "queuedBadge": "排队中",
+    "processingBadge": "执行中",
     "queuedCount_other": "{{count}} 条排队中",
     "readOnlyHint": "当前工作空间为只读，无法发送消息",
     "withdraw": "撤回",
