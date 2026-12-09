@@ -27,6 +27,10 @@ public class DispatchRuntimeEventCleanupTask {
         this.batchSize = batchSize;
     }
 
+    /**
+     * 按固定延迟周期执行：以当前时间减去保留天数作为 cutoff，逐批物理删除 agent.message，
+     * 直到单批删除数不足批大小；单批异常记录后结束本轮，等待下一周期重试。
+     */
     @Scheduled(fixedDelayString = "${autowonder.dispatch.events.cleanup-fixed-delay-ms:3600000}")
     public void cleanup() {
         Calendar cal = Calendar.getInstance();

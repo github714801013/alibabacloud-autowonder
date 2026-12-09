@@ -26,6 +26,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+/** 纯 Mockito 单测：不启动 Spring Context，验证批删循环、保留期/批大小参数与异常边界。 */
 class DispatchRuntimeEventCleanupTaskTest {
 
     @Test
