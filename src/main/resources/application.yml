@@ -1,6 +1,11 @@
 spring:
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:local}
+  task:
+    scheduling:
+      # 二次开发：默认单线程调度器会被长时批删任务占用，导致企微连接维护等定时任务停摆；调大池避免相互饿死，上游同步时保留。
+      pool:
+        size: ${SPRING_TASK_SCHEDULING_POOL_SIZE:4}
   mvc:
     async:
       request-timeout: 180000
