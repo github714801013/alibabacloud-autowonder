@@ -657,6 +657,7 @@ CREATE TABLE IF NOT EXISTS `dispatch_runtime_event` (
   KEY `idx_workitem` (`tenant_id`, `workitem_id`, `id`),
   KEY `idx_dispatch` (`tenant_id`, `dispatch_id`, `id`),
 	KEY `idx_dispatch_event_type` (`tenant_id`, `dispatch_id`, `event_type`),
+	KEY `idx_gmt_create` (`gmt_create`),
 	UNIQUE KEY `uk_dispatch_event` (`tenant_id`, `dispatch_id`, `event_id`),
   KEY `idx_agent_step` (`tenant_id`, `agent_id`, `step_order`, `id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=10000 DEFAULT CHARSET=utf8mb4 COMMENT='派发运行时事件';

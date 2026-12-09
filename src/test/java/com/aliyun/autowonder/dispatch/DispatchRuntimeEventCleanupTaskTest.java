@@ -9,11 +9,19 @@ import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.yaml.snakeyaml.Yaml;
 
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Parameter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -111,6 +119,39 @@ class DispatchRuntimeEventCleanupTaskTest {
         assertDoesNotThrow(() -> new DispatchRuntimeEventCleanupTask(dao, 30, 1000).cleanup());
 
         verify(dao, times(1)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
+    }
+
+    @Test
+    void defaultCleanupSettingsDeclaredInCodeAndYml() throws Exception {
+        Constructor<?> constructor = DispatchRuntimeEventCleanupTask.class.getConstructors()[0];
+        Parameter[] parameters = constructor.getParameters();
+        assertEquals("${autowonder.dispatch.events.retention-days:30}",
+                parameters[1].getAnnotation(Value.class).value());
+        assertEquals("${autowonder.dispatch.events.cleanup-batch-size:1000}",
+                parameters[2].getAnnotation(Value.class).value());
+        Scheduled scheduled = DispatchRuntimeEventCleanupTask.class.getMethod("cleanup")
+                .getAnnotation(Scheduled.class);
+        assertEquals("${autowonder.dispatch.events.cleanup-fixed-delay-ms:3600000}",
+                scheduled.fixedDelayString());
+        Map<String, Object> root;
+        try (InputStream input = new FileInputStream("src/main/resources/application.yml")) {
+            root = new Yaml().load(input);
+        }
+        Map<String, Object> events = nestedMap(root, "autowonder", "dispatch", "events");
+        assertEquals("${AUTOWONDER_DISPATCH_EVENTS_RETENTION_DAYS:30}", events.get("retention-days"));
+        assertEquals("${AUTOWONDER_DISPATCH_EVENTS_CLEANUP_BATCH_SIZE:1000}", events.get("cleanup-batch-size"));
+        assertEquals("${AUTOWONDER_DISPATCH_EVENTS_CLEANUP_FIXED_DELAY_MS:3600000}", events.get("cleanup-fixed-delay-ms"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> nestedMap(Map<String, Object> root, String... keys) {
+        Map<String, Object> current = root;
+        for (String key : keys) {
+            Object next = current.get(key);
+            assertTrue(next instanceof Map, "缺少配置节点 " + key);
+            current = (Map<String, Object>) next;
+        }
+        return current;
     }
 
     private static void assertCutoffApproximatelyDaysAgo(Date cutoff, int days, long nowMillis) {

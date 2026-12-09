@@ -45,7 +45,7 @@ public class DispatchRuntimeEventCleanupTask {
             } while (deleted >= batchSize);
         } catch (RuntimeException e) {
             // 单批失败不阻断调度，异常留给下一周期重试。
-            log.warn("dispatch runtime event cleanup failed: {}", e.getMessage());
+            log.warn("dispatch runtime event cleanup failed", e);
         }
         log.info("dispatch runtime event cleanup deleted={} cutoff={} retentionDays={}",
                 totalDeleted, cutoff.getTime(), retentionDays);
