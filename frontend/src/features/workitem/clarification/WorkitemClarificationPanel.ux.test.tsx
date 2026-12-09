@@ -238,6 +238,10 @@ describe('WorkitemClarificationPanel 回复体验（R1/R2/R3/R4）', () => {
     await waitFor(() => expect(submitted).toMatchObject({ content: '运行中追加' }));
     await waitFor(() => expect(screen.getByTestId('clarification-queued-count'))
       .toHaveTextContent('1 条排队中'));
+    // 排队计数随输入框同列：位于 composer 内、输入壳（.aw-cl-input）正上方。
+    const queuedCount = screen.getByTestId('clarification-queued-count');
+    expect(screen.getByTestId('clarification-composer')).toContainElement(queuedCount);
+    expect(queuedCount.nextElementSibling).toHaveClass('aw-cl-input');
     const bubbles = screen.getAllByTestId('clarification-user-bubble');
     const queuedBubble = bubbles.find((bubble) => bubble.textContent?.includes('运行中追加'));
     expect(queuedBubble).toBeDefined();

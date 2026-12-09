@@ -426,10 +426,18 @@ html .aw-cl-field .ant-select { width: 100%; }
   padding: 20px 24px;
 }
 
-/* 手机全屏澄清：头部与会话操作允许换行，标题不再强制单行省略，避免 320px 下横向溢出。 */
+/* 手机全屏澄清：头部两行纵向堆叠且行内允许换行，标题不再强制单行省略，避免 320px 下横向溢出。 */
 @media (max-width: 767.98px) {
-  .aw-clarify-header-row {
-    flex-wrap: wrap !important;
+  .aw-clarification-panel.is-fullscreen .aw-cl-head-inner {
+    flex-wrap: wrap;
+  }
+
+  .aw-clarification-panel.is-fullscreen .aw-cl-head-inner > .aw-cl-head-row {
+    flex: 1 1 100%;
+  }
+
+  .aw-cl-head-row {
+    flex-wrap: wrap;
   }
 
   .aw-clarify-workitem-title {
@@ -437,34 +445,25 @@ html .aw-cl-field .ant-select { width: 100%; }
     white-space: normal !important;
   }
 
-  .aw-clarify-header-row > .ant-select {
-    width: 100% !important;
-  }
-
   /* 输入操作行两行布局：首行「附件 + 模板选择 + 发送」、次行「发送方式」。
      左组沿用组件内的 calc(100% - 112px) 限宽并只在组内换行，外层不换行；
      发送按钮贴右，并按目标图与首行垂直居中（首行控件 28.5px、按钮 38px，上移两者差的一半）。
      次行缩进 32.5px = 附件按钮实测 28.5px + 组内 gap 4px，使次行左边界与模板选择对齐。 */
-  .aw-clarify-input-actions {
+  .aw-cl-input-row {
     flex-wrap: nowrap;
   }
 
-  .aw-clarify-input-actions > div {
+  .aw-cl-input-row > div:first-child {
     flex-wrap: wrap;
   }
 
-  .aw-clarify-input-actions > button {
-    align-self: flex-start;
-    margin-top: calc((28.5px - 38px) / 2);
-  }
-
-  .aw-clarify-input-actions > div > [data-testid='clarification-template-select'] {
+  .aw-cl-input-row [data-testid='clarification-template-select'] {
     flex: 1 1 0;
     min-width: 0;
     width: auto !important;
   }
 
-  .aw-clarify-input-actions > div > [data-testid='clarification-send-mode-select'] {
+  .aw-cl-input-row [data-testid='clarification-send-mode-select'] {
     flex: 0 0 calc(100% - 32.5px);
     width: auto !important;
     margin-left: 32.5px;

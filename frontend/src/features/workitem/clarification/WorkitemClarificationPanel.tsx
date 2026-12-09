@@ -2047,11 +2047,6 @@ export function WorkitemClarificationPanel({
           />
         ) : (
         <div className="aw-cl-foot" style={immersiveEnabled && composerHidden ? { display: 'none' } : undefined}>
-          {queuedTurnCount > 0 && (
-            <div data-testid="clarification-queued-count" role="status" aria-live="polite">
-              {t('clarification.queuedCount', { count: queuedTurnCount })}
-            </div>
-          )}
           {streamTerminalAwaitingDetail && (
             <div
               data-testid="clarification-settling-notice"
@@ -2114,6 +2109,11 @@ export function WorkitemClarificationPanel({
               >
                 {t('clarification.readOnlyHint')}
               </Typography.Text>
+            )}
+            {queuedTurnCount > 0 && (
+              <div data-testid="clarification-queued-count" role="status" aria-live="polite">
+                {t('clarification.queuedCount', { count: queuedTurnCount })}
+              </div>
             )}
             <div className={composerDisabled ? 'aw-cl-input is-disabled' : 'aw-cl-input'}>
             <span className="aw-cl-grip" aria-hidden="true" />
