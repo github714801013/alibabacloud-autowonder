@@ -52,16 +52,16 @@ public class DeliveryProgressQueryCustomization {
     }
 
     /**
-     * 先输出投影事件，再为每个 dispatch 追加最新一条消息，保持活跃时间语义。
+     * 先按 dispatch 列表输出投影事件，再为每个 dispatch 追加最新一条消息，保持活跃时间语义。
      */
     static void streamProgress(DispatchRuntimeEventDao delegate, DeliveryProgressEventDao progressEventDao,
                                DispatchDao dispatchDao, long tenantId, long workitemId,
                                ResultHandler<DispatchRuntimeEventDO> handler) {
-        progressEventDao.streamForProgress(tenantId, workitemId, handler);
         List<DispatchDO> dispatches = dispatchDao.listByWorkitem(tenantId, workitemId);
-        if (dispatches == null) {
+        if (dispatches == null || dispatches.isEmpty()) {
             return;
         }
+        progressEventDao.streamForProgress(tenantId, dispatches.stream().map(DispatchDO::getId).toList(), handler);
         for (DispatchDO dispatch : dispatches) {
             DispatchRuntimeEventDO latest =
                     delegate.findLatestByDispatchAndType(tenantId, dispatch.getId(), "agent.message");

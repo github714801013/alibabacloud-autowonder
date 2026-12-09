@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -35,7 +36,7 @@ class DeliveryProgressQueryCustomizationTest {
             context.nextResultObject(streamed);
             handler.handleResult(context);
             return null;
-        }).when(progressEventDao).streamForProgress(eq(7L), eq(100L), any());
+        }).when(progressEventDao).streamForProgress(eq(7L), eq(List.of(10L, 11L)), any());
         when(dispatchDao.listByWorkitem(7L, 100L)).thenReturn(List.of(dispatch(10L), dispatch(11L)));
         when(delegate.findLatestByDispatchAndType(7L, 10L, "agent.message")).thenReturn(latest);
 
@@ -59,6 +60,7 @@ class DeliveryProgressQueryCustomizationTest {
         DeliveryProgressQueryCustomization.streamProgress(delegate, progressEventDao, dispatchDao, 7L, 100L,
                 context -> { });
 
+        verify(progressEventDao, never()).streamForProgress(anyLong(), any(), any());
         verify(delegate, never()).findLatestByDispatchAndType(any(), any(), any());
     }
 
@@ -77,7 +79,7 @@ class DeliveryProgressQueryCustomizationTest {
                     assertNotSame(delegate, primary);
                     when(dispatchDao.listByWorkitem(7L, 100L)).thenReturn(List.of());
                     primary.streamForProgress(7L, 100L, resultContext -> { });
-                    verify(progressEventDao).streamForProgress(eq(7L), eq(100L), any());
+                    verify(progressEventDao, never()).streamForProgress(anyLong(), any(), any());
                     primary.findLatestByDispatchAndType(7L, 10L, "agent.message");
                     verify(delegate).findLatestByDispatchAndType(7L, 10L, "agent.message");
                 });
