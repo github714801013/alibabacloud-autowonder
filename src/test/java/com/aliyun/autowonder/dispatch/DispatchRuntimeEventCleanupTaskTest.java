@@ -16,12 +16,13 @@ import org.yaml.snakeyaml.Yaml;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
-import java.lang.reflect.Parameter;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -124,11 +125,13 @@ class DispatchRuntimeEventCleanupTaskTest {
     @Test
     void defaultCleanupSettingsDeclaredInCodeAndYml() throws Exception {
         Constructor<?> constructor = DispatchRuntimeEventCleanupTask.class.getConstructors()[0];
-        Parameter[] parameters = constructor.getParameters();
-        assertEquals("${autowonder.dispatch.events.retention-days:30}",
-                parameters[1].getAnnotation(Value.class).value());
-        assertEquals("${autowonder.dispatch.events.cleanup-batch-size:1000}",
-                parameters[2].getAnnotation(Value.class).value());
+        List<String> valueDeclarations = Arrays.stream(constructor.getParameters())
+                .map(parameter -> parameter.getAnnotation(Value.class))
+                .filter(Objects::nonNull)
+                .map(Value::value)
+                .toList();
+        assertTrue(valueDeclarations.contains("${autowonder.dispatch.events.retention-days:30}"));
+        assertTrue(valueDeclarations.contains("${autowonder.dispatch.events.cleanup-batch-size:1000}"));
         Scheduled scheduled = DispatchRuntimeEventCleanupTask.class.getMethod("cleanup")
                 .getAnnotation(Scheduled.class);
         assertEquals("${autowonder.dispatch.events.cleanup-fixed-delay-ms:3600000}",
