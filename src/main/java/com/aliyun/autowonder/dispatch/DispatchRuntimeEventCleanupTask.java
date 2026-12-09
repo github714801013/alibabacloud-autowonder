@@ -64,13 +64,19 @@ public class DispatchRuntimeEventCleanupTask implements DisposableBean {
             log.info("dispatch runtime event cleanup still running, skip this round");
             return;
         }
-        executor.execute(() -> {
-            try {
-                cleanupExpired();
-            } finally {
-                running.set(false);
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try {
+                    cleanupExpired();
+                } finally {
+                    running.set(false);
+                }
+            });
+        } catch (RuntimeException e) {
+            // 提交失败（如关闭阶段执行器已停止）时复位标志，避免后续轮次被永久跳过。
+            running.set(false);
+            log.warn("dispatch runtime event cleanup submit failed", e);
+        }
     }
 
     /** 逐批删除过期 agent.message，直到单批删除数不足批大小；异常记录后结束本轮。 */

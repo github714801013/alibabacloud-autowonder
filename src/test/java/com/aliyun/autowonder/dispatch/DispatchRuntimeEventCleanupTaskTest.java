@@ -23,6 +23,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -119,8 +121,10 @@ class DispatchRuntimeEventCleanupTaskTest {
         DispatchRuntimeEventCleanupTask task = new DispatchRuntimeEventCleanupTask(dao, 30, 1000, queued::add);
 
         task.cleanup();
-        task.cleanup();
+        List<String> messages = captureInfoLogs(task::cleanup);
         assertEquals(1, queued.size(), "上一轮未结束时不得重复提交");
+        assertTrue(messages.stream().anyMatch(message -> message.contains("still running")),
+                "跳过本轮应记录 INFO，实际日志=" + messages);
 
         queued.remove(0).run();
         task.cleanup();
@@ -128,6 +132,23 @@ class DispatchRuntimeEventCleanupTaskTest {
 
         queued.remove(0).run();
         verify(dao, times(3)).deleteExpiredMessageBatch(any(Date.class), eq(1000));
+    }
+
+    @Test
+    void rejectedSubmissionResetsRunningFlag() {
+        DispatchRuntimeEventCleanupDao dao = mock(DispatchRuntimeEventCleanupDao.class);
+        Executor rejecting = runnable -> {
+            throw new RejectedExecutionException("executor stopped");
+        };
+        DispatchRuntimeEventCleanupTask task = new DispatchRuntimeEventCleanupTask(dao, 30, 1000, rejecting);
+
+        List<String> messages = captureLogs(() -> {
+            task.cleanup();
+            task.cleanup();
+        }, Level.WARN);
+
+        assertEquals(2, messages.stream().filter(message -> message.contains("submit failed")).count(),
+                "提交失败应复位标志，允许后续轮次重新提交，实际日志=" + messages);
     }
 
     @Test
@@ -194,12 +215,16 @@ class DispatchRuntimeEventCleanupTaskTest {
     }
 
     private static List<String> captureInfoLogs(Runnable action) {
+        return captureLogs(action, Level.INFO);
+    }
+
+    private static List<String> captureLogs(Runnable action, Level level) {
         Logger logger = (Logger) LogManager.getLogger(DispatchRuntimeEventCleanupTask.class);
         Level previousLevel = logger.getLevel();
         CapturingAppender appender = new CapturingAppender();
         appender.start();
         logger.addAppender(appender);
-        logger.setLevel(Level.INFO);
+        logger.setLevel(level);
         try {
             action.run();
         } finally {
@@ -208,7 +233,7 @@ class DispatchRuntimeEventCleanupTaskTest {
             appender.stop();
         }
         return appender.events.stream()
-                .filter(event -> event.getLevel() == Level.INFO)
+                .filter(event -> event.getLevel() == level)
                 .map(event -> event.getMessage().getFormattedMessage())
                 .toList();
     }
