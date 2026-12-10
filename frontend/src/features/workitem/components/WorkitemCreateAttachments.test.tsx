@@ -45,7 +45,7 @@ describe('WorkitemCreateAttachments', () => {
     const onRemove = vi.fn();
     render(<WorkitemCreateAttachments files={[]} onAdd={onAdd} onRemove={onRemove} />);
 
-    expect(screen.getByText('支持粘贴截图或选择文件；单个最大 5 MB，最多 10 个、总计 20 MB。')).toBeInTheDocument();
+    expect(screen.getByText('支持粘贴截图或选择文件；单个最大 10 MB，最多 10 个、总计 50 MB。')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '移除附件 note.txt' })).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('workitem-create-file-input'), {
@@ -123,7 +123,7 @@ describe('WorkitemCreateAttachments', () => {
     );
 
     expect(screen.getByRole('alert')).toHaveTextContent('附件已存在：A.TXT');
-    expect(screen.queryByText('支持粘贴截图或选择文件；单个最大 5 MB，最多 10 个、总计 20 MB。')).not.toBeInTheDocument();
+    expect(screen.queryByText('支持粘贴截图或选择文件；单个最大 10 MB，最多 10 个、总计 50 MB。')).not.toBeInTheDocument();
     expect(screen.getByText('a.txt')).toBeInTheDocument();
   });
 });

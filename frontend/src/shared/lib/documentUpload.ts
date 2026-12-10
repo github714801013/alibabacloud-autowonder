@@ -7,8 +7,8 @@ import { i18n } from '@/shared/i18n';
  */
 
 export const DOCUMENT_MAX_DOCUMENTS = 10;
-export const DOCUMENT_MAX_FILE_BYTES = 5 * 1024 * 1024;
-export const DOCUMENT_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+export const DOCUMENT_MAX_FILE_BYTES = 10 * 1024 * 1024;
+export const DOCUMENT_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
 // Omit accept so file pickers allow every format, including files without an extension.
 export const DOCUMENT_ACCEPT_ATTRIBUTE = undefined;

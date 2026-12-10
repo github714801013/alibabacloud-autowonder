@@ -44,8 +44,8 @@ public class RequirementDocumentService {
     public static final String PREFIX = "requirements/";
     public static final String CLARIFICATION_FILENAME = "clarification.md";
     private static final int MAX_DOCUMENTS = 10;
-    private static final long MAX_TOTAL_BYTES = 20L * 1024L * 1024L;
-    private static final long MAX_FILE_BYTES = 5L * 1024L * 1024L;
+    private static final long MAX_TOTAL_BYTES = 50L * 1024L * 1024L;
+    private static final long MAX_FILE_BYTES = 10L * 1024L * 1024L;
 
     /** Archive guards for .zip and .docx; entry cap matches SkillPackageService.MAX_ENTRIES. */
     static final int MAX_ZIP_ENTRIES = 500;

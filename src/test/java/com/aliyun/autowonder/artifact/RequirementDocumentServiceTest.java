@@ -547,7 +547,7 @@ class RequirementDocumentServiceTest {
 
     @Test
     void uploadRejectsImageAbovePerFileLimit() {
-        byte[] oversized = pngWithSize(5 * 1024 * 1024 + 1);
+        byte[] oversized = pngWithSize(10 * 1024 * 1024 + 1);
 
         assertThrows(BizException.class, () -> service.uploadMcp(3L, "big.png", oversized, 100L, 7L, null));
 
@@ -555,10 +555,10 @@ class RequirementDocumentServiceTest {
     }
 
     @Test
-    void uploadEnforcesAggregateSizeLimitAtTwentyMebibytes() {
+    void uploadEnforcesAggregateSizeLimitAtFiftyMebibytes() {
         ArtifactDO existing = new ArtifactDO();
         existing.setName("requirements/existing.md");
-        existing.setSize(15L * 1024L * 1024L);
+        existing.setSize(45L * 1024L * 1024L);
         when(artifactDao.listByWorkitemAndType(100L, 3L, RequirementDocumentService.TYPE))
                 .thenReturn(List.of(existing));
 
@@ -566,7 +566,7 @@ class RequirementDocumentServiceTest {
 
         ArtifactDO larger = new ArtifactDO();
         larger.setName("requirements/existing.md");
-        larger.setSize(16L * 1024L * 1024L);
+        larger.setSize(46L * 1024L * 1024L);
         when(artifactDao.listByWorkitemAndType(100L, 3L, RequirementDocumentService.TYPE))
                 .thenReturn(List.of(larger));
 

@@ -38,8 +38,8 @@ describe('documentUpload rules', () => {
     expect(pastedFileForUpload(file('README'))).toHaveProperty('name', 'README');
   });
 
-  it('rejects a file above the 5 MB single-file limit', () => {
-    expect(validateDocumentSelection([file('big.pdf', { size: 5 * 1024 * 1024 + 1 })], emptyContext)).toEqual({
+  it('rejects a file above the 10 MB single-file limit', () => {
+    expect(validateDocumentSelection([file('big.pdf', { size: 10 * 1024 * 1024 + 1 })], emptyContext)).toEqual({
       ok: false,
       message: DOCUMENT_UPLOAD_MESSAGES.fileTooLarge,
     });
@@ -65,8 +65,8 @@ describe('documentUpload rules', () => {
     });
   });
 
-  it('rejects a selection that would push the total beyond 20 MB', () => {
-    const context = { existingCount: 1, existingNames: ['old.md'], existingTotalBytes: 19 * 1024 * 1024 };
+  it('rejects a selection that would push the total beyond 50 MB', () => {
+    const context = { existingCount: 1, existingNames: ['old.md'], existingTotalBytes: 49 * 1024 * 1024 };
     expect(validateDocumentSelection([file('new.md', { size: 2 * 1024 * 1024 })], context)).toEqual({
       ok: false,
       message: DOCUMENT_UPLOAD_MESSAGES.totalTooLarge,

@@ -37,8 +37,8 @@ public class WorkitemCliUploadTokenService {
     public static final Duration TOKEN_TTL = Duration.ofMinutes(30);
     public static final List<String> SUPPORTED_EXTENSIONS = RequirementDocumentService.SUPPORTED_EXTENSIONS;
     public static final int MAX_FILES = 10;
-    public static final long MAX_FILE_SIZE_BYTES = 5L * 1024L * 1024L;
-    public static final long MAX_TOTAL_SIZE_BYTES = 20L * 1024L * 1024L;
+    public static final long MAX_FILE_SIZE_BYTES = 10L * 1024L * 1024L;
+    public static final long MAX_TOTAL_SIZE_BYTES = 50L * 1024L * 1024L;
 
     private static final Set<WorkspaceAccessLevel> WRITE_LEVELS =
             Set.of(WorkspaceAccessLevel.READ_WRITE, WorkspaceAccessLevel.ADMIN);

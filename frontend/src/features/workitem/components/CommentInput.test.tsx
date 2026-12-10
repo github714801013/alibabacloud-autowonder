@@ -477,7 +477,7 @@ describe('CommentInput attachments', () => {
   it('rejects oversized, duplicate and over-count selections including existing documents', () => {
     const { rerender } = render(<CommentInput workitemId="1" documents={[artifact()]} />);
     select(file());
-    const large = file('large.txt'); Object.defineProperty(large, 'size', { value: 5 * 1024 * 1024 + 1 }); select(large);
+    const large = file('large.txt'); Object.defineProperty(large, 'size', { value: 10 * 1024 * 1024 + 1 }); select(large);
     expect(message.error).toHaveBeenCalledTimes(2);
     rerender(<CommentInput workitemId="1" documents={Array.from({ length: 10 }, (_, index) => artifact(`${index}.md`, index))} />);
     select(file()); expect(message.error).toHaveBeenCalledTimes(3);
@@ -495,7 +495,7 @@ describe('CommentInput attachments', () => {
   });
 
   it('rejects directories and the cumulative total size before uploading', () => {
-    render(<CommentInput workitemId="1" documents={[{ ...artifact(), size: 20 * 1024 * 1024 }]} />);
+    render(<CommentInput workitemId="1" documents={[{ ...artifact(), size: 50 * 1024 * 1024 }]} />);
     select(file('new.md'));
     fireEvent.drop(screen.getByTestId('comment-attachment-dropzone'), { dataTransfer: {
       types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true }) }],

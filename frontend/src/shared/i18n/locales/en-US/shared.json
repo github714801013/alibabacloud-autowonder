@@ -49,8 +49,8 @@
     "manual": "Copy this content manually: #{key}"
   },
   "upload": {
-    "fileTooLarge": "Each attachment must be 5 MB or smaller.",
-    "totalTooLarge": "Requirement and design attachments must total 20 MB or less.",
+    "fileTooLarge": "Each attachment must be 10 MB or smaller.",
+    "totalTooLarge": "Requirement and design attachments must total 50 MB or less.",
     "directory": "Folders cannot be uploaded. Drop files instead.",
     "noLocalFile": "No uploadable files found. Drop files from your device.",
     "unsupportedType": "Only these file types can be uploaded: {{extensions}}.",

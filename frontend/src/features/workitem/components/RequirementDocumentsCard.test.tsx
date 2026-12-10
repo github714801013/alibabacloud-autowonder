@@ -48,7 +48,7 @@ describe('RequirementDocumentsCard', () => {
 
     expect(screen.getByText('附件')).toBeInTheDocument();
     expect(screen.getByText(/暂无附件/)).toBeInTheDocument();
-    expect(screen.getByText(/最多 10 个.*20 MB/)).toBeInTheDocument();
+    expect(screen.getByText(/最多 10 个.*50 MB/)).toBeInTheDocument();
   });
 
   it('uploads a selected PNG file', async () => {

@@ -124,12 +124,12 @@ describe('WorkitemCreatePage attachments', () => {
 
     fireEvent.paste(screen.getByLabelText('描述'), {
       clipboardData: clipboardWith([
-        new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'huge.png', { type: 'image/png' }),
+        new File([new Uint8Array(10 * 1024 * 1024 + 1)], 'huge.png', { type: 'image/png' }),
       ]),
     });
 
     expect(screen.queryByText(/^粘贴-.*\.png$/)).not.toBeInTheDocument();
-    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('单个附件大小不能超过 5 MB'));
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('单个附件大小不能超过 10 MB'));
   });
 
   it('still opens the created work item when the attachment upload fails', async () => {
