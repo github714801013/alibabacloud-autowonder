@@ -59,6 +59,24 @@ class AgentConversationElicitationDaoTest {
     }
 
     @Test
+    void latestQuestionByTurnKeepsOnlyNewestToolCard() {
+        dao.insertIfAbsent(pending("mcpq-old"));
+        AgentConversationElicitationDO expired = pending("mcpq-new");
+        expired.setStatus("EXPIRED");
+        dao.insertIfAbsent(expired);
+        dao.insertIfAbsent(pending("acp-card"));
+
+        AgentConversationElicitationDO latest = dao.findLatestQuestionByTurn(TENANT, TURN,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%");
+        assertNotNull(latest);
+        assertEquals("mcpq-new", latest.getRequestId());
+        assertNull(dao.findLatestQuestionByTurn(TENANT, TURN + 1,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%"));
+        assertNull(dao.findLatestQuestionByTurn(TENANT + 1, TURN,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%"));
+    }
+
+    @Test
     void negotiatedQuestionIdentitySurvivesReload() {
         AgentConversationElicitationDO row = pending("delivery");
         row.setAnswerProtocolVersion(1);

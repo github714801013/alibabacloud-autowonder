@@ -181,6 +181,15 @@
         WHERE tenant_id = #{tenantId} AND turn_id = #{turnId}
           AND request_id NOT LIKE #{excludedRequestIdPrefix}
     </select>
+    <!-- 二次开发：答题卡超时收口，ACK 前取本轮最后一个平台工具卡，判断模型是否在没有答案时继续发言；
+         只取判定所需列，避免搬运 schema_json/message 等大字段；上游同步时保留。 -->
+    <select id="findLatestQuestionByTurn" resultMap="BaseResultMap">
+        SELECT id, tenant_id, conversation_id, turn_id, request_id, status, answer_json
+        FROM agent_conversation_elicitation
+        WHERE tenant_id = #{tenantId} AND turn_id = #{turnId}
+          AND request_id LIKE #{requestIdPattern}
+        ORDER BY id DESC LIMIT 1
+    </select>
     <select id="listAnswerDeliveries" resultMap="BaseResultMap">
         SELECT * FROM (
             SELECT <include refid="BaseColumns"/> FROM agent_conversation_elicitation

@@ -1071,6 +1071,139 @@ class AgentConversationServiceTest {
         verifyNoInteractions(publisher);
     }
 
+    /** 答题卡超时未答后，模型在同一轮继续发出的正文不得作为普通回复展示。 */
+    @Test
+    void clarificationAckSuppressesModelReplyAfterQuestionToolExpired() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(701L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var expired = new AgentConversationElicitationDO();
+        expired.setStatus("EXPIRED");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(expired);
+        svc.setEventPublisher(publisher);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null,
+                "阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", null);
+
+        var out = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(out.capture());
+        assertNotEquals("阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", out.getValue().getContent());
+        assertEquals("CANCELED", out.getValue().getStatus());
+        var display = ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext());
+        assertNotNull(display);
+        assertEquals("QUESTION_EXPIRED", display.content().code());
+        verifyNoInteractions(publisher);
+    }
+
+    /** 企微渠道命中超时收口时只投递系统提示，不得把模型正文发进群。 */
+    @Test
+    void clarificationAckSendsOnlySystemNoticeToWecomAfterQuestionExpired() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel(ImReplyDeliveryService.CHANNEL_WECOM);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        ConversationChannelSink sink = mock(ConversationChannelSink.class);
+        when(sinkRegistry.find(ImReplyDeliveryService.CHANNEL_WECOM)).thenReturn(sink);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var expired = new AgentConversationElicitationDO();
+        expired.setStatus("EXPIRED");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(expired);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "模型正文", null);
+        commitTransactionSynchronizations();
+
+        verify(sink).deliverReply(eq(conv), argThat(content -> content != null && !"模型正文".equals(content)),
+                any());
+    }
+
+    /** 超时后又追问并已获得答案时，最终回复属于正常延续，不得被误杀。 */
+    @Test
+    void clarificationAckKeepsModelReplyWhenLatestQuestionWasAnswered() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var answered = new AgentConversationElicitationDO();
+        answered.setStatus("ANSWERED");
+        answered.setAnswerJson("{\"q0\":\"A\"}");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(answered);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "已按补充信息整理", null);
+
+        var out = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(out.capture());
+        assertEquals("已按补充信息整理", out.getValue().getContent());
+        assertEquals("SUCCESS", out.getValue().getStatus());
+        assertNull(ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext()));
+    }
+
+    /** 执行器提前放弃工具调用、卡片在 ACK 时仍为 PENDING，同样按超时收口。 */
+    @Test
+    void clarificationAckSuppressesModelReplyWhileQuestionStillPending() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var pending = new AgentConversationElicitationDO();
+        pending.setStatus("PENDING");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(pending);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null,
+                "阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", null);
+
+        var out = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(out.capture());
+        assertNotEquals("阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", out.getValue().getContent());
+        assertEquals("CANCELED", out.getValue().getStatus());
+        var display = ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext());
+        assertNotNull(display);
+        assertEquals("QUESTION_EXPIRED", display.content().code());
+    }
+
     /** 执行器结束轮次后卡片仍要保留：置 EXPIRED 并唤醒工具等待线程，不能标成已取消。 */
     @ParameterizedTest
     @NullSource

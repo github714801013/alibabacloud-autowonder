@@ -63,6 +63,8 @@ public class AgentConversationService {
     private static final String STATUS_PROCESSING = "PROCESSING";
     private static final String STATUS_QUEUED = "QUEUED";
     private static final String STATUS_CANCELED = "CANCELED";
+    private static final String STATUS_PENDING = "PENDING";
+    private static final String STATUS_EXPIRED = "EXPIRED";
     private static final String DIRECTION_IN = "IN";
     private static final String PROTOCOL_FEATURE_TURN_CANCEL = "CONVERSATION_TURN_CANCEL";
     private static final String PROTOCOL_FEATURE_ACP_INTERACTION = "CONVERSATION_ACP_INTERACTION_V1";
@@ -732,10 +734,19 @@ public class AgentConversationService {
                 }
                 return effects;
             }
+            // 二次开发：答题卡在 ACK 时仍未获得答案（仍 PENDING 或已超时）时，模型在工具返回后的
+            // 续写不能作为普通答复发布；上游同步时保留。
+            boolean questionExpiredAck = isQuestionExpiredAck(tenantId, turnId, status, replyMarkdown);
+            if (questionExpiredAck) {
+                log.info("conversation ack treated as question timeout tenantId={} conversationId={} turnId={}",
+                        tenantId, conversationId, turnId);
+            }
+            String finalStatus = questionExpiredAck ? STATUS_CANCELED : status;
+            String finalError = questionExpiredAck ? null : error;
             int finalized = expectedAttempt == null || expectedAttempt <= 0
-                    ? turnDao.updateInboundStatusIfProcessing(tenantId, conversationId, turnId, status, error)
+                    ? turnDao.updateInboundStatusIfProcessing(tenantId, conversationId, turnId, finalStatus, finalError)
                     : turnDao.updateInboundStatusIfProcessingAttempt(tenantId, conversationId,
-                            turnId, status, error, expectedAttempt);
+                            turnId, finalStatus, finalError, expectedAttempt);
             if (finalized != 1) {
                 log.warn("conversation ack ignored: turn not active IN PROCESSING conversationId={} turnId={}",
                         conversationId, turnId);
@@ -752,7 +763,7 @@ public class AgentConversationService {
             if (conversationUsageService != null) {
                 conversationUsageService.recordTurnUsage(tenantId, conv, turnId, usage);
             }
-            publishClarificationReply(tenantId, conv, inboundTurn, turnId, status, replyMarkdown);
+            publishClarificationReply(tenantId, conv, inboundTurn, turnId, finalStatus, replyMarkdown);
             if (cliSessionId != null && !cliSessionId.isEmpty()) {
                 convDao.updateCliSessionRef(tenantId, conversationId, cliSessionId);
                 conv.setCliSessionRef(cliSessionId);
@@ -761,48 +772,56 @@ public class AgentConversationService {
             out.setTenantId(tenantId);
             out.setConversationId(conversationId);
             out.setDirection("OUT");
-            out.setContent(STATUS_CANCELED.equalsIgnoreCase(status)
-                    ? canceledReplyContent(replyMarkdown)
-                    : outboundReplyContent(conv.getChannel(), replyMarkdown, error));
-            if (inboundTurn.getSourceContext() == null && (replyMarkdown == null || replyMarkdown.isBlank())) {
-                String code = STATUS_CANCELED.equalsIgnoreCase(status) ? "CANCELED"
-                        : error != null && !error.isBlank() ? "REPLY_FAILED" : "EMPTY_OUTPUT";
-                out.setSourceContext(ConversationTurnDisplay.source(conv.getChannel(), "content", code,
-                        "REPLY_FAILED".equals(code) ? java.util.Map.of("detail", error) : java.util.Map.of()));
+            if (questionExpiredAck) {
+                out.setContent(com.aliyun.autowonder.common.i18n.SystemMessages.render(
+                        "conversation.question_wait_expired", null,
+                        "The waiting period for an answer ended. Continue with a new message."));
+                out.setSourceContext(ConversationTurnDisplay.source(conv.getChannel(), "content",
+                        "QUESTION_EXPIRED", java.util.Map.of()));
+            } else {
+                out.setContent(STATUS_CANCELED.equalsIgnoreCase(status)
+                        ? canceledReplyContent(replyMarkdown)
+                        : outboundReplyContent(conv.getChannel(), replyMarkdown, error));
+                if (inboundTurn.getSourceContext() == null && (replyMarkdown == null || replyMarkdown.isBlank())) {
+                    String code = STATUS_CANCELED.equalsIgnoreCase(status) ? "CANCELED"
+                            : error != null && !error.isBlank() ? "REPLY_FAILED" : "EMPTY_OUTPUT";
+                    out.setSourceContext(ConversationTurnDisplay.source(conv.getChannel(), "content", code,
+                            "REPLY_FAILED".equals(code) ? java.util.Map.of("detail", error) : java.util.Map.of()));
+                }
             }
             out.setRequestId(currentRequestId());
-            out.setStatus(status);
-            out.setError(error);
-            preserveFullError(out, error);
+            out.setStatus(finalStatus);
+            out.setError(finalError);
+            preserveFullError(out, finalError);
             // 企微终态进群：FAILED/CANCELED 与空回复成功也入持久队列；群安全文案由 sink 按入站终态渲染，OUT 原文/诊断不改写。
             boolean wecom = ImReplyDeliveryService.CHANNEL_WECOM.equals(conv.getChannel());
-            boolean replyToChannel = "SUCCESS".equalsIgnoreCase(status)
+            boolean replyToChannel = "SUCCESS".equalsIgnoreCase(finalStatus)
                     ? replyMarkdown != null || wecom
-                    : wecom && ("FAILED".equalsIgnoreCase(status)
-                            || STATUS_CANCELED.equalsIgnoreCase(status));
+                    : wecom && ("FAILED".equalsIgnoreCase(finalStatus)
+                            || STATUS_CANCELED.equalsIgnoreCase(finalStatus));
             boolean deliveryMarked = replyToChannel && markImReplyDeliverable(conv, turnId, out);
             turnDao.insert(out);
             convDao.updateStatusAndLastTurn(tenantId, conversationId, "ACTIVE", new Date());
-            if (STATUS_CANCELED.equalsIgnoreCase(status)) {
+            if (STATUS_CANCELED.equalsIgnoreCase(finalStatus)) {
                 cancelPendingCancelTimeout(turnId);
                 publishCanceledStatusEvent(tenantId, conversationId, turnId);
             } else {
-                publishAckTerminalStatusEvent(tenantId, conversationId, turnId, status);
-                if ("FAILED".equalsIgnoreCase(status)
+                publishAckTerminalStatusEvent(tenantId, conversationId, turnId, finalStatus);
+                if ("FAILED".equalsIgnoreCase(finalStatus)
                         && WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())) {
-                    publishDispatchFailed(conv, inboundTurn, error);
+                    publishDispatchFailed(conv, inboundTurn, finalError);
                 }
             }
             PendingChannelReply channelReply = null;
             if (replyToChannel) {
                 String sourceExternalMsgId = inboundTurn == null ? null : inboundTurn.getExternalMsgId();
                 channelReply = new PendingChannelReply(conv,
-                        replyMarkdown != null ? replyMarkdown : out.getContent(),
+                        (questionExpiredAck || replyMarkdown == null) ? out.getContent() : replyMarkdown,
                         sourceExternalMsgId, currentRequestId(), deliveryMarked ? out.getId() : null);
             }
             return new PostCommitEffects(channelReply, nextQueuedDispatch(tenantId, conv),
-                    terminalNotice(conv, status,
-                            channelReply == null ? null : channelReply.replyMarkdown(), error));
+                    terminalNotice(conv, finalStatus,
+                            channelReply == null ? null : channelReply.replyMarkdown(), finalError));
         });
     }
 
@@ -857,6 +876,22 @@ public class AgentConversationService {
     private boolean hasQuestionInTurn(Long tenantId, Long turnId) {
         return elicitationDao != null && elicitationDao.countByTurn(tenantId, turnId,
                 ConversationQuestionToolService.REQUEST_ID_PREFIX + "%") > 0;
+    }
+
+    /**
+     * 答题卡在 ACK 时仍未获得答案（工具等待到期、执行器提前放弃而 ACK 时才置 EXPIRED，或仍为
+     * PENDING）时，模型随后的续写不是对用户输入的答复，不能作为普通回复发布；上游同步时保留。
+     */
+    private boolean isQuestionExpiredAck(Long tenantId, Long turnId, String status,
+            String replyMarkdown) {
+        if (!"SUCCESS".equalsIgnoreCase(status) || replyMarkdown == null || replyMarkdown.isBlank()
+                || elicitationDao == null || turnId == null) return false;
+        AgentConversationElicitationDO latest = elicitationDao.findLatestQuestionByTurn(tenantId, turnId,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%");
+        if (latest == null) return false;
+        if (STATUS_PENDING.equals(latest.getStatus())) return true;
+        return STATUS_EXPIRED.equals(latest.getStatus())
+                && (latest.getAnswerJson() == null || latest.getAnswerJson().isBlank());
     }
 
     private void publishCanceledStatusEvent(Long tenantId, Long conversationId, Long turnId) {

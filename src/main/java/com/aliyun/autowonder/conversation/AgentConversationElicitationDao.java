@@ -25,6 +25,9 @@ public interface AgentConversationElicitationDao {
     /** 统计需要单独通知的同轮提问，不含以 excludedRequestIdPrefix 开头的平台工具卡片。 */
     int countByTurn(@Param("tenantId") long tenantId, @Param("turnId") long turnId,
             @Param("excludedRequestIdPrefix") String excludedRequestIdPrefix);
+    /** 取本轮最后一个指定前缀的提问卡，用于判断 ACK 时是否仍有未获答案的卡片；上游同步时保留。 */
+    AgentConversationElicitationDO findLatestQuestionByTurn(@Param("tenantId") long tenantId,
+            @Param("turnId") long turnId, @Param("requestIdPattern") String requestIdPattern);
     List<AgentConversationElicitationDO> listAnswerDeliveries(@Param("tenantId") long tenantId,
             @Param("conversationId") long conversationId);
     AgentConversationElicitationDO findByRequestIdForUpdate(@Param("tenantId") long tenantId,
