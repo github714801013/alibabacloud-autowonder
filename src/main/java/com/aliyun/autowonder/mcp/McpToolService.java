@@ -1288,7 +1288,7 @@ public class McpToolService {
                                 + workitemCliUploadTokenService.commandTemplate() + ". "
                                 + "Keep this legacy tool only as a fallback when the CLI is unavailable. "
                                 + "Accepts any file type, including spreadsheets and files without an extension. "
-                                + "At most 10 attachments, 5MB each, 20MB total per workitem. "
+                                + "At most 10 attachments, 10MB each, 50MB total per workitem. "
                                 + "Use contentMd only for Markdown/text/source-code content and contentBase64 for binary "
                                 + "files (including spreadsheets); "
                                 + "contentBase64 wins when both are set. "
