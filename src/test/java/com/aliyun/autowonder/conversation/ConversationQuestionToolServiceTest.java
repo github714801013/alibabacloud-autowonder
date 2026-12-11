@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -27,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
@@ -64,7 +66,7 @@ class ConversationQuestionToolServiceTest {
         when(runtimePresence.isExecutorOnline(7L)).thenReturn(true);
         when(runtimePresence.supportsProtocolFeature(7L, ConversationProtocolFeatures.ACP_INTERACTION))
                 .thenReturn(true);
-        when(elicitationDao.listPendingByConversation(1L, 10L)).thenReturn(List.of());
+        when(elicitationDao.listPendingByTurn(1L, 20L)).thenReturn(List.of());
     }
 
     @Test
@@ -162,14 +164,26 @@ class ConversationQuestionToolServiceTest {
     }
 
     @Test
-    void askRejectsWhileConversationHasPendingQuestion() {
-        when(elicitationDao.listPendingByConversation(1L, 10L))
+    void askRejectsWhileCurrentTurnHasPendingQuestion() {
+        when(elicitationDao.listPendingByTurn(1L, 20L))
                 .thenReturn(List.of(new AgentConversationElicitationDO()));
 
         BizException failure = assertThrows(BizException.class, () -> service.ask(principal(), args()));
 
         assertEquals(ErrorCode.CONFLICT.getCode(), failure.getCode());
         verify(elicitationDao, never()).insertIfAbsent(any());
+    }
+
+    /** 上一轮遗留的 PENDING 卡不再阻塞本轮提问：活跃阻塞只看本轮待答卡。 */
+    @Test
+    void askIgnoresPendingQuestionFromPreviousTurn() throws Exception {
+        when(elicitationDao.listPendingByConversation(1L, 10L))
+                .thenReturn(List.of(new AgentConversationElicitationDO()));
+        when(elicitationDao.listPendingByTurn(1L, 20L)).thenReturn(List.of());
+
+        Map<String, Object> result = askAndWake("ANSWERED", "{\"q1\":\"方案A\",\"q2\":[\"选项B\"]}");
+
+        assertEquals("answered", result.get("status"));
     }
 
     @Test
@@ -225,19 +239,30 @@ class ConversationQuestionToolServiceTest {
     }
 
     @Test
-    void waitTimeoutSettlesCardExpiredAndReturnsExpired() {
+    void waitTimeoutReturnsExpiredWithoutSettlingCard() {
         setField("waitSeconds", 1);
         when(elicitationDao.insertIfAbsent(any())).thenReturn(1);
-        when(elicitationDao.settleIfPending(eq(1L), eq(10L), any(), eq("EXPIRED"), isNull()))
-                .thenReturn(1);
 
         Map<String, Object> result = service.ask(principal(), args());
 
         assertEquals("expired", result.get("status"));
         assertFalse(result.containsKey("answers"));
-        verify(elicitationDao).settleIfPending(eq(1L), eq(10L), any(), eq("EXPIRED"), isNull());
-        verify(browserEventPublisher).publishServerEvent(eq(1L), eq(10L), eq(20L),
+        verify(elicitationDao, never()).settleIfPending(anyLong(), anyLong(), any(), any(), isNull());
+        verify(browserEventPublisher, never()).publishServerEvent(eq(1L), eq(10L), eq(20L),
                 eq("acp_elicitation_resolved"), any());
+    }
+
+    /** 工具等待窗口按配置闭合：窗口外到达的答案无法再唤醒工具调用。 */
+    @Test
+    void answerWindowClosesAfterConfiguredWait() {
+        setField("waitSeconds", 1);
+        AgentConversationElicitationDO fresh = new AgentConversationElicitationDO();
+        fresh.setGmtCreate(new Date());
+        AgentConversationElicitationDO stale = new AgentConversationElicitationDO();
+        stale.setGmtCreate(new Date(System.currentTimeMillis() - 2000L));
+
+        assertTrue(service.isAnswerWindowOpen(fresh));
+        assertFalse(service.isAnswerWindowOpen(stale));
     }
 
     @Test

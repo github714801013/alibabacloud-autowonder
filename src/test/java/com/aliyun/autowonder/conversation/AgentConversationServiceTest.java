@@ -1223,6 +1223,28 @@ class AgentConversationServiceTest {
         verify(elicitationService).notifySystemStopped(settled);
     }
 
+    /** 答案等待超时的 ACK 收口只结束轮次，卡片保持 PENDING 供迟到作答。 */
+    @Test
+    void ackQuestionTimeoutKeepsPendingCardAnswerable() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var pending = new AgentConversationElicitationDO();
+        pending.setStatus("PENDING");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(pending);
+        svc.setElicitationDao(elicitations);
+        stubAckSettlement(existingConversationWithSession(), "CANCELED", 701L);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "模型续写", null);
+
+        verify(elicitationService, never()).expirePendingForTurn(anyLong(), anyLong(), anyLong());
+        verify(elicitationService, never()).settlePendingForTurn(anyLong(), anyLong(), anyLong());
+        verify(elicitationService, never()).notifySystemStopped(any());
+        commitTransactionSynchronizations();
+        verify(elicitationService, never()).notifySystemStopped(any());
+    }
+
     /** 用户主动取消轮次时卡片应关闭，不能按超时卡片继续保留。 */
     @Test
     void ackCanceledClosesPendingQuestions() {
@@ -2955,6 +2977,29 @@ class AgentConversationServiceTest {
 
         assertEquals(AgentConversationService.PendingQuestionOutcome.INTERRUPT, reply.outcome());
         verify(turnDao, never()).insert(any());
+    }
+
+    /** 工具等待窗口已过的平台提问卡不能再消费群文本，否则答案会被吞掉。 */
+    @Test
+    void timedOutToolQuestionLetsGroupReplyStartANewTurn() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        AgentConversationElicitationDO question = pendingQuestion(
+                "{\"type\":\"object\",\"properties\":{\"q0\":{\"type\":\"string\"}}}");
+        question.setRequestId("mcpq-timed-out");
+        when(convDao.findByKey(1L, "WECOM", "conv-x", 3L))
+                .thenReturn(existingConversationWithSession());
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        when(elicitationService.listPending(1L, 77L)).thenReturn(java.util.List.of(question));
+        when(elicitationService.isAnswerWindowOpen(question)).thenReturn(false);
+
+        AgentConversationService.PendingQuestionReply reply = svc.tryAnswerPendingQuestion(
+                1L, 3L, "WECOM", "conv-x", "明天上线", "ext-1", "{}", false);
+
+        assertEquals(AgentConversationService.PendingQuestionOutcome.NONE, reply.outcome());
+        verify(turnDao, never()).insert(any());
+        verify(elicitationService, never()).reply(anyLong(), anyLong(), anyString(), anyString(),
+                anyString(), any());
     }
 
     @Test

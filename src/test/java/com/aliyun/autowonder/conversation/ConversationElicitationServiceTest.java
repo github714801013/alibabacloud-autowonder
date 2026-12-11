@@ -820,6 +820,80 @@ class ConversationElicitationServiceTest {
         verifyNoFrameSent();
     }
 
+    /** 超时收口后迟到的工具卡作答先落终态，再以 CONFLICT 交给前端 409 文本兜底。 */
+    @Test
+    void lateToolAnswerIsStoredThenReportedAsTurnInactive() {
+        var questionTool = mock(ConversationQuestionToolService.class);
+        service.setQuestionTool(questionTool);
+        when(dao.findByRequestId(1L, 10L, "mcpq-late")).thenReturn(pending("mcpq-late", 100L));
+        when(dao.settleIfPending(1L, 10L, "mcpq-late", "ANSWERED", "{\"q1\":\"A\"}")).thenReturn(1);
+        when(turnDao.findByConversationTurn(1L, 10L, 100L)).thenReturn(turn("IN", "CANCELED"));
+
+        BizException error = assertThrows(BizException.class, () ->
+                service.reply(1L, 10L, "mcpq-late", "accept", "{\"q1\":\"A\"}"));
+
+        assertEquals("conversation.elicitation_turn_inactive", error.getMessageKey());
+        verify(dao).settleIfPending(1L, 10L, "mcpq-late", "ANSWERED", "{\"q1\":\"A\"}");
+        verify(questionTool, never()).publishAnswer(anyLong(), anyLong(), anyLong(),
+                anyString(), anyString(), any());
+        verifyNoFrameSent();
+    }
+
+    /** 窗口已关但轮次尚未收口时不能落终态，否则 ACK 会误判为已作答并发布模型续写。 */
+    @Test
+    void lateToolAnswerAfterWaitWindowStaysPendingForAckTimeout() {
+        var questionTool = mock(ConversationQuestionToolService.class);
+        service.setQuestionTool(questionTool);
+        AgentConversationElicitationDO card = pending("mcpq-window", 100L);
+        when(dao.findByRequestId(1L, 10L, "mcpq-window")).thenReturn(card);
+        when(questionTool.isAnswerWindowOpen(card)).thenReturn(false);
+        when(turnDao.findByConversationTurn(1L, 10L, 100L)).thenReturn(turn("IN", "PROCESSING"));
+
+        BizException error = assertThrows(BizException.class, () ->
+                service.reply(1L, 10L, "mcpq-window", "accept", "{\"q1\":\"A\"}"));
+
+        assertEquals("conversation.elicitation_turn_inactive", error.getMessageKey());
+        verify(dao, never()).settleIfPending(anyLong(), anyLong(), anyString(), anyString(), any());
+        verify(questionTool, never()).publishAnswer(anyLong(), anyLong(), anyLong(),
+                anyString(), anyString(), any());
+        verifyNoFrameSent();
+    }
+
+    /** 等待窗口内到达的答案走原路：落终态并唤醒工具调用者。 */
+    @Test
+    void toolAnswerWithinWaitWindowSettlesAndWakesTool() {
+        var questionTool = mock(ConversationQuestionToolService.class);
+        service.setQuestionTool(questionTool);
+        AgentConversationElicitationDO card = pending("mcpq-live", 100L);
+        when(dao.findByRequestId(1L, 10L, "mcpq-live")).thenReturn(card);
+        when(questionTool.isAnswerWindowOpen(card)).thenReturn(true);
+        when(dao.settleIfPending(1L, 10L, "mcpq-live", "ANSWERED", "{\"q1\":\"A\"}")).thenReturn(1);
+        when(turnDao.findByConversationTurn(1L, 10L, 100L)).thenReturn(turn("IN", "PROCESSING"));
+        when(turnDao.findByConversationTurnForUpdate(1L, 10L, 100L)).thenReturn(turn("IN", "PROCESSING"));
+
+        service.reply(1L, 10L, "mcpq-live", "accept", "{\"q1\":\"A\"}");
+
+        verify(questionTool).publishAnswer(1L, 10L, 100L, "mcpq-live", "ANSWERED", "{\"q1\":\"A\"}");
+    }
+
+    /** 迟到作答在并发中被别的终态抢先时返回并发冲突，且不得唤醒工具等待者。 */
+    @Test
+    void lateToolAnswerLostToConcurrentSettleDoesNotNotifyTool() {
+        var questionTool = mock(ConversationQuestionToolService.class);
+        service.setQuestionTool(questionTool);
+        when(dao.findByRequestId(1L, 10L, "mcpq-late")).thenReturn(pending("mcpq-late", 100L));
+        when(dao.settleIfPending(1L, 10L, "mcpq-late", "ANSWERED", "{\"q1\":\"A\"}")).thenReturn(0);
+        when(turnDao.findByConversationTurn(1L, 10L, 100L)).thenReturn(turn("IN", "CANCELED"));
+
+        BizException error = assertThrows(BizException.class, () ->
+                service.reply(1L, 10L, "mcpq-late", "accept", "{\"q1\":\"A\"}"));
+
+        assertEquals("conversation.elicitation_concurrent", error.getMessageKey());
+        verify(questionTool, never()).publishAnswer(anyLong(), anyLong(), anyLong(),
+                anyString(), anyString(), any());
+        verifyNoFrameSent();
+    }
+
     @Test
     void replyRejectsUnsupportedAction() {
         when(dao.findByRequestId(1L, 10L, "req-1")).thenReturn(pending("req-1", 100L));
@@ -1018,28 +1092,43 @@ class ConversationElicitationServiceTest {
                 anyString(), anyString());
     }
 
-    /** 过期任务主卡到期时，同轮其余挂起卡也必须保留为 EXPIRED，而不是被当作取消撤下。 */
+    /** 超时收口保留平台提问卡：只有执行器侧挂起卡置 EXPIRED，工具等待者只唤醒不推终态。 */
     @Test
-    void expireForAttemptKeepsSiblingPendingCardsExpired() {
+    void expirePendingForTurnKeepsToolCardsPending() {
+        var questionTool = mock(ConversationQuestionToolService.class);
+        service.setQuestionTool(questionTool);
+        when(dao.listPendingByTurn(1L, 100L)).thenReturn(List.of(
+                pending("mcpq-tool", 100L), pending("req-1", 100L)));
+        when(dao.settleIfPending(anyLong(), anyLong(), anyString(), anyString(), any())).thenReturn(1);
+
+        List<AgentConversationElicitationDO> settled = service.expirePendingForTurn(1L, 10L, 100L);
+
+        assertEquals(1, settled.size());
+        assertEquals("req-1", settled.get(0).getRequestId());
+        verify(dao).settleIfPending(1L, 10L, "req-1", "EXPIRED", null);
+        verify(dao, never()).settleIfPending(1L, 10L, "mcpq-tool", "EXPIRED", null);
+        verify(questionTool).wake(10L, "mcpq-tool", "EXPIRED", null);
+    }
+
+    /** 过期任务命中主卡时只返回该卡用于停止轮次，不结算主卡或同轮其余挂起卡。 */
+    @Test
+    void expireForAttemptReturnsMatchedCardWithoutSettling() {
         AgentConversationElicitationDO main = pending("mcpq-main", 100L);
         main.setGmtCreate(new Date(0L));
         main.setDispatchAttempt(1);
         main.setExecutorId(9L);
-        AgentConversationElicitationDO sibling = pending("mcpq-sibling", 100L);
         when(dao.findByRequestIdForUpdate(1L, 10L, "mcpq-main")).thenReturn(main);
-        when(dao.listPendingByTurn(1L, 100L)).thenReturn(List.of(sibling));
-        when(dao.settleIfPending(1L, 10L, "mcpq-main", "EXPIRED", null)).thenReturn(1);
-        when(dao.settleIfPending(1L, 10L, "mcpq-sibling", "EXPIRED", null)).thenReturn(1);
         AgentConversationTurnDO turn = turn("IN", "PROCESSING");
         turn.setDispatchAttempt(1);
 
-        List<AgentConversationElicitationDO> settled = service.expireForAttempt(main, new Date(),
+        List<AgentConversationElicitationDO> matched = service.expireForAttempt(main, new Date(),
                 turn, conversation());
 
-        assertEquals(List.of("mcpq-main", "mcpq-sibling"),
-                settled.stream().map(AgentConversationElicitationDO::getRequestId).toList());
-        assertEquals(List.of("EXPIRED", "EXPIRED"),
-                settled.stream().map(AgentConversationElicitationDO::getStatus).toList());
+        assertEquals(List.of("mcpq-main"),
+                matched.stream().map(AgentConversationElicitationDO::getRequestId).toList());
+        assertEquals(List.of("PENDING"),
+                matched.stream().map(AgentConversationElicitationDO::getStatus).toList());
+        verify(dao, never()).settleIfPending(anyLong(), anyLong(), anyString(), anyString(), any());
     }
 
     /** 工具卡片在轮次终结后按 EXPIRED 唤醒等待者，前端才能把卡片按超时卡片保留。 */

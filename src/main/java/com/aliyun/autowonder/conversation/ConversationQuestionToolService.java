@@ -190,7 +190,9 @@ public class ConversationQuestionToolService {
         pending.put(key(conversationId, requestId), future);
         try {
             // shortcut: check-then-act 在跨实例并发下仍可能落两张 PENDING；需要严格单卡时给会话行加锁。
-            if (!elicitationDao.listPendingByConversation(tenantId, conversationId).isEmpty()) {
+            // 二次开发：只把本轮待答卡视为活跃阻塞；轮次已结束的卡片保持 PENDING 供用户
+            // 稍后作答，不阻塞后续提问；上游同步时保留。
+            if (!elicitationDao.listPendingByTurn(tenantId, turnId).isEmpty()) {
                 throw BizException.keyed(ErrorCode.CONFLICT, "conversation.question_pending", null,
                         "a question is already waiting in this conversation");
             }
@@ -272,17 +274,15 @@ public class ConversationQuestionToolService {
                     }
                 }
             }
-            int settled = elicitationDao.settleIfPending(tenantId, conversationId, requestId,
-                    STATUS_EXPIRED, null);
-            if (settled == 1) {
-                notifyResolved(tenantId, conversationId, turnId, requestId, STATUS_EXPIRED);
-                return answerPayload(STATUS_EXPIRED, null);
-            }
-            // 抢不到说明取消或回答刚好先到，按库里真实终态返回。
+            // 二次开发：等待到期只结束本次工具调用，不结算卡片（保持 PENDING 供用户
+            // 稍后作答，迟到回答由回答链路转成新消息）；上游同步时保留。
+            // 若取消或回答刚好先到，按库里真实终态返回。
             AgentConversationElicitationDO current =
                     elicitationDao.findByRequestId(tenantId, conversationId, requestId);
-            return current == null ? answerPayload(STATUS_EXPIRED, null)
-                    : answerPayload(current.getStatus(), current.getAnswerJson());
+            if (current != null && !STATUS_PENDING.equals(current.getStatus())) {
+                return answerPayload(current.getStatus(), current.getAnswerJson());
+            }
+            return answerPayload(STATUS_EXPIRED, null);
         } catch (InterruptedException e) {
             cancelOnInterrupt(tenantId, conversationId, turnId, requestId);
             Thread.currentThread().interrupt();
@@ -307,6 +307,16 @@ public class ConversationQuestionToolService {
     /** 工具创建的卡片带 {@code mcpq-} 前缀，回答链路据此与执行器上行卡片分流。 */
     public static boolean isToolRequest(String requestId) {
         return requestId != null && requestId.startsWith(REQUEST_ID_PREFIX);
+    }
+
+    // shortcut: 以 DB 秒级 gmt_create 估算截止时刻，与工具线程的毫秒截止有亚秒偏差；需要严格一致时改为共用同一 deadline。
+    /** 工具等待窗口是否仍开启：窗口关闭后到达的答案不会再唤醒工具调用，需按迟到作答转新消息。 */
+    boolean isAnswerWindowOpen(AgentConversationElicitationDO card) {
+        if (card == null || card.getGmtCreate() == null) {
+            return true;
+        }
+        long deadline = card.getGmtCreate().getTime() + Math.max(1, waitSeconds) * 1000L;
+        return System.currentTimeMillis() <= deadline;
     }
 
     private void publishOpened(long tenantId, long conversationId, long turnId, String requestId,

@@ -76,11 +76,7 @@ class ConversationQuestionExpiryTest {
         verify(transport,never()).sendReliableElicitationReply(any(),any(),anyLong());
     }
 
-    @Test void expiryPersistsExactStopAndOnlySendsTurnCancelAfterCommit() {
-        var other = new AgentConversationElicitationDO(); other.setTenantId(1L);other.setConversationId(10L);
-        other.setTurnId(100L);other.setRequestId("other");other.setStatus("PENDING");
-        when(questions.listPendingByTurn(1,100)).thenReturn(List.of(other));
-        when(questions.settleIfPending(1,10,"other","CANCELED",null)).thenReturn(1);
+    @Test void expiryPersistsExactStopAndKeepsCardPendingAfterCommit() {
         assertTrue(delivery.expireQuestion(question,cutoff));
         verifyNoInteractions(transport,browser);
         var order=inOrder(turns,questions);
@@ -91,12 +87,12 @@ class ConversationQuestionExpiryTest {
         assertEquals(7,context.getIntValue("actor"));
         assertEquals(2,context.getJSONObject("questionExpiryStop").getIntValue("attempt"));
         assertEquals(9,context.getJSONObject("questionExpiryStop").getLongValue("executorId"));
-        assertEquals("EXPIRED",question.getStatus()); assertNull(question.getAnswerId());
+        assertEquals("PENDING",question.getStatus()); assertNull(question.getAnswerId());
         assertNull(question.getDeliveryStatus()); assertEquals("Original question",question.getMessage());
         commit();
         verify(transport).sendCancelWithAttempt(argThat(c -> c.getExecutorId()==9L),eq(100L),eq(2));
-        verify(browser).publishCommittedServerEvent(eq(1L),eq(10L),eq(100L),eq("acp_elicitation_resolved"),
-                argThat(raw -> raw.contains("\"status\":\"EXPIRED\"") && !raw.contains("decline")));
+        verifyNoInteractions(browser);
+        verify(questions,never()).settleIfPending(anyLong(),anyLong(),anyString(),anyString(),any());
         noAnswers();
     }
     @Test void stopContextRetainsLongIdentityAndRejectsInvalidJson() {
@@ -123,7 +119,7 @@ class ConversationQuestionExpiryTest {
         TransactionSynchronizationManager.getSynchronizations().forEach(s -> s.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
         verifyNoInteractions(transport,browser); noAnswers();
     }
-    @ParameterizedTest @ValueSource(strings={"answer","decline","terminal","attempt","executor","age","claim"})
+    @ParameterizedTest @ValueSource(strings={"answer","decline","terminal","attempt","executor","age"})
     void staleCandidateNeverStopsWinner(String winner) {
         var snapshot = new AgentConversationElicitationDO();
         org.springframework.beans.BeanUtils.copyProperties(question,snapshot);
@@ -134,7 +130,6 @@ class ConversationQuestionExpiryTest {
             case "attempt" -> turn.setDispatchAttempt(3);
             case "executor" -> conv.setExecutorId(99L);
             case "age" -> question.setGmtCreate(new Date());
-            case "claim" -> when(questions.settleIfPending(1,10,"q","EXPIRED",null)).thenReturn(0);
         }
         assertFalse(delivery.expireQuestion(snapshot,cutoff)); commit();
         verify(turns,never()).updateProcessingSourceContext(anyLong(),anyLong(),any(),anyString());
@@ -232,12 +227,11 @@ class ConversationQuestionExpiryTest {
         verifyNoInteractions(transport);
     }
     @ParameterizedTest @ValueSource(strings={"ack","timeout","recovery"})
-    void systemFinalizationSettlesLeftoversWithoutPerQuestionRuntimeCancel(String path) {
+    void systemFinalizationKeepsLeftoversPendingForLateAnswer(String path) {
         assertTrue(delivery.expireQuestion(question,cutoff));commit(); clearInvocations(browser,transport);
         var leftover=new AgentConversationElicitationDO();org.springframework.beans.BeanUtils.copyProperties(question,leftover);
         leftover.setRequestId("leftover");leftover.setStatus("PENDING");
         when(questions.listPendingByTurn(1,100)).thenReturn(List.of(leftover));
-        when(questions.settleIfPending(1,10,"leftover","CANCELED",null)).thenReturn(1);
         if(path.equals("ack")) service.acknowledgeTurn(1L,9L,10L,100L,"SUCCESS",null,null,null,null,2);
         else if(path.equals("timeout")) service.handleQuestionExpiryTimeout(conv,100L,2);
         else {
@@ -245,9 +239,10 @@ class ConversationQuestionExpiryTest {
             when(turns.listStaleProcessingInboundByExecutor(eq(1L),eq(9L),any(),eq(100))).thenReturn(List.of(turn));
             service.recoverStaleTurnsForExecutor(1L,9L,Set.of(),true,new Date(),100);
         }
-        verify(questions).settleIfPending(1,10,"leftover","CANCELED",null);
-        verifyNoInteractions(browser,transport);commit();
-        verify(browser).publishCommittedServerEvent(eq(1L),eq(10L),eq(100L),eq("acp_elicitation_resolved"),contains("leftover"));
+        verify(questions,never()).settleIfPending(1,10,"leftover","CANCELED",null);
+        verify(questions,never()).settleIfPending(1,10,"leftover","EXPIRED",null);
+        verifyNoInteractions(transport);commit();
+        verify(browser,never()).publishCommittedServerEvent(eq(1L),eq(10L),eq(100L),eq("acp_elicitation_resolved"),contains("leftover"));
         noAnswers();
     }
     @Test void expiryCommittedBetweenDeliveryAdmissionAndSendSuppressesWireAnswer() {
@@ -261,15 +256,15 @@ class ConversationQuestionExpiryTest {
         verify(questions).closeAnswerDeliveriesForTurn(1,10,100);
     }
 
-    @Test void realBrowserPublisherDeliversSystemSettlementAfterCommit() {
+    @Test void realBrowserPublisherSendsNoSettlementWhenCardRemainsPending() {
         var realtime=mock(com.aliyun.autowonder.websocket.ConversationRealtimePublisher.class);
         var publisher=new ConversationBrowserEventPublisher();publisher.setConversationRealtimePublisher(realtime);
         elicitations.setBrowserEventPublisher(publisher);
         assertTrue(delivery.expireQuestion(question,cutoff));verifyNoInteractions(realtime);
         commit();
-        verify(realtime).publish(eq("conversation:10"),eq("CONVERSATION_TURN_EVENT"),any());
+        verifyNoInteractions(realtime);
     }
-    @Test void realBrowserPublisherDeliversTerminalExpiryAndLeftoverResolution() {
+    @Test void realBrowserPublisherDeliversOnlyTerminalStatusWithoutLeftoverResolution() {
         assertTrue(delivery.expireQuestion(question,cutoff));commit();
         var realtime=mock(com.aliyun.autowonder.websocket.ConversationRealtimePublisher.class);
         var publisher=new ConversationBrowserEventPublisher();publisher.setConversationRealtimePublisher(realtime);
@@ -277,9 +272,9 @@ class ConversationQuestionExpiryTest {
         var late=new AgentConversationElicitationDO();org.springframework.beans.BeanUtils.copyProperties(question,late);
         late.setRequestId("leftover");late.setStatus("PENDING");
         when(questions.listPendingByTurn(1,100)).thenReturn(List.of(late));
-        when(questions.settleIfPending(1,10,"leftover","CANCELED",null)).thenReturn(1);
         service.handleQuestionExpiryTimeout(conv,100L,2);verifyNoInteractions(realtime);commit();
-        verify(realtime,times(2)).publish(eq("conversation:10"),eq("CONVERSATION_TURN_EVENT"),any());
+        verify(realtime,times(1)).publish(eq("conversation:10"),eq("CONVERSATION_TURN_EVENT"),any());
+        verify(questions,never()).settleIfPending(1,10,"leftover","CANCELED",null);
     }
 
     @Test void lateQuestionRollbackNeverPublishesSettledOrRuntimeFrame() {

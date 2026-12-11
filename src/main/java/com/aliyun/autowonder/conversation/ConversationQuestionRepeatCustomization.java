@@ -39,6 +39,7 @@ public class ConversationQuestionRepeatCustomization {
             Set.of("ANSWERED", "DECLINED", "EXPIRED", "CANCELED");
     private static final String STATUS_PENDING = "PENDING";
     private static final String STATUS_ANSWERED = "ANSWERED";
+    private static final String STATUS_EXPIRED = "EXPIRED";
     private static final int LOOKBACK_LIMIT = 50;
 
     private final ConversationQuestionRepeatDao repeatDao;
@@ -81,7 +82,7 @@ public class ConversationQuestionRepeatCustomization {
         if (cards == null || cards.isEmpty()) {
             return joinPoint.proceed();
         }
-        boolean currentTurnPending = false;
+        AgentConversationElicitationDO currentTurnPending = null;
         AgentConversationElicitationDO answered = null;
         JSONObject answeredPayload = null;
         String answeredMatch = null;
@@ -98,7 +99,14 @@ public class ConversationQuestionRepeatCustomization {
             String status = card.getStatus();
             if (STATUS_PENDING.equals(status)) {
                 if (card.getTurnId() != null && card.getTurnId() == scope.turnId()) {
-                    currentTurnPending = true;
+                    if (currentTurnPending == null) {
+                        currentTurnPending = card;
+                    }
+                } else if (fallbackCard == null) {
+                    // 二次开发：轮次已结束仍保持 PENDING 的卡片视为已超时，回放 expired
+                    // 而非新建重复卡片；上游同步时保留。
+                    fallbackCard = card;
+                    fallbackMatch = match;
                 }
                 continue;
             }
@@ -119,26 +127,33 @@ public class ConversationQuestionRepeatCustomization {
                 fallbackMatch = match;
             }
         }
-        if (currentTurnPending) {
-            // shortcut: 当前轮已有同题待答卡时仍交回上游，保留「同一会话仅一个待答问题」的上游保护。
-            return joinPoint.proceed();
+        if (currentTurnPending != null) {
+            if (service.isAnswerWindowOpen(currentTurnPending)) {
+                // 工具仍在等待：交回上游按「同轮已有待答卡」拒绝重复提问，不提前回放超时。
+                return joinPoint.proceed();
+            }
+            // 二次开发：同轮待答卡的工具等待已到期，回放 expired，不新建重复卡片；
+            // 上游同步时保留。
+            return payload(STATUS_EXPIRED, null);
         }
         if (answered != null) {
-            logReuse(scope, answered, answeredMatch);
+            logReuse(scope, answered, answeredMatch, answered.getStatus());
             return payload(answered.getStatus(), answeredPayload);
         }
         if (fallbackCard != null) {
-            logReuse(scope, fallbackCard, fallbackMatch);
-            return payload(fallbackCard.getStatus(), null);
+            String fallbackStatus = STATUS_PENDING.equals(fallbackCard.getStatus())
+                    ? STATUS_EXPIRED : fallbackCard.getStatus();
+            logReuse(scope, fallbackCard, fallbackMatch, fallbackStatus);
+            return payload(fallbackStatus, null);
         }
         return joinPoint.proceed();
     }
 
     private static void logReuse(McpAccessTokenService.ExecutionScope scope,
-            AgentConversationElicitationDO card, String match) {
+            AgentConversationElicitationDO card, String match, String status) {
         log.info("question already asked, reuse conversationId={} turnId={} requestId={} status={} "
                         + "match={}", scope.conversationId(), scope.turnId(), card.getRequestId(),
-                card.getStatus(), match);
+                status, match);
     }
 
     private static Map<String, Object> payload(String status, JSONObject answers) {

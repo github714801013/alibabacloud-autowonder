@@ -1,6 +1,8 @@
 package com.aliyun.autowonder.conversation;
 
 import com.aliyun.autowonder.access.WorkspaceAccessLevel;
+import com.aliyun.autowonder.common.error.BizException;
+import com.aliyun.autowonder.common.error.ErrorCode;
 import com.aliyun.autowonder.json.JSON;
 import com.aliyun.autowonder.json.JSONObject;
 import com.aliyun.autowonder.mcp.McpAccessTokenService;
@@ -17,10 +19,12 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -161,23 +165,43 @@ class ConversationQuestionRepeatCustomizationTest {
         assertEquals("16", ((JSONObject) newest.get("answers")).getString("q1"));
     }
 
-    /** 当前轮已有同题 PENDING 时交回上游，保留上游单待答卡保护。 */
+    /** 当前轮同题 PENDING 且工具等待已到期时回放 expired，不再交回上游新建重复卡片。 */
     @Test
-    void currentTurnPendingFallsBackToUpstream() {
+    void currentTurnPendingReplaysExpiredWithoutNewCard() {
         String schema = schemaOf(List.of(field(HEADER, QUESTION, List.of("13", "16"))));
         AgentConversationElicitationDao elicitationDao = fallbackDao();
+        AgentConversationElicitationDO pending =
+                card(CURRENT_TURN, "mcpq-pending", "PENDING", schema, null);
+        pending.setGmtCreate(new Date(System.currentTimeMillis() - 2000L));
         ConversationQuestionToolService proxy = proxy(daoReturning(
-                card(CURRENT_TURN, "mcpq-pending", "PENDING", schema, null),
+                pending,
                 card(OLD_TURN, "mcpq-old", "ANSWERED", schema, "{\"q1\":\"13\"}")), elicitationDao);
 
         assertEquals("expired", proxy.ask(principal(CURRENT_TURN),
                 args(HEADER, QUESTION, "13", "16")).get("status"));
-        verify(elicitationDao, times(1)).insertIfAbsent(any());
+        verify(elicitationDao, never()).insertIfAbsent(any());
     }
 
-    /** 上一轮遗留的 PENDING 不阻塞更早的真实答案；只有遗留 PENDING 时放行上游。 */
+    /** 当前轮待答卡的工具等待仍在窗口内时交回上游，不提前告诉模型已超时。 */
     @Test
-    void previousTurnPendingDoesNotBlockAnswered() {
+    void currentTurnPendingWithinWaitWindowFallsBackToUpstream() {
+        String schema = schemaOf(List.of(field(HEADER, QUESTION, List.of("13", "16"))));
+        AgentConversationElicitationDao elicitationDao = fallbackDao();
+        when(elicitationDao.listPendingByTurn(TENANT, CURRENT_TURN))
+                .thenReturn(List.of(card(CURRENT_TURN, "mcpq-active", "PENDING", schema, null)));
+        ConversationQuestionToolService proxy = proxy(daoReturning(
+                card(CURRENT_TURN, "mcpq-active", "PENDING", schema, null)), elicitationDao);
+
+        BizException error = assertThrows(BizException.class, () -> proxy.ask(principal(CURRENT_TURN),
+                args(HEADER, QUESTION, "13", "16")));
+
+        assertEquals(ErrorCode.CONFLICT.getCode(), error.getCode());
+        verify(elicitationDao, never()).insertIfAbsent(any());
+    }
+
+    /** 上一轮遗留的 PENDING 不阻塞更早的真实答案；只有遗留 PENDING 时回放 expired，不再新建重复卡片。 */
+    @Test
+    void previousTurnPendingReplaysExpiredAndDoesNotBlockAnswered() {
         String schema = schemaOf(List.of(field(HEADER, QUESTION, List.of("13", "16"))));
         assertEquals("answered", proxy(daoReturning(
                 card(OLD_TURN, "mcpq-pending", "PENDING", schema, null),
@@ -189,7 +213,7 @@ class ConversationQuestionRepeatCustomizationTest {
         assertEquals("expired", proxy(daoReturning(
                 card(OLD_TURN, "mcpq-pending-only", "PENDING", schema, null)), elicitationDao)
                 .ask(principal(CURRENT_TURN), args(HEADER, QUESTION, "13", "16")).get("status"));
-        verify(elicitationDao, times(1)).insertIfAbsent(any());
+        verify(elicitationDao, never()).insertIfAbsent(any());
     }
 
     /** 硬门控不满足、窗口外、坏 schema、ANSWERED 无答案时放行上游。 */

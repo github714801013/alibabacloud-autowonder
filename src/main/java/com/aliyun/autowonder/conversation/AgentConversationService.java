@@ -549,6 +549,10 @@ public class AgentConversationService {
             List<AgentConversationElicitationDO> pending = conversationElicitationService
                     .listPending(tenantId, conv.getId()).stream()
                     .filter(row -> processing.getId().equals(row.getTurnId()))
+                    // 二次开发：工具等待窗口已过的卡不能再消费 IM 文本，否则答案会被吞掉；
+                    // 上游同步时保留。
+                    .filter(row -> !ConversationQuestionToolService.isToolRequest(row.getRequestId())
+                            || conversationElicitationService.isAnswerWindowOpen(row))
                     .toList();
             if (pending.isEmpty()) {
                 return null;
@@ -754,7 +758,11 @@ public class AgentConversationService {
             }
             // 轮次已终结：用户主动取消则关闭卡片；正常/失败终结则置 EXPIRED 保留卡片，
             // 供前端按超时卡片继续文本作答，同时唤醒平台侧工具等待线程。
-            if (STATUS_CANCELED.equalsIgnoreCase(status)) {
+            // 二次开发：答题卡超时收口不关闭卡片，保持 PENDING 供用户稍后作答；
+            // 上游同步时保留。
+            if (questionExpiredAck) {
+                // 命中超时收口：卡片保持 PENDING，由迟到回答链路转成新消息。
+            } else if (STATUS_CANCELED.equalsIgnoreCase(status)) {
                 cancelPendingElicitations(tenantId, conversationId, turnId);
             } else {
                 expirePendingElicitations(tenantId, conversationId, turnId);
@@ -958,10 +966,9 @@ public class AgentConversationService {
             }
             turn.setSourceContext(context.toJSONString());
             expired.set(true);
-            runAfterCommit(() -> {
-                conversationElicitationService.notifySystemStopped(settled);
-                sendQuestionExpiryStop(conv, turn);
-            });
+            // 二次开发：兜底只停止轮次，不关闭答题卡（保持 PENDING 供用户稍后作答）；
+            // 上游同步时保留。
+            runAfterCommit(() -> sendQuestionExpiryStop(conv, turn));
             return null;
         });
         return expired.get();
@@ -1292,10 +1299,8 @@ public class AgentConversationService {
         if (STATUS_QUEUED.equals(turn.getStatus())) {
             recordQueueDepth(conv, -1L);
         }
-        if (questionExpiryStop(turn) != null && conversationElicitationService != null) {
-            var settled = conversationElicitationService.settlePendingForTurn(tenantId, conv.getId(), turnId);
-            runAfterCommit(() -> conversationElicitationService.notifySystemStopped(settled));
-        }
+        // 二次开发：系统过期停止轮次时不再关闭答题卡，卡片保持 PENDING 供用户稍后
+        // 作答；上游同步时保留。
         AgentConversationTurnDO out = new AgentConversationTurnDO();
         out.setTenantId(tenantId);
         out.setConversationId(conv.getId());
