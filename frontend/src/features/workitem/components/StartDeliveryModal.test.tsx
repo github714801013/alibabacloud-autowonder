@@ -139,8 +139,8 @@ describe('StartDeliveryModal', () => {
     expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
   });
 
-  it('does not prefill when reassigning an existing delivery', async () => {
-    writeDeliveryPrefill('10000', { squadId: 1, agentId: 77 });
+  it('prefills the delivery memory when reassigning an existing delivery', async () => {
+    writeDeliveryPrefill('10000', { squadId: 2, agentId: 88 });
     server.use(
       http.get('/api/squads', () =>
         HttpResponse.json({
@@ -148,7 +148,7 @@ describe('StartDeliveryModal', () => {
           code: '0',
           message: '',
           traceId: null,
-          data: { list: [{ id: 1, name: '交付小队', description: '', memberCount: 1, gmtCreate: '' }], total: 1, pageNum: 1, pageSize: 100 },
+          data: { list: [{ id: 2, name: '本地小队', description: '', memberCount: 1, gmtCreate: '' }], total: 1, pageNum: 1, pageSize: 100 },
         }),
       ),
       http.get('/api/squads/:squadId/members', () =>
@@ -157,16 +157,15 @@ describe('StartDeliveryModal', () => {
           code: '0',
           message: '',
           traceId: null,
-          data: [{ agentId: 77, agentName: 'Agent-77', roleCode: 'AW_FS_DEV' }],
+          data: [{ agentId: 88, agentName: 'Agent-88', roleCode: 'AW_FS_DEV' }],
         }),
       ),
     );
 
     renderModal(true, '10000');
-    // Wait for squads to finish loading; no squad label should appear because
-    // the re-assign flow skips the clarification prefill.
-    await waitFor(() => expect(screen.getByLabelText('小队')).toBeInTheDocument());
-    expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
+    // 重新指派与首次交付共用同一条默认链，打开即按交付记忆预选。
+    expect(await screen.findByText('本地小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-88 (AW_FS_DEV)')).toBeInTheDocument();
   });
 
   it('exposes an optional scheduled start time picker', async () => {
@@ -403,6 +402,7 @@ describe('StartDeliveryModal', () => {
   function mockDeliveryDefaults(options: {
     space: { squadId: number | null; agentId: number | null; valid?: boolean };
     clarify?: { squadId: number | null; agentId: number | null };
+    onMembersRequest?: () => void;
   }) {
     server.use(
       http.get('/api/workspaces/current/ai-defaults', () => HttpResponse.json({
@@ -437,9 +437,13 @@ describe('StartDeliveryModal', () => {
           },
         })),
       http.get('/api/squads/:squadId/members', ({ params }) => {
+        options.onMembersRequest?.();
         const id = String(params.squadId);
         const members = id === '2'
-          ? [{ agentId: 88, agentName: 'Agent-88', roleCode: 'AW_FS_DEV', agentKind: 'STANDARD' }]
+          ? [
+            { agentId: 88, agentName: 'Agent-88', roleCode: 'AW_FS_DEV', agentKind: 'STANDARD' },
+            { agentId: 9, agentName: 'Chief of Staff', roleCode: 'chief_of_staff', agentKind: 'PLATFORM' },
+          ]
           : id === '9'
             ? [{ agentId: 42, agentName: 'Agent-42', roleCode: 'AW_FS_DEV', agentKind: 'STANDARD' }]
             : [
@@ -562,6 +566,190 @@ describe('StartDeliveryModal', () => {
     expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
   });
 
+  it('prefills the space delivery default when reassigning an existing delivery', async () => {
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('交付小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-77 (AW_FS_DEV)')).toBeInTheDocument();
+  });
+
+  it('prefers the local delivery default when reassigning an existing delivery', async () => {
+    window.localStorage.setItem('aw:delivery-defaults:local', JSON.stringify({
+      defaultSquadId: 2,
+      defaultAgentId: 88,
+    }));
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('本地小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-88 (AW_FS_DEV)')).toBeInTheDocument();
+    expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
+  });
+
+  it('keeps the delivery memory after a successful reassign', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'O', description: '' }, 'READ_WRITE');
+    mutateAsync.mockResolvedValue({ id: 10000 });
+    const success = vi.spyOn(message, 'success').mockImplementation(
+      () => undefined as unknown as ReturnType<typeof message.success>,
+    );
+    writeDeliveryPrefill('10000', { squadId: 2, agentId: 88 });
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+    expect(await screen.findByText('Agent-88 (AW_FS_DEV)')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /重\s*新\s*指\s*派/ }));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+    expect(readDeliveryPrefill('10000')).toMatchObject({ squadId: 2, agentId: 88 });
+    success.mockRestore();
+  });
+
+  it('falls back to the space delivery default when the reassign local pair is invalid', async () => {
+    window.localStorage.setItem('aw:delivery-defaults:local', JSON.stringify({
+      defaultSquadId: 2,
+      defaultAgentId: 99,
+    }));
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('交付小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-77 (AW_FS_DEV)')).toBeInTheDocument();
+    expect(screen.queryByText('本地小队')).not.toBeInTheDocument();
+  });
+
+  it('keeps the reassign form empty when the space delivery default is invalid', async () => {
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 99, valid: false } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('选择交付小队')).toBeInTheDocument();
+    expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /重\s*新\s*指\s*派/ })).toBeInTheDocument();
+  });
+
+  it('keeps the delivery memory when a reassign fails', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'O', description: '' }, 'READ_WRITE');
+    mutateAsync.mockRejectedValue(new ApiError('10001', '参数不合法', 'trace'));
+    const error = vi.spyOn(message, 'error').mockImplementation(
+      () => undefined as unknown as ReturnType<typeof message.error>,
+    );
+    writeDeliveryPrefill('10000', { squadId: 2, agentId: 88 });
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+    expect(await screen.findByText('Agent-88 (AW_FS_DEV)')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /重\s*新\s*指\s*派/ }));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+    expect(readDeliveryPrefill('10000')).toMatchObject({ squadId: 2, agentId: 88 });
+    error.mockRestore();
+  });
+
+  it('keeps the delivery memory ahead of delivery defaults when reassigning', async () => {
+    writeDeliveryPrefill('10000', { squadId: 2, agentId: 88 });
+    window.localStorage.setItem('aw:delivery-defaults:local', JSON.stringify({
+      defaultSquadId: 1,
+      defaultAgentId: 77,
+    }));
+    let memberRequests = 0;
+    mockDeliveryDefaults({
+      space: { squadId: 1, agentId: 77 },
+      onMembersRequest: () => { memberRequests += 1; },
+    });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('本地小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-88 (AW_FS_DEV)')).toBeInTheDocument();
+    expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
+    // 仅换绑提示按预选小队查询一次成员；命中记忆时不发起本地默认校验。
+    await waitFor(() => expect(memberRequests).toBe(1));
+  });
+
+  it('falls back to the space default when the reassign local default is a platform agent', async () => {
+    window.localStorage.setItem('aw:delivery-defaults:local', JSON.stringify({
+      defaultSquadId: 2,
+      defaultAgentId: 9,
+    }));
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('交付小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-77 (AW_FS_DEV)')).toBeInTheDocument();
+    expect(screen.queryByText('本地小队')).not.toBeInTheDocument();
+  });
+
+  it('falls back to the space default when the reassign local default is half configured', async () => {
+    window.localStorage.setItem('aw:delivery-defaults:local', JSON.stringify({
+      defaultSquadId: 2,
+    }));
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('交付小队')).toBeInTheDocument();
+    expect(await screen.findByText('Agent-77 (AW_FS_DEV)')).toBeInTheDocument();
+    expect(screen.queryByText('本地小队')).not.toBeInTheDocument();
+  });
+
+  it('keeps the reassign form empty when the space default is half configured', async () => {
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: null } });
+
+    renderModal(true, '10000');
+
+    expect(await screen.findByText('选择交付小队')).toBeInTheDocument();
+    expect(screen.queryByText('交付小队')).not.toBeInTheDocument();
+  });
+
+  it('keeps the delivery memory when a reassign is cancelled', async () => {
+    writeDeliveryPrefill('10000', { squadId: 2, agentId: 88 });
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+    expect(await screen.findByText('Agent-88 (AW_FS_DEV)')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /取\s*消/ }));
+
+    expect(readDeliveryPrefill('10000')).toMatchObject({ squadId: 2, agentId: 88 });
+  });
+
+  it('does not create a delivery memory when a reassign succeeds without one', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'O', description: '' }, 'READ_WRITE');
+    mutateAsync.mockResolvedValue({ id: 10000 });
+    const success = vi.spyOn(message, 'success').mockImplementation(
+      () => undefined as unknown as ReturnType<typeof message.success>,
+    );
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+    expect(await screen.findByText('Agent-77 (AW_FS_DEV)')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /重\s*新\s*指\s*派/ }));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalled());
+    expect(readDeliveryPrefill('10000')).toBeNull();
+    success.mockRestore();
+  });
+
+  it('writes the user override into the delivery memory when reassigning', async () => {
+    writeClarificationPrefill('10000', { squadId: 9, agentId: 42 });
+    mockDeliveryDefaults({ space: { squadId: 1, agentId: 77 } });
+
+    renderModal(true, '10000');
+    expect(await screen.findByText('Agent-77 (AW_FS_DEV)')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByLabelText('小队'));
+    await userEvent.click(await screen.findByText('本地小队'));
+    await userEvent.click(screen.getByLabelText('首步执行 Agent'));
+    await userEvent.click(await screen.findByText('Agent-88 (AW_FS_DEV)'));
+
+    expect(readDeliveryPrefill('10000')).toMatchObject({ squadId: 2, agentId: 88 });
+    expect(readClarificationPrefill('10000')).toMatchObject({ squadId: 9, agentId: 42 });
+  });
+
   it('writes the picked pair into the delivery memory without touching clarification memory', async () => {
     writeClarificationPrefill('10000', { squadId: 9, agentId: 42 });
     server.use(...squadHandlers);
@@ -580,6 +768,8 @@ describe('StartDeliveryModal', () => {
     const tokens: string[] = [];
 
     for (let session = 0; session < 2; session++) {
+      // 每次会话从无交付记忆开始，避免上一次手动选择在重开时预填、影响下拉选择交互。
+      window.localStorage.removeItem('aw:delivery-prefill:10000');
       const view = render(
         <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
           <StartDeliveryModal open workitemId={10000} hasSdlc onClose={() => {}} />
@@ -629,6 +819,15 @@ describe('StartDeliveryModal', () => {
       </QueryClientProvider>,
     );
   }
+
+  it('shows the switch hint immediately from the reassign prefill', async () => {
+    writeDeliveryPrefill('10000', { squadId: 1, agentId: 77 });
+    server.use(...sdlcSquadHandlers);
+    renderReassign();
+
+    // 预填 Agent-77（标准普通开发）与当前流程 30003 不同，无需用户再操作即提示。
+    expect(await screen.findByText('将切换到「标准普通开发」并从首步重新开始交付')).toBeInTheDocument();
+  });
 
   it('shows the target flow and first-step restart hint for another agent', async () => {
     server.use(...sdlcSquadHandlers);

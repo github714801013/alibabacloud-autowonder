@@ -71,7 +71,6 @@ export function StartDeliveryModal({
 
   // 本次选择 > 交付工单记忆 > 我的本地交付默认 > 交付空间默认。
   // 交付记忆与需求澄清记忆相互独立；记忆命中时不再应用默认值。
-  // 重新指派（hasSdlc）保持原有的不预填行为。
   const [memoryPrefill, setMemoryPrefill] = useState<ReturnType<typeof readDeliveryPrefill>>(null);
   const [prefillChecked, setPrefillChecked] = useState(false);
   useEffect(() => {
@@ -80,16 +79,11 @@ export function StartDeliveryModal({
       setPrefillChecked(false);
       return;
     }
-    if (hasSdlc) {
-      setMemoryPrefill(null);
-      setPrefillChecked(true);
-      return;
-    }
     const prefill = readDeliveryPrefill(workitemId);
     setMemoryPrefill(prefill);
     setPrefillChecked(true);
     if (prefill) form.setFieldsValue({ squadId: prefill.squadId, agentId: prefill.agentId });
-  }, [open, hasSdlc, workitemId, form]);
+  }, [open, workitemId, form]);
 
   const aiDefaults = useQuery({
     queryKey: ['ai-collaboration-defaults'],
@@ -116,7 +110,7 @@ export function StartDeliveryModal({
   const { data: defaultMembers, isPending: defaultMembersPending, fetchStatus: defaultMembersFetchStatus } = useQuery({
     queryKey: ['squad-members', 'delivery-default', deliveryDefaults.defaultSquadId],
     queryFn: () => getSquadMembers(deliveryDefaults.defaultSquadId as number),
-    enabled: open && !hasSdlc && localPairOverridden && defaultPairComplete && prefillChecked && !memoryPrefill,
+    enabled: open && localPairOverridden && defaultPairComplete && prefillChecked && !memoryPrefill,
   });
 
   const userTouchedRef = useRef(false);
@@ -124,7 +118,7 @@ export function StartDeliveryModal({
     if (open) userTouchedRef.current = false;
   }, [open]);
   useEffect(() => {
-    if (!open || hasSdlc || !prefillChecked || memoryPrefill || userTouchedRef.current) return;
+    if (!open || !prefillChecked || memoryPrefill || userTouchedRef.current) return;
     if (!aiDefaults.isSuccess) return;
     // 只有本地档需要按成员校验；空间档的合法性由服务端 valid 判定。
     if (localPairOverridden && defaultPairComplete
@@ -138,7 +132,7 @@ export function StartDeliveryModal({
       localValid,
     });
     if (resolved.selection) form.setFieldsValue(resolved.selection);
-  }, [open, hasSdlc, prefillChecked, memoryPrefill, aiDefaults.isSuccess, aiDefaults.data,
+  }, [open, prefillChecked, memoryPrefill, aiDefaults.isSuccess, aiDefaults.data,
     localDeliveryDefaults, localPairOverridden, defaultPairComplete, defaultMembers,
     defaultMembersPending, defaultMembersFetchStatus,
     deliveryDefaults.defaultAgentId, form]);
