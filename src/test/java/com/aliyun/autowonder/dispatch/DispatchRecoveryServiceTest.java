@@ -46,21 +46,33 @@ class DispatchRecoveryServiceTest {
         runtimeEvents = mock(DispatchRuntimeEventDao.class); checkpoints = mock(DispatchCheckpointDao.class);
         service.setCompletionEvidence(runtimeEvents, checkpoints);
         var w = new WorkitemDO(); w.setTenantId(1L); w.setId(10L); when(workitems.findById(10L)).thenReturn(w); when(workitems.findByIdForUpdate(10L, 1L)).thenReturn(w);
-        when(dao.findById(anyLong())).thenAnswer(i -> jdbc.query("SELECT * FROM dispatch WHERE id=?", (rs,n) -> {
-            var d = new DispatchDO(); d.setId(rs.getLong("id")); d.setTenantId(rs.getLong("tenant_id"));
-            d.setWorkitemId(rs.getLong("workitem_id")); d.setSourceType(rs.getString("source_type")); d.setStatus(rs.getString("status")); d.setVersion(rs.getInt("version"));
-            d.setExecutorId((Long) rs.getObject("executor_id")); d.setError(rs.getString("error")); d.setAgentId(20L); d.setAttempt(1); d.setSdlcStepId(77L);
-            d.setResumeMode(rs.getString("resume_mode"));
-            d.setResumeFromDispatchId((Long) rs.getObject("resume_from_dispatch_id"));
-            d.setGmtModified(rs.getTimestamp("gmt_modified"));
-            return d;
-        }, (Object) i.getArgument(0)).stream().findFirst().orElse(null));
+        when(dao.findById(anyLong())).thenAnswer(i -> jdbc.query("SELECT * FROM dispatch WHERE id=?",
+                (rs, n) -> mapDispatch(rs), (Object) i.getArgument(0)).stream().findFirst().orElse(null));
+        when(dao.listByIds(anyLong(), anyList())).thenAnswer(i -> {
+            List<Long> ids = i.getArgument(1);
+            if (ids == null || ids.isEmpty()) return List.of();
+            String placeholders = ids.stream().map(id -> "?").collect(java.util.stream.Collectors.joining(","));
+            Object[] args = new Object[ids.size() + 1];
+            args[0] = i.getArgument(0);
+            for (int k = 0; k < ids.size(); k++) args[k + 1] = ids.get(k);
+            return jdbc.query("SELECT * FROM dispatch WHERE tenant_id=? AND id IN (" + placeholders + ")",
+                    (rs, n) -> mapDispatch(rs), args);
+        });
         when(dao.listByWorkitem(1L,10L)).thenAnswer(i -> jdbc.queryForList("SELECT id FROM dispatch WHERE tenant_id=1 AND workitem_id=10", Long.class).stream().map(dao::findById).toList());
         when(dao.updateStatus(anyLong(),anyLong(),anyString(),any(),any(),any(),any(),any(),anyInt(),anyLong())).thenAnswer(i ->
                 jdbc.update("UPDATE dispatch SET status=?,error=?,version=version+1,gmt_modified=NOW() WHERE id=? AND tenant_id=? AND version=?",
                         i.getArgument(2),i.getArgument(7),i.getArgument(0),i.getArgument(1),i.getArgument(8)));
         when(dao.returnPackagingToPending(anyLong(),anyLong(),anyInt(),anyLong())).thenAnswer(i -> jdbc.update("UPDATE dispatch SET status='PENDING',version=version+1 WHERE id=? AND tenant_id=? AND version=? AND status='PACKAGING'",i.getArgument(0),i.getArgument(1),i.getArgument(2)));
         doAnswer(i -> { DispatchDO d = i.getArgument(0); jdbc.update("INSERT INTO dispatch (id,tenant_id,workitem_id,status) VALUES (?,?,?,?)",d.getId(),d.getTenantId(),d.getWorkitemId(),d.getStatus());return null; }).when(dao).insert(any());
+    }
+    private DispatchDO mapDispatch(java.sql.ResultSet rs) throws java.sql.SQLException {
+        var d = new DispatchDO(); d.setId(rs.getLong("id")); d.setTenantId(rs.getLong("tenant_id"));
+        d.setWorkitemId(rs.getLong("workitem_id")); d.setSourceType(rs.getString("source_type")); d.setStatus(rs.getString("status")); d.setVersion(rs.getInt("version"));
+        d.setExecutorId((Long) rs.getObject("executor_id")); d.setError(rs.getString("error")); d.setAgentId(20L); d.setAttempt(1); d.setSdlcStepId(77L);
+        d.setResumeMode(rs.getString("resume_mode"));
+        d.setResumeFromDispatchId((Long) rs.getObject("resume_from_dispatch_id"));
+        d.setGmtModified(rs.getTimestamp("gmt_modified"));
+        return d;
     }
     void dispatch(String status, Long executor) { jdbc.update("INSERT INTO dispatch (id,tenant_id,workitem_id,status,executor_id) VALUES (100,1,10,?,?)", status, executor); }
     void guidance(String status) { jdbc.update("INSERT INTO workitem_comment_delivery (tenant_id,workitem_id,comment_id,target_agent_id,dispatch_id,status) VALUES (1,10,30,20,100,?)",status); }
@@ -1121,6 +1133,22 @@ class DispatchRecoveryServiceTest {
         var registry=registry(true,false); service.setExecutorRegistry(registry);
         service.reconcile();
         assertFalse(stopPending()); verifyNoInteractions(transport);
+    }
+    @Test void reconcileSelfHealsStopIntentsAcrossTenantsInOneBatch() {
+        dispatch("DISPATCHED",50L);
+        assertEquals(1,service.transition(dao.findById(100L),"TIMEOUT",null,null,null,null,"DISPATCH_ACK_TIMEOUT"));
+        jdbc.update("INSERT INTO dispatch (id,tenant_id,workitem_id,status,executor_id) VALUES (200,2,10,'TIMEOUT',50)");
+        jdbc.update("UPDATE dispatch_recovery SET requested_at=?,last_sent_at=?",
+                new Timestamp(System.currentTimeMillis()-180_000),new Timestamp(System.currentTimeMillis()-60_000));
+        jdbc.update("INSERT INTO dispatch_recovery(tenant_id,dispatch_id,cancel_requested,stop_pending,requested_at,last_sent_at) "
+                + "VALUES (2,200,1,1,?,?)",
+                new Timestamp(System.currentTimeMillis()-180_000),new Timestamp(System.currentTimeMillis()-60_000));
+        service.setExecutorRegistry(registry(true,false));
+        service.reconcile();
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM dispatch_recovery WHERE stop_pending=1",Integer.class));
+        verify(dao).listByIds(eq(1L),anyList());
+        verify(dao).listByIds(eq(2L),anyList());
+        verifyNoInteractions(transport);
     }
     @Test void reconcileKeepsRetryingStopsTheLiveRuntimeCannotDisprove() {
         dispatch("DISPATCHED",50L);

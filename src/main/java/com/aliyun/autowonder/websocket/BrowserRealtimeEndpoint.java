@@ -4,6 +4,8 @@ import com.aliyun.autowonder.json.JSON;
 import com.aliyun.autowonder.json.JSONObject;
 import com.aliyun.autowonder.auth.jwt.JwtService;
 import com.aliyun.autowonder.auth.jwt.TokenPayload;
+import io.jsonwebtoken.ExpiredJwtException;
+import io.jsonwebtoken.JwtException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -71,7 +73,20 @@ public class BrowserRealtimeEndpoint {
             return;
         }
         JwtService jwtService = WsSpringContext.getBean(JwtService.class);
-        TokenPayload payload = jwtService.parse(token);
+        TokenPayload payload;
+        try {
+            payload = jwtService.parse(token);
+        } catch (JwtException invalid) {
+            // 过期/非法 token 都属可预期鉴权失败：按 1008 + auth required 关闭，前端据此刷新 token。
+            if (invalid instanceof ExpiredJwtException) {
+                log.warn("browser realtime token expired sessionId={}", session.getId());
+            } else {
+                log.warn("browser realtime token invalid sessionId={} reason={}",
+                        session.getId(), invalid.getMessage());
+            }
+            closeQuietly(session, "auth required");
+            return;
+        }
         if (payload.getCurrentWorkspaceId() == null) {
             closeQuietly(session, "missing workspace");
             return;

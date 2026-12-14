@@ -1114,7 +1114,7 @@ public class DispatchRecoveryService {
 
     private void reconcileStops(Long executorId) {
         String executorFilter = executorId == null ? "" : " AND d.executor_id=?";
-        String sql = "SELECT r.dispatch_id, r.requested_at FROM dispatch_recovery r "
+        String sql = "SELECT r.dispatch_id, r.tenant_id, r.requested_at FROM dispatch_recovery r "
                 + "JOIN dispatch d ON d.id=r.dispatch_id AND d.tenant_id=r.tenant_id "
                 + "WHERE r.stop_pending=1" + executorFilter
                 + " AND (r.last_sent_at IS NULL OR r.last_sent_at < ?) ORDER BY r.last_sent_at LIMIT 200";
@@ -1123,9 +1123,22 @@ public class DispatchRecoveryService {
                 : new Object[]{executorId, new Timestamp(System.currentTimeMillis() - 30_000L)};
         // DATETIME getObject results differ across JDBC drivers (LocalDateTime
         // in Connector/J). A typed read keeps conversion at the JDBC boundary.
-        for (var stop : jdbc.query(sql, (rs, index) ->
-                new PendingStop(rs.getLong("dispatch_id"), rs.getTimestamp("requested_at")), args)) {
-            DispatchDO d = dispatches.findById(stop.dispatchId());
+        List<PendingStop> stops = jdbc.query(sql, (rs, index) ->
+                new PendingStop(rs.getLong("dispatch_id"), rs.getLong("tenant_id"),
+                        rs.getTimestamp("requested_at")), args);
+        // 心跳驱动的对账每次都可能命中多行；按租户批量取回，避免逐行 findById 放大连接池压力。
+        Map<Long, List<Long>> idsByTenant = new HashMap<>();
+        for (PendingStop stop : stops) {
+            idsByTenant.computeIfAbsent(stop.tenantId(), key -> new ArrayList<>()).add(stop.dispatchId());
+        }
+        Map<Long, DispatchDO> dispatchesById = new HashMap<>();
+        for (Map.Entry<Long, List<Long>> entry : idsByTenant.entrySet()) {
+            for (DispatchDO dispatch : dispatches.listByIds(entry.getKey(), entry.getValue())) {
+                dispatchesById.put(dispatch.getId(), dispatch);
+            }
+        }
+        for (PendingStop stop : stops) {
+            DispatchDO d = dispatchesById.get(stop.dispatchId());
             if (d != null && runtimeProvesStopped(d, stop.requestedAt())
                     && onStopped(d.getTenantId(), d.getExecutorId(), d.getId())) {
                 log.info("stop intent self-healed from runtime running set dispatchId={} executorId={}",
@@ -1136,7 +1149,7 @@ public class DispatchRecoveryService {
         }
     }
 
-    private record PendingStop(long dispatchId, Timestamp requestedAt) {}
+    private record PendingStop(long dispatchId, long tenantId, Timestamp requestedAt) {}
 
     /**
      * A live runtime that explicitly reports its running dispatch set without this

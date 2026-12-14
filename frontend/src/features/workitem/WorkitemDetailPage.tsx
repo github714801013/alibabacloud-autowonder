@@ -27,6 +27,7 @@ import { ClarifyReminderModal } from './components/ClarifyReminderModal';
 import { AssignHumanModal } from './components/AssignHumanModal';
 import { OtherWorkspacePrompt } from './components/OtherWorkspacePrompt';
 import { readWorkitemOwningWorkspace } from './otherWorkspace';
+import { isNotFoundError } from '@/shared/api/errors';
 import { WorkitemContent } from './components/WorkitemContent';
 import { WorkitemTagsEditor } from './components/WorkitemTagsEditor';
 import { RequirementDocumentsCard } from './components/RequirementDocumentsCard';
@@ -138,6 +139,7 @@ export function WorkitemDetailPage() {
   const { data: workitem, isLoading, isError, error } = useWorkitem(id || '');
   // 当前项目查不到不等于工单不存在：服务端确认用户对归属项目有权限时才下发 13023（单 55699）
   const owningWorkspace = readWorkitemOwningWorkspace(error);
+  const workitemGone = isNotFoundError(error);
   const templateId = workitem?.templateId != null ? Number(workitem.templateId) : null;
   const validTemplateId = templateId != null && Number.isFinite(templateId) ? templateId : null;
   const currentStatusNodeId = workitem?.statusNodeId != null ? Number(workitem.statusNodeId) : null;
@@ -381,7 +383,7 @@ export function WorkitemDetailPage() {
           />} />
           </section>
           <HumanInterventionAlert item={workitem} />
-          <DispatchRequests workitemId={id} artifacts={artifacts} />
+          <DispatchRequests workitemId={id} artifacts={artifacts} poll={!workitemGone} />
           <WorkitemContent
             title={workitem.title}
             contentMd={workitem.contentMd}

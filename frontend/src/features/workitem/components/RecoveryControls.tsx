@@ -6,6 +6,7 @@ import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '@/shared/api/client';
+import { isNotFoundError } from '@/shared/api/errors';
 import { useAccessCommand } from '@/shared/auth/useAccessCommand';
 import { continueDispatch } from '../api';
 
@@ -43,7 +44,7 @@ export function useRecoveryState(workitemId?: string) {
   return useQuery<RecoveryState>({
     queryKey: ['workitem-recovery', workitemId],
     queryFn: async () => (await apiClient.get<RecoveryState>(`/api/workitems/${workitemId}/recovery`)).data,
-    refetchInterval: 5000,
+    refetchInterval: (query) => (isNotFoundError(query.state.error) ? false : 5000),
     enabled: Boolean(workitemId),
   });
 }

@@ -3,6 +3,7 @@ import { message } from 'antd';
 import { i18n } from '@/shared/i18n';
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueries, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
+import { isNotFoundError } from '@/shared/api/errors';
 import * as api from './api';
 import { isTerminalInteractionExecution } from './interactionExecution';
 import type { WorkitemQuery, WorkitemStatusCategory, RecycledWorkitemQuery } from './api';
@@ -72,8 +73,8 @@ export function useWorkitem(id: number | string) {
     queryKey: ['workitem', id],
     queryFn: () => api.getWorkitem(id),
     enabled: !!id,
-    // 后台交付会推进业务状态和负责人，详情自己必须收敛：30s 慢轮询对齐进度周期，查询出错时退避到 60s
-    refetchInterval: (query) => (query.state.status === 'error' ? 60_000 : 30_000),
+    // 后台交付会推进业务状态和负责人，详情自己必须收敛：30s 慢轮询对齐进度周期，查询出错时退避到 60s；资源已不存在则停止轮询
+    refetchInterval: (query) => (isNotFoundError(query.state.error) ? false : query.state.status === 'error' ? 60_000 : 30_000),
   });
 }
 
@@ -376,6 +377,7 @@ export function useDeliveryProgress(workitemId: number | string, statusCategory?
     retry: false,
     enabled: !!workitemId,
     refetchInterval: (query) => {
+      if (isNotFoundError(query.state.error)) return false;
       if (query.state.status === 'error') return 30000;
       return hasActiveDelivery(query.state.data) || statusCategory === 'IN_PROGRESS' ? 5000 : 30000;
     },

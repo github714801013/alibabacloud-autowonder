@@ -13,7 +13,8 @@ spring:
     hikari:
       maximum-pool-size: ${AW_DB_POOL_MAX:50}
       minimum-idle: ${AW_DB_POOL_MIN_IDLE:5}
-      connection-timeout: ${AW_DB_POOL_WAIT_MS:3000}
+      # 3s 等待在心跳对账与批量查询叠加时频繁超时，放宽到 10s 给慢查询留余量。
+      connection-timeout: ${AW_DB_POOL_WAIT_MS:10000}
       idle-timeout: 600000
   redis-meta:
     poolMaxTotal: ${AW_REDIS_POOL_MAX:${REDIS_POOL_MAX_TOTAL:200}}
@@ -36,7 +37,8 @@ server:
       min-spare: ${AW_HTTP_THREADS_MIN:10}
       max: ${AW_HTTP_THREADS_MAX:400}
       stuck-detected:
-        threshold: 100
+        # ask_user_question 的 MCP 调用最多阻塞等待 300s，阈值须高于该等待，避免误报栈转储。
+        threshold: 360
         interruptThreadThreshold: 110
     # Shared by all profiles: leave headroom above 5000 established connections.
     # accept-count is the OS accept backlog, not the worker task queue.

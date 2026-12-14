@@ -89,6 +89,12 @@
         WHERE tenant_id = #{tenantId} AND id = #{id} AND is_deleted = 0 FOR UPDATE
     </select>
 
+    <select id="listByIds" resultMap="dispatchMap">
+        SELECT <include refid="cols"/> FROM dispatch
+        WHERE tenant_id = #{tenantId} AND is_deleted = 0 AND id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
+
     <select id="findByIdempotencyKey" resultMap="dispatchMap">
         SELECT <include refid="cols"/> FROM dispatch
         WHERE tenant_id = #{tenantId} AND idempotency_key = #{idempotencyKey} AND is_deleted = 0
