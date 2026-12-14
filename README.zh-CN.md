@@ -7,6 +7,8 @@
   <img src="docs/images/autowonder-logo.png" alt="阿里云 AutoWonder" width="490">
 </p>
 
+[访问 AutoWonder 门户](https://aliyun.github.io/alibabacloud-autowonder/)
+
 AutoWonder 是面向组织级软件交付的端到端平台。团队成员与多个 AI 数字人通过确定性的工作流协同交付。
 
 AutoWonder 源于阿里云内部的 AI 原生工程实践，**推动软件交付从人工主导转向任务驱动、多数字人协同的模式。**

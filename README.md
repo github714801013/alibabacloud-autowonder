@@ -7,6 +7,8 @@
   <img src="docs/images/autowonder-logo.png" alt="Alibaba Cloud AutoWonder" width="490">
 </p>
 
+[Website (Chinese)](https://aliyun.github.io/alibabacloud-autowonder/)
+
 AutoWonder is an end-to-end software delivery platform for organizations, where
 people and teams of AI agents collaborate through deterministic workflows.
 
