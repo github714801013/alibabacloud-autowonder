@@ -57,6 +57,7 @@ export class RealtimeClient implements RealtimeClientLike {
   private _state: ConnectionState = 'disconnected';
   private stateListeners = new Set<(s: ConnectionState) => void>();
   private authRefreshInFlight = false;
+  private lastCloseWasAuthFailure = false;
 
   private generation = 0;
 
@@ -83,6 +84,8 @@ export class RealtimeClient implements RealtimeClientLike {
     if (this.token === token && this._state !== 'disconnected') return;
     this.disconnect();
     this.token = token;
+    this.reconnectAttempt = 0;
+    this.lastCloseWasAuthFailure = false;
     this.doConnect();
   }
 
@@ -181,7 +184,8 @@ export class RealtimeClient implements RealtimeClientLike {
     socket.onopen = () => {
       if (generation !== this.generation) return;
       this.ws!.send(JSON.stringify({ type: 'auth', token: this.token }));
-      this.reconnectAttempt = 0;
+      // 鉴权失败后的重连不能因握手成功清零退避，否则退化为每秒重连。
+      if (!this.lastCloseWasAuthFailure) this.reconnectAttempt = 0;
       this.setState('connected');
       this.resubscribeAll();
     };
@@ -200,7 +204,13 @@ export class RealtimeClient implements RealtimeClientLike {
     socket.onclose = (event: CloseEvent) => {
       if (generation !== this.generation) return;
       if (this._state === 'disconnected') return;
-      if (isAuthFailureClose(event.code, event.reason)) void this.refreshAuth();
+      if (isAuthFailureClose(event.code, event.reason)) {
+        this.lastCloseWasAuthFailure = true;
+        // 由 refreshAuth 决定改绑、登出或退避重连，避免刷新未完成就用旧 token 重连。
+        void this.refreshAuth();
+        return;
+      }
+      this.lastCloseWasAuthFailure = false;
       this.scheduleReconnect();
     };
 
@@ -220,7 +230,11 @@ export class RealtimeClient implements RealtimeClientLike {
         this.rebind(result.token);
       } else if (result.kind === 'expired') {
         this.disconnect();
+      } else {
+        this.scheduleReconnect();
       }
+    } catch {
+      this.scheduleReconnect();
     } finally {
       this.authRefreshInFlight = false;
     }

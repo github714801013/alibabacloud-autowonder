@@ -205,6 +205,28 @@ describe('RealtimeClient', () => {
     vi.useRealTimers();
   });
 
+  it('backs off when auth refresh keeps returning retry instead of reconnecting every second', async () => {
+    vi.useFakeTimers();
+    vi.mocked(refreshRealtimeSession).mockResolvedValue({ kind: 'retry' });
+    client.connect('stale');
+    MockWebSocket.instances[0].simulateOpen();
+    MockWebSocket.instances[0].simulateClose({ code: 1008, reason: 'auth required' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    MockWebSocket.instances[1].simulateOpen();
+    MockWebSocket.instances[1].simulateClose({ code: 1008, reason: 'auth required' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    vi.useRealTimers();
+  });
+
   it('uses fresh credentials when reconnecting and ignores the replaced socket', async () => {
     vi.useFakeTimers();
     let token = 'old';

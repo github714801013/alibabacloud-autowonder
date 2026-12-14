@@ -24,6 +24,7 @@ interface PoolEntry {
   serverChannels: Set<string>;
   reconnectAttempt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
+  lastAuthFailure: boolean;
 }
 
 /**
@@ -91,6 +92,7 @@ export class SharedWorkerCore {
         serverChannels: new Set(),
         reconnectAttempt: 0,
         reconnectTimer: null,
+        lastAuthFailure: false,
       };
       this.pool.set(key, entry);
       entry.tabs.add(tabId);
@@ -117,6 +119,7 @@ export class SharedWorkerCore {
     entry.socket = null;
     socket?.close();
     entry.reconnectAttempt = 0;
+    entry.lastAuthFailure = false;
     this.openSocket(entry);
   }
 
@@ -198,11 +201,14 @@ export class SharedWorkerCore {
       return;
     }
     entry.socket = socket;
+    let opened = false;
 
     socket.onopen = () => {
       if (entry.socket !== socket) return;
+      opened = true;
       socket.send(JSON.stringify({ type: 'auth', token: entry.token }));
-      entry.reconnectAttempt = 0;
+      // 鉴权失败后的重连不能因握手成功清零退避，否则退化为每秒重连。
+      if (!entry.lastAuthFailure) entry.reconnectAttempt = 0;
       this.setState(entry, 'connected');
       for (const channel of entry.serverChannels) {
         socket.send(JSON.stringify({ type: 'subscribe', channel }));
@@ -226,10 +232,14 @@ export class SharedWorkerCore {
     socket.onclose = (event) => {
       if (entry.socket !== socket) return;
       entry.socket = null;
-      if (isAuthFailureClose(event?.code, event?.reason)) {
+      const authFailure = isAuthFailureClose(event?.code, event?.reason);
+      entry.lastAuthFailure = authFailure;
+      if (authFailure) {
         // 只通知一个标签页刷新 token，避免多个标签页同时重复刷新；刷新成功后它会以新 token 重连。
         const tabId = entry.tabs.values().next().value;
         if (tabId !== undefined) this.sendToTab(tabId, { type: 'auth-failed' });
+      } else if (opened) {
+        entry.reconnectAttempt = 0;
       }
       this.scheduleReconnect(entry);
     };

@@ -292,6 +292,23 @@ describe('SharedWorkerCore 多标签页与订阅聚合', () => {
     expect(messages).toContainEqual({ tabId: 1, message: { type: 'state', state: 'reconnecting' } });
   });
 
+  it('鉴权失败反复出现时按指数退避重连而不是每秒重连', () => {
+    const { core, sockets } = createCore();
+    connect(core, 1);
+    sockets[0].open();
+    sockets[0].authClose();
+
+    vi.advanceTimersByTime(1000);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    sockets[1].authClose();
+
+    vi.advanceTimersByTime(1500);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(3);
+  });
+
   it('普通断开不触发 token 刷新通知', () => {
     const { core, sockets, messages } = createCore();
     connect(core, 1);
