@@ -14,6 +14,7 @@ import javax.annotation.PreDestroy;
 import javax.websocket.CloseReason;
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -23,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Preserve dispatch and conversation frame order without holding the WebSocket reader or unrelated ACKs. */
 @Component
@@ -129,69 +131,129 @@ public class InboundFrameScheduler {
         }
         Pending item = new Pending(session, type, action, System.nanoTime(), MDC.getCopyOfContextMap(), abandon);
         boolean start = false;
+        Pending scheduleNext = null;
         String rejectReason = null;
+        List<Pending> purged = null;
         synchronized (queues) {
             ArrayDeque<Pending> queue = queues.get(key);
+            if (queue != null) {
+                // 容量判断前清理非当前 session 残留，避免旧会话占满单轮队列阻断新 session。
+                Pending oldHead = queue.peekFirst();
+                purged = purgeStale(key, queue);
+                if (queue.isEmpty()) {
+                    queues.remove(key);
+                    queue = null;
+                } else if (queue.peekFirst() != oldHead) {
+                    scheduleNext = queue.peekFirst();
+                }
+            }
             // Only the latest heartbeat side effects matter; liveness was already published.
             if (key.heartbeat() && queue != null && queue.size() > 1) {
                 queue.removeLast();
                 queue.addLast(item);
-                return;
-            }
-            // 进度帧只影响展示：排队中的旧进度可丢弃，队首正在执行不能从结构中移除。
-            boolean progress = "TASK_PROGRESS".equals(type);
-            if (progress && queue != null) {
-                dropQueuedProgress(key, queue);
-                // 合并后仍无空间，说明等待中的是关键帧；丢弃新进度而不是关闭整条会话。
-                if (queue.size() >= perDispatchCapacity) {
-                    log.debug("inbound progress dropped executorId={} dispatchId={} queued={}",
-                            session.getExecutorId(), key.id(), queue.size());
-                    return;
-                }
-            }
-            if (key.conversation()) {
-                // 对话帧必须保序且不可丢：超过上限时关闭会话，由执行器重投（事件唯一键幂等）。
-                if (pendingConversationCount >= conversationCapacity) {
-                    rejectReason = "CONVERSATION_GLOBAL";
-                } else if (queue != null && queue.size() >= perTurnCapacity) {
-                    rejectReason = "CONVERSATION_TURN";
-                } else {
-                    if (queue == null) {
-                        queue = new ArrayDeque<>();
-                        queues.put(key, queue);
-                        start = true;
-                    }
-                    queue.addLast(item);
-                    changePendingCount(key, 1);
-                }
             } else {
-                // Trace pressure must not consume admission for unrelated heartbeat side effects.
-                int pending = key.heartbeat() ? pendingHeartbeatCount : pendingCount;
-                if (pending >= capacity) {
-                    if (progress) {
-                        log.debug("inbound progress dropped executorId={} dispatchId={} pending={}",
-                                session.getExecutorId(), key.id(), pending);
-                        return;
+                // 进度帧只影响展示：排队中的旧进度可丢弃，队首正在执行不能从结构中移除。
+                boolean progress = "TASK_PROGRESS".equals(type);
+                boolean droppedProgress = false;
+                if (progress && queue != null) {
+                    dropQueuedProgress(key, queue);
+                    // 合并后仍无空间，说明等待中的是关键帧；丢弃新进度而不是关闭整条会话。
+                    if (queue.size() >= perDispatchCapacity) {
+                        log.debug("inbound progress dropped executorId={} dispatchId={} queued={}",
+                                session.getExecutorId(), key.id(), queue.size());
+                        droppedProgress = true;
                     }
-                    rejectReason = "GLOBAL";
-                } else if (!key.heartbeat() && queue != null && queue.size() >= perDispatchCapacity) {
-                    // One slow dispatch must not exhaust the shared admission for every session.
-                    rejectReason = "DISPATCH";
-                } else {
-                    if (queue == null) {
-                        queue = new ArrayDeque<>();
-                        queues.put(key, queue);
-                        start = true;
+                }
+                if (!droppedProgress) {
+                    if (key.conversation()) {
+                        // 对话帧必须保序且不可丢：超过上限时关闭会话，由执行器重投（事件唯一键幂等）。
+                        if (pendingConversationCount >= conversationCapacity) {
+                            rejectReason = "CONVERSATION_GLOBAL";
+                        } else if (queue != null && queue.size() >= perTurnCapacity) {
+                            rejectReason = "CONVERSATION_TURN";
+                        } else {
+                            if (queue == null) {
+                                queue = new ArrayDeque<>();
+                                queues.put(key, queue);
+                                start = true;
+                            }
+                            queue.addLast(item);
+                            changePendingCount(key, 1);
+                        }
+                    } else {
+                        // Trace pressure must not consume admission for unrelated heartbeat side effects.
+                        int pending = key.heartbeat() ? pendingHeartbeatCount : pendingCount;
+                        if (pending >= capacity) {
+                            if (progress) {
+                                log.debug("inbound progress dropped executorId={} dispatchId={} pending={}",
+                                        session.getExecutorId(), key.id(), pending);
+                                droppedProgress = true;
+                            } else {
+                                rejectReason = "GLOBAL";
+                            }
+                        } else if (!key.heartbeat() && queue != null && queue.size() >= perDispatchCapacity) {
+                            // One slow dispatch must not exhaust the shared admission for every session.
+                            rejectReason = "DISPATCH";
+                        } else {
+                            if (queue == null) {
+                                queue = new ArrayDeque<>();
+                                queues.put(key, queue);
+                                start = true;
+                            }
+                            queue.addLast(item);
+                            changePendingCount(key, 1);
+                        }
                     }
-                    queue.addLast(item);
-                    changePendingCount(key, 1);
                 }
             }
+        }
+        // 锁外执行 abandon 与调度，避免外部回调在持锁状态重入。
+        if (purged != null) {
+            purged.forEach(pending -> abandon(pending.abandon()));
+        }
+        if (scheduleNext != null) {
+            schedule(key, scheduleNext);
         }
         if (rejectReason != null) {
             abandon(abandon);
             reject(session, key, type, rejectReason);
-        } else if (start) schedule(key, item);
+        } else if (start) {
+            schedule(key, item);
+        }
+    }
+
+    /** 只读判断单轮对话队列是否已满，供入口在 claim 去重前做 stale 预检。 */
+    public boolean isConversationQueueFull(long tenantId, long turnId) {
+        synchronized (queues) {
+            ArrayDeque<Pending> queue = queues.get(new Key(tenantId, turnId, false, true));
+            return queue != null && queue.size() >= perTurnCapacity;
+        }
+    }
+
+    /** 移除队列中非当前 session 的待执行条目并返回待锁外 abandon 的列表；已启动队首不可移除。 */
+    private List<Pending> purgeStale(Key key, ArrayDeque<Pending> queue) {
+        List<Pending> purged = null;
+        Iterator<Pending> items = queue.iterator();
+        boolean head = true;
+        while (items.hasNext()) {
+            Pending pending = items.next();
+            if (head) {
+                // 队首已开始执行时不能从队列移除，由 run 的 isCurrent 兜底处理。
+                head = false;
+                if (pending.isStarted()) {
+                    continue;
+                }
+            }
+            if (!isCurrent(pending.session())) {
+                items.remove();
+                changePendingCount(key, -1);
+                if (purged == null) {
+                    purged = new ArrayList<>();
+                }
+                purged.add(pending);
+            }
+        }
+        return purged;
     }
 
     /** 丢弃队首之外已排队的进度帧；队首正在执行，不能从结构中移除。 */
@@ -232,6 +294,13 @@ public class InboundFrameScheduler {
     }
 
     private void run(Key key, Pending item) {
+        synchronized (queues) {
+            ArrayDeque<Pending> queue = queues.get(key);
+            // started 标记与队首身份校验确保旧调度任务不重复执行/扣减计数。
+            if (queue == null || queue.peekFirst() != item || !item.markStarted()) {
+                return;
+            }
+        }
         long started = System.nanoTime();
         try {
             if (isCurrent(item.session())) item.action().run();
@@ -248,13 +317,16 @@ public class InboundFrameScheduler {
                         TimeUnit.NANOSECONDS.toMillis(started - item.enqueued()),
                         TimeUnit.NANOSECONDS.toMillis(finished - started));
             }
-            Pending next;
+            Pending next = null;
             synchronized (queues) {
                 ArrayDeque<Pending> queue = queues.get(key);
-                queue.removeFirst();
-                changePendingCount(key, -1);
-                next = queue.peekFirst();
-                if (next == null) queues.remove(key);
+                // 仅当前项仍为队首时才出队，避免清理后的旧任务破坏新队列计数。
+                if (queue != null && queue.peekFirst() == item) {
+                    queue.removeFirst();
+                    changePendingCount(key, -1);
+                    next = queue.peekFirst();
+                    if (next == null) queues.remove(key);
+                }
             }
             if (next != null) schedule(key, next);
         }
@@ -271,9 +343,19 @@ public class InboundFrameScheduler {
     }
 
     private void reject(ExecutorSession session, Key key, String type, String reason) {
+        int queued;
+        int conversationPending;
+        synchronized (queues) {
+            ArrayDeque<Pending> queue = queues.get(key);
+            queued = queue == null ? 0 : queue.size();
+            conversationPending = pendingConversationCount;
+        }
         // No receipt: both legacy and V2 Runtime keep unacknowledged results for replay.
-        log.warn("inbound frame queue full executorId={} {}={} type={} reason={}; closing session for replay",
-                session.getExecutorId(), keyLabel(key), key.heartbeat() ? 0 : key.id(), type, reason);
+        // 保留原 WARN 签名与 1013 关闭语义，仅追加队列观测字段便于定位满载原因。
+        log.warn("inbound frame queue full executorId={} {}={} type={} reason={}; closing session for replay"
+                        + " queued={} pendingConversationCount={}",
+                session.getExecutorId(), keyLabel(key), key.heartbeat() ? 0 : key.id(), type, reason,
+                queued, conversationPending);
         try {
             session.getSession().close(new CloseReason(CloseReason.CloseCodes.getCloseCode(1013),
                     "inbound processing busy; retry"));
@@ -295,5 +377,18 @@ public class InboundFrameScheduler {
 
     private record Key(long tenantId, long id, boolean heartbeat, boolean conversation) {}
     private record Pending(ExecutorSession session, String type, Runnable action, long enqueued,
-                           Map<String, String> context, Runnable abandon) {}
+                           Map<String, String> context, Runnable abandon, AtomicBoolean started) {
+        private Pending(ExecutorSession session, String type, Runnable action, long enqueued,
+                        Map<String, String> context, Runnable abandon) {
+            this(session, type, action, enqueued, context, abandon, new AtomicBoolean());
+        }
+
+        boolean isStarted() {
+            return started.get();
+        }
+
+        boolean markStarted() {
+            return started.compareAndSet(false, true);
+        }
+    }
 }

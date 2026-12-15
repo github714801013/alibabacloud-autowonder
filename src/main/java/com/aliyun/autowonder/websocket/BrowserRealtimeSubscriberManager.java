@@ -121,12 +121,17 @@ public class BrowserRealtimeSubscriberManager {
             return;
         }
         for (Session session : subscribers) {
-            deliverToSession(session, frameJson);
+            deliverToSession(session, frameJson, channel);
         }
     }
 
     /** All browser sends, including legacy broadcasts, share one ordered async mailbox. */
     public void deliverToSession(Session session, String frameJson) {
+        deliverToSession(session, frameJson, null);
+    }
+
+    /** 重载 channel 仅用于断连日志观测，不改变消息路由与队列行为。 */
+    private void deliverToSession(Session session, String frameJson, String channel) {
         if (session.getUserProperties() != null
                 && Boolean.TRUE.equals(session.getUserProperties().get(CLOSED_SEND_KEY))) return;
         if (!session.isOpen()) {
@@ -134,7 +139,7 @@ public class BrowserRealtimeSubscriberManager {
             return;
         }
         Sender sender = senders.computeIfAbsent(session, Sender::new);
-        sender.enqueue(new Frame(frameJson));
+        sender.enqueue(new Frame(frameJson, channel));
     }
 
     @PreDestroy
@@ -167,7 +172,7 @@ public class BrowserRealtimeSubscriberManager {
                     queuedBytes += frame.bytes;
                 }
             }
-            if (overflow) fail("send queue full");
+            if (overflow) fail("send queue full", frame);
             else if (start) send(frame);
         }
 
@@ -181,7 +186,7 @@ public class BrowserRealtimeSubscriberManager {
                 session.getAsyncRemote().setSendTimeout(sendTimeoutMs);
                 session.getAsyncRemote().sendText(frame.text, result -> {
                     if (!result.isOK()) {
-                        fail("async send failed");
+                        fail("async send failed", frame);
                         return;
                     }
                     Frame next;
@@ -195,24 +200,31 @@ public class BrowserRealtimeSubscriberManager {
                     if (next != null) send(next);
                 });
             } catch (RuntimeException e) {
-                fail("async send rejected");
+                fail("async send rejected", frame);
             }
         }
 
         private void timedOut(Frame frame) {
             synchronized (this) {
                 if (closed || queue.peekFirst() != frame) return;
-                fail("async send timed out");
+                fail("async send timed out", frame);
             }
         }
 
-        private void fail(String reason) {
+        private void fail(String reason, Frame frame) {
+            int queuedFrames;
+            int queuedBytes;
+            // stop 会清空队列与字节计数，需在清理前快照用于 WARN 观测字段。
             synchronized (this) {
                 if (closed) return;
+                queuedFrames = queue.size();
+                queuedBytes = this.queuedBytes;
                 stop();
             }
             removeSession(session);
-            log.warn("browser realtime disconnected sessionId={} reason={}", session.getId(), reason);
+            log.warn("browser realtime disconnected sessionId={} reason={} queuedFrames={} queuedBytes={} "
+                            + "frameBytes={} channel={}",
+                    session.getId(), reason, queuedFrames, queuedBytes, frame.bytes, frame.channel);
             // Idle timeout is a bounded fallback if the close executor is saturated.
             try { session.setMaxIdleTimeout(1L); } catch (RuntimeException ignored) { }
             closers.execute(() -> {
@@ -233,10 +245,13 @@ public class BrowserRealtimeSubscriberManager {
     private static final class Frame {
         private final String text;
         private final int bytes;
+        private final String channel;
         private ScheduledFuture<?> deadline;
 
-        private Frame(String text) {
+        private Frame(String text, String channel) {
             this.text = text;
+            this.channel = channel;
+            // 超长文本仅记录超过上限的哨兵值，避免为观测再分配一份大字节数组。
             this.bytes = text.length() > MAX_QUEUED_BYTES
                     ? MAX_QUEUED_BYTES + 1 : text.getBytes(StandardCharsets.UTF_8).length;
         }

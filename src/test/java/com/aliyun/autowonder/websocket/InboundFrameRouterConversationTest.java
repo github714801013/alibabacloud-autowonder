@@ -2,17 +2,22 @@ package com.aliyun.autowonder.websocket;
 
 import com.aliyun.autowonder.artifact.ArtifactService;
 import com.aliyun.autowonder.conversation.AgentConversationService;
+import com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue;
+import com.aliyun.autowonder.conversation.ConversationTurnEventService;
 import com.aliyun.autowonder.dispatch.DispatchPauseService;
 import com.aliyun.autowonder.dispatch.DispatchService;
 import com.aliyun.autowonder.dispatch.HandoffService;
 import com.aliyun.autowonder.guidance.GuidanceService;
 import com.aliyun.autowonder.guidance.InteractionWorkflowService;
 import com.aliyun.autowonder.skill.RuntimeMcpConnectionTestService;
+import javax.websocket.CloseReason;
+import javax.websocket.RemoteEndpoint;
 import javax.websocket.Session;
 import java.util.ArrayDeque;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 class InboundFrameRouterConversationTest {
@@ -404,5 +409,272 @@ class InboundFrameRouterConversationTest {
                 + "\"success\":true,\"message\":\"连接成功\",\"durationMs\":12}");
 
         verify(runtimeMcpConnectionTestService).complete(1L, 9L, "test-1", true, "连接成功", 12L, List.of());
+    }
+
+    @Test
+    void fullQueueStaleTurnEventAcksAndDropsBeforeDedupClaim() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getId()).thenReturn("s1");
+        when(ws.isOpen()).thenReturn(true);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        SessionRegistry registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(es)).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        scheduler.dispatchConversation(es, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 1)).thenReturn(true, false);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(scheduler);
+        String frame = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":1,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"text\",\"payloadFragment\":\"hi\"}";
+
+        router.route(es, frame);
+
+        assertEquals(1, tasks.size());
+        verify(eventService).isRejectable(1L, 77L, 55L, 1);
+        verify(queue, never()).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(ws, never()).close(any(CloseReason.class));
+        var sent = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(basic).sendText(sent.capture());
+        var ack = com.aliyun.autowonder.json.JSON.parseObject(sent.getValue());
+        assertEquals("CONVERSATION_DELIVERY_ACK", ack.getString("type"));
+        assertEquals("CONVERSATION_TURN_EVENT", ack.getString("frameType"));
+        assertEquals(1, ack.getIntValue("dispatchAttempt"));
+        assertEquals(1L, ack.getLongValue("eventSeq"));
+
+        tasks.remove().run();
+
+        router.route(es, frame);
+
+        assertEquals(1, tasks.size());
+        tasks.remove().run();
+        verify(queue).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(eventService, times(1)).isRejectable(1L, 77L, 55L, 1);
+    }
+
+    @Test
+    void fullQueueCurrentAttemptRoutesNormallyAndNonFullSkipsStaleLookup() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getId()).thenReturn("s1");
+        when(ws.isOpen()).thenReturn(true);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        SessionRegistry registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(es)).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        scheduler.dispatchConversation(es, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 2)).thenReturn(false);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(scheduler);
+        String frame = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":2,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"eventSeq\":2,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"text\",\"payloadFragment\":\"hi\"}";
+
+        router.route(es, frame);
+
+        verify(eventService).isRejectable(1L, 77L, 55L, 2);
+        verify(queue, never()).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(ws).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+
+        tasks.remove().run();
+
+        router.route(es, frame);
+
+        assertEquals(1, tasks.size());
+        tasks.remove().run();
+        verify(queue).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(eventService, times(1)).isRejectable(1L, 77L, 55L, 2);
+        verify(basic, times(1)).sendText(anyString());
+    }
+
+    @Test
+    void fullQueueNonEventAndElicitationReplyAckSkipStalePrecheck() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getId()).thenReturn("s1");
+        when(ws.isOpen()).thenReturn(true);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        SessionRegistry registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(es)).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        scheduler.dispatchConversation(es, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(anyLong(), anyLong(), anyLong(), anyInt())).thenReturn(true);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(scheduler);
+
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_ACK\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,\"status\":\"SUCCESS\"}");
+        router.route(es, "{\"type\":\"CONVERSATION_ELICITATION_REPLY_ACK\",\"conversationId\":77,"
+                + "\"turnId\":55,\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,"
+                + "\"elicitationId\":\"e1\",\"status\":\"SUCCESS\"}");
+
+        verifyNoInteractions(eventService);
+        verify(queue, never()).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(ws, atLeastOnce()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+        assertEquals(1, tasks.size());
+    }
+
+    @Test
+    void fullQueueIncompleteEventsStillRunStalePrecheckAndDropWithoutClosing() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getId()).thenReturn("s1");
+        when(ws.isOpen()).thenReturn(true);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        SessionRegistry registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(es)).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        scheduler.dispatchConversation(es, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 0L, 55L, 0)).thenReturn(true);
+        when(eventService.isRejectable(1L, 77L, 55L, 0)).thenReturn(true);
+        when(eventService.isRejectable(1L, 0L, 55L, 1)).thenReturn(true);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(scheduler);
+
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_EVENT\",\"turnId\":55,"
+                + "\"conversationDeliveryProtocolVersion\":1,\"eventSeq\":1,\"chunkIndex\":0,"
+                + "\"chunkCount\":1,\"eventType\":\"text\",\"payloadFragment\":\"hi\"}");
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"conversationDeliveryProtocolVersion\":1,\"eventSeq\":1,\"chunkIndex\":0,"
+                + "\"chunkCount\":1,\"eventType\":\"text\",\"payloadFragment\":\"hi\"}");
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":0,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":1,\"eventSeq\":1,"
+                + "\"chunkIndex\":0,\"chunkCount\":1,\"eventType\":\"text\",\"payloadFragment\":\"hi\"}");
+
+        verify(eventService).isRejectable(1L, 0L, 55L, 0);
+        verify(eventService).isRejectable(1L, 77L, 55L, 0);
+        verify(eventService).isRejectable(1L, 0L, 55L, 1);
+        verify(queue, never()).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(ws, never()).close(any(CloseReason.class));
+        verify(basic, org.mockito.Mockito.times(3)).sendText(anyString());
+        assertEquals(1, tasks.size());
+    }
+
+    @Test
+    void reconnectReplayDoesNotRepeat1013AndPendingCountReturnsToZero() throws Exception {
+        Session oldWs = mock(Session.class);
+        when(oldWs.getId()).thenReturn("old");
+        when(oldWs.isOpen()).thenReturn(true);
+        when(oldWs.getBasicRemote()).thenReturn(mock(RemoteEndpoint.Basic.class));
+        Session newWs = mock(Session.class);
+        RemoteEndpoint.Basic newBasic = mock(RemoteEndpoint.Basic.class);
+        when(newWs.getId()).thenReturn("new");
+        when(newWs.isOpen()).thenReturn(true);
+        when(newWs.getBasicRemote()).thenReturn(newBasic);
+        ExecutorSession old = new ExecutorSession(9L, 3L, 1L, oldWs);
+        ExecutorSession replacement = new ExecutorSession(9L, 3L, 1L, newWs);
+        SessionRegistry registry = new SessionRegistry();
+        registry.register(old);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 2);
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(anyLong(), anyLong(), anyLong(), anyInt())).thenReturn(false);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(old))).thenReturn(true);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(replacement))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(scheduler);
+
+        String old1 = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":2,\"conversationDeliveryProtocolVersion\":1,\"eventSeq\":1,"
+                + "\"chunkIndex\":0,\"chunkCount\":1,\"eventType\":\"text\",\"payloadFragment\":\"a\"}";
+        String old2 = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":2,\"conversationDeliveryProtocolVersion\":1,\"eventSeq\":2,"
+                + "\"chunkIndex\":0,\"chunkCount\":1,\"eventType\":\"text\",\"payloadFragment\":\"b\"}";
+        String old3 = "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":2,\"conversationDeliveryProtocolVersion\":1,\"eventSeq\":3,"
+                + "\"chunkIndex\":0,\"chunkCount\":1,\"eventType\":\"text\",\"payloadFragment\":\"c\"}";
+        router.route(old, old1);
+        router.route(old, old2);
+        router.route(old, old3);
+        verify(oldWs, times(1)).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+
+        registry.register(replacement);
+        String replay1 = old1.replace("\"dispatchAttempt\":2", "\"dispatchAttempt\":3");
+        String replay2 = old2.replace("\"dispatchAttempt\":2", "\"dispatchAttempt\":3");
+        router.route(replacement, replay1);
+        router.route(replacement, replay2);
+
+        verify(oldWs, times(1)).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+        verify(newWs, never()).close(any(CloseReason.class));
+
+        tasks.remove().run();
+        tasks.remove().run();
+        assertEquals(1, tasks.size());
+        tasks.remove().run();
+        assertEquals(0, tasks.size());
+        verify(queue, never()).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(old));
+        verify(queue, times(2)).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(replacement));
+        assertEquals(0, org.springframework.test.util.ReflectionTestUtils
+                .getField(scheduler, "pendingConversationCount"));
+        assertEquals(false, scheduler.isConversationQueueFull(1L, 55L));
+
+        router.route(replacement, replay1);
+        router.route(replacement, replay2);
+        assertTrue(tasks.isEmpty());
+        verify(oldWs, times(1)).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+        verify(newWs, never()).close(any(CloseReason.class));
+        verify(queue, times(2)).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(replacement));
+    }
+
+    @Test
+    void fullQueueStaleTurnEventUnderProtocolV0SkipsAckButStillDrops() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getId()).thenReturn("s1");
+        when(ws.isOpen()).thenReturn(true);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        SessionRegistry registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(es)).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        scheduler.dispatchConversation(es, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 1)).thenReturn(true);
+        when(queue.offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es))).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        router.setFrameScheduler(scheduler);
+
+        router.route(es, "{\"type\":\"CONVERSATION_TURN_EVENT\",\"conversationId\":77,\"turnId\":55,"
+                + "\"dispatchAttempt\":1,\"conversationDeliveryProtocolVersion\":0,"
+                + "\"eventSeq\":1,\"chunkIndex\":0,\"chunkCount\":1,"
+                + "\"eventType\":\"text\",\"payloadFragment\":\"hi\"}");
+
+        verify(eventService).isRejectable(1L, 77L, 55L, 1);
+        verify(queue, never()).offer(any(ConversationTurnEventIngestQueue.Event.class), eq(es));
+        verify(ws, never()).close(any(CloseReason.class));
+        verify(basic, never()).sendText(anyString());
+        assertEquals(1, tasks.size());
     }
 }

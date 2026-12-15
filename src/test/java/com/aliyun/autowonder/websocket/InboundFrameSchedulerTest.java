@@ -1,5 +1,12 @@
 package com.aliyun.autowonder.websocket;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 
@@ -11,6 +18,7 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -83,7 +91,7 @@ class InboundFrameSchedulerTest {
         scheduler.dispatch(otherTenant, 55, "TASK_ACK", () -> events.add("other-tenant"));
         scheduler.dispatch(replacement, 55, "TASK_PROGRESS", () -> events.add("new-progress"));
         while (!tasks.isEmpty()) tasks.remove().run();
-        assertEquals(List.of("other-tenant", "new-ack", "new-progress"), events);
+        assertEquals(List.of("new-ack", "other-tenant", "new-progress"), events);
     }
 
     @Test
@@ -326,5 +334,145 @@ class InboundFrameSchedulerTest {
         scheduler.dispatchConversation(session, 56, "CONVERSATION_TURN_EVENT", () -> {});
         scheduler.dispatchConversation(session, 57, "CONVERSATION_TURN_EVENT", () -> {});
         verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
+    void staleSessionQueueIsPurgedBeforeCapacityAndAbandonedOnce() throws Exception {
+        var registry = new SessionRegistry();
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 1, 1);
+        var old = session(100, 1, "old");
+        var replacement = session(100, 1, "new");
+        registry.register(old);
+        var oldActions = new AtomicInteger();
+        var oldAbandons = new AtomicInteger();
+        scheduler.dispatchConversation(old, 77, "CONVERSATION_TURN_EVENT",
+                oldActions::incrementAndGet, oldAbandons::incrementAndGet);
+        assertTrue(scheduler.isConversationQueueFull(100, 77));
+        assertFalse(scheduler.isConversationQueueFull(100, 78));
+        registry.register(replacement);
+        var newActions = new AtomicInteger();
+        scheduler.dispatchConversation(replacement, 77, "CONVERSATION_TURN_EVENT",
+                newActions::incrementAndGet);
+
+        assertEquals(1, oldAbandons.get());
+        assertTrue(scheduler.isConversationQueueFull(100, 77));
+        assertEquals(2, tasks.size());
+
+        tasks.remove().run();
+        assertEquals(0, oldActions.get());
+        assertEquals(1, oldAbandons.get());
+
+        tasks.remove().run();
+        assertEquals(1, newActions.get());
+        assertFalse(scheduler.isConversationQueueFull(100, 77));
+        verify(replacement.getSession(), never()).close(any(CloseReason.class));
+    }
+
+    @Test
+    void stalePurgeOnlyRemovesMatchingKeyAndKeepsCurrentEntries() {
+        var registry = new SessionRegistry();
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 8);
+        var old = session(100, 1, "old");
+        var otherTenant = session(200, 2, "other");
+        registry.register(old);
+        registry.register(otherTenant);
+        var old55Actions = new AtomicInteger();
+        var old55Abandons = new AtomicInteger();
+        var old56Actions = new AtomicInteger();
+        var old56Abandons = new AtomicInteger();
+        var otherActions = new AtomicInteger();
+        scheduler.dispatchConversation(old, 55, "CONVERSATION_TURN_EVENT",
+                old55Actions::incrementAndGet, old55Abandons::incrementAndGet);
+        scheduler.dispatchConversation(old, 56, "CONVERSATION_TURN_EVENT",
+                old56Actions::incrementAndGet, old56Abandons::incrementAndGet);
+        scheduler.dispatchConversation(otherTenant, 55, "CONVERSATION_TURN_EVENT",
+                otherActions::incrementAndGet);
+        var replacement = session(100, 1, "new");
+        registry.register(replacement);
+        var new55First = new AtomicInteger();
+        var new55Second = new AtomicInteger();
+        scheduler.dispatchConversation(replacement, 55, "CONVERSATION_TURN_EVENT", new55First::incrementAndGet);
+        scheduler.dispatchConversation(replacement, 55, "CONVERSATION_TURN_EVENT", new55Second::incrementAndGet);
+
+        assertEquals(1, old55Abandons.get());
+        assertEquals(0, old56Abandons.get());
+        while (!tasks.isEmpty()) tasks.remove().run();
+
+        assertEquals(0, old55Actions.get());
+        assertEquals(0, old56Actions.get());
+        assertEquals(1, old56Abandons.get());
+        assertEquals(1, otherActions.get());
+        assertEquals(1, new55First.get());
+        assertEquals(1, new55Second.get());
+    }
+
+    @Test
+    void conversationTurnOverflowWarningKeepsLegacySignatureAndAddsCounts() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        var session = session(100, 1, "turbo");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        List<LogEvent> events = captureSchedulerWarn(() ->
+                scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {}));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "inbound frame queue full executorId=1 turnId=55 type=CONVERSATION_TURN_EVENT "
+                                + "reason=CONVERSATION_TURN; closing session for replay "
+                                + "queued=1 pendingConversationCount=1")));
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
+    void conversationGlobalOverflowWarningRetainsReasonAndPendingCount() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 1, 8);
+        var session = session(100, 1, "busy");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        List<LogEvent> events = captureSchedulerWarn(() ->
+                scheduler.dispatchConversation(session, 56, "CONVERSATION_TURN_EVENT", () -> {}));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "inbound frame queue full executorId=1 turnId=56 type=CONVERSATION_TURN_EVENT "
+                                + "reason=CONVERSATION_GLOBAL; closing session for replay "
+                                + "queued=0 pendingConversationCount=1")));
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    private static List<LogEvent> captureSchedulerWarn(Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(InboundFrameScheduler.class);
+        Level previous = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.WARN);
+        try {
+            action.run();
+            return new ArrayList<>(appender.events);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("inbound-frame-scheduler-test", null, PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
     }
 }

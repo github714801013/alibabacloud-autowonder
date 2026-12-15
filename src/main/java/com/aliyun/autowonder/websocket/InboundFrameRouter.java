@@ -210,6 +210,20 @@ public class InboundFrameRouter {
         long dispatchId = json.getLongValue("dispatchId");
         long turnId = json.getLongValue("turnId");
         if (turnId > 0 && CONVERSATION_TURN_FRAME_TYPES.contains(type)) {
+            // 满载时才预检 stale：在 ingressDedup.claim 前回执丢弃，不占去重键与队列且不关闭会话。
+            if ("CONVERSATION_TURN_EVENT".equals(type)
+                    && frameScheduler != null
+                    && conversationTurnEventService != null) {
+                long conversationId = json.getLongValue("conversationId");
+                int dispatchAttempt = json.getIntValue("dispatchAttempt");
+                // 缺 dispatchAttempt 或 conversationId 的事件同样由 isRejectable 判定无代次/无活跃轮次。
+                if (frameScheduler.isConversationQueueFull(es.getTenantId(), turnId)
+                        && conversationTurnEventService.isRejectable(es.getTenantId(),
+                                conversationId, turnId, dispatchAttempt)) {
+                    confirmConversationDelivery(es, json);
+                    return;
+                }
+            }
             ConversationEventIngressDedup.Key dedupKey =
                     conversationTurnEventService == null || !"CONVERSATION_TURN_EVENT".equals(type)
                             ? null : ConversationEventIngressDedup.keyOf(es.getTenantId(), json);
