@@ -666,7 +666,9 @@ describe('delivery progress failures', () => {
   it('shows a retry action after an initial failure', () => {
     const retry = vi.fn();
     renderPanel({ progressError: true, onRetryProgress: retry });
-    expect(screen.getByText('交付进度加载失败，请稍后重试。')).toBeInTheDocument();
+    expect(screen.getAllByText('交付进度加载失败，请稍后重试。')).toHaveLength(1);
+    expect(screen.queryByText('尚未启动交付')).not.toBeInTheDocument();
+    expect(screen.queryByText(/未执行|暂无执行/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
     expect(retry).toHaveBeenCalledTimes(1);
   });
@@ -674,6 +676,7 @@ describe('delivery progress failures', () => {
   it('explains that cached progress is stale after a refresh failure', () => {
     renderPanel({ progressError: true, progress: { steps: [], agents: [] } });
     expect(screen.getByText('交付进度更新失败，当前显示上次成功加载的数据。')).toBeInTheDocument();
+    expect(screen.queryByText('交付进度加载失败，请稍后重试。')).not.toBeInTheDocument();
     expect(screen.getByTestId('delivery-progress-card')).toBeInTheDocument();
   });
 });

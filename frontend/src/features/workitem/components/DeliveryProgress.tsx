@@ -45,6 +45,8 @@ interface DeliveryProgressProps {
   renderRecovery?: (dispatchId: number) => ReactNode;
   steps?: DeliveryStep[];
   progress?: DeliveryProgressModel | null;
+  progressError?: boolean;
+  onRetryProgress?: () => void;
   artifacts?: Artifact[];
   artifactsLoading?: boolean;
   loading?: boolean;
@@ -1510,7 +1512,7 @@ export function DeliveryProgress(props: DeliveryProgressProps) {
   </RestartRoundScope>;
 }
 
-function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, artifacts = [], artifactsLoading, loading, terminalStatus, onContinue, onPause, onExecutionAction, pendingExecutionAction, renderRecovery, renderControlTimeline, restarts = [] }: DeliveryProgressProps & { restarts?: RestartRound[] }) {
+function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, progressError, onRetryProgress, artifacts = [], artifactsLoading, loading, terminalStatus, onContinue, onPause, onExecutionAction, pendingExecutionAction, renderRecovery, renderControlTimeline, restarts = [] }: DeliveryProgressProps & { restarts?: RestartRound[] }) {
   const { t } = useTranslation('workitem');
   const [workbenchEntry, setWorkbenchEntry] = useState<WorkbenchEntryRequest | null>(null);
   const openWorkbench = (tab: string, pinnedAgent?: number | null, pinnedDispatch?: number | null) => {
@@ -1590,6 +1592,7 @@ function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, a
   }
 
   const displaySteps = agents.length > 0 ? [] : convergeStepsForTerminalStatus(progress?.steps ?? steps, terminalStatus);
+  const showLoadError = Boolean(progressError && !progress);
   const stepActionAttempt = agents.length === 0
     ? displaySteps.flatMap(step => step.attempts ?? []).find(attempt => attempt.canContinue || attempt.canPause) ?? null
     : null;
@@ -1606,7 +1609,7 @@ function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, a
     </div>
   );
 
-  if (agents.length > 0) {
+  if (agents.length > 0 && !showLoadError) {
     return (
       <Space direction="vertical" style={{ width: '100%' }} size={12}>
         {showWorkflowPlan && progress?.workflowPlan && <WorkflowPlanSummary plan={progress.workflowPlan} />}
@@ -1630,17 +1633,24 @@ function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, a
       {showWorkflowPlan && progress?.workflowPlan && <WorkflowPlanSummary plan={progress.workflowPlan} />}
       {progress?.closed && <NoticeTip kind="warning" title={t('recovery.deliveryClosed')} detail={t('recovery.closeHint')} />}
       <Card size="small" title={cardTitle} data-testid="delivery-progress-card" styles={{ body: { padding: '6px 8px' } }}>
-        {stepActionAttempt && (
-          <div style={{ marginBottom: 6 }}>
-            <ExecutionActionBar
-              attempt={stepActionAttempt}
-              pending={pendingExecutionAction}
-              onAction={(action) => handleExecutionAction(stepActionAttempt, action)}
-            />
-          </div>
+        {showLoadError ? (
+          <Alert type="warning" showIcon message={t('delivery.loadFailed')}
+            action={<Button size="small" onClick={onRetryProgress}>{t('delivery.retryLoad')}</Button>} />
+        ) : (
+          <>
+            {stepActionAttempt && (
+              <div style={{ marginBottom: 6 }}>
+                <ExecutionActionBar
+                  attempt={stepActionAttempt}
+                  pending={pendingExecutionAction}
+                  onAction={(action) => handleExecutionAction(stepActionAttempt, action)}
+                />
+              </div>
+            )}
+            {displaySteps.length === 0 ? <EmptyState description={t('delivery.empty')} /> : <StepList steps={displaySteps} renderControlTimeline={renderControlTimeline} />}
+            <DeliveryStartRecords rounds={unattributedRounds} variant="unattributed" />
+          </>
         )}
-        {displaySteps.length === 0 ? <EmptyState description={t('delivery.empty')} /> : <StepList steps={displaySteps} renderControlTimeline={renderControlTimeline} />}
-        <DeliveryStartRecords rounds={unattributedRounds} variant="unattributed" />
       </Card>
     </Space>
   );

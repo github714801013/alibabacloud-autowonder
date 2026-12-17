@@ -280,8 +280,8 @@ export function RightPanel({
             ),
           }]}
         />
-        {progressError && <Alert type="warning" showIcon
-          message={t(progress ? 'delivery.refreshFailed' : 'delivery.loadFailed')}
+        {progressError && progress && <Alert type="warning" showIcon
+          message={t('delivery.refreshFailed')}
           action={<Button size="small" onClick={onRetryProgress}>{t('delivery.retryLoad')}</Button>} />}
         {executionControl.isError && <Alert type="error" showIcon closable
           message={executionControl.error?.message || t('messages.executionFailed')}
@@ -292,6 +292,8 @@ export function RightPanel({
           renderRecovery={(dispatchId) => <RecoveryControls key={`recovery-${dispatchId}`} workitemId={workitemId} variant="execution" dispatchId={dispatchId} />}
           steps={steps}
           progress={progress}
+          progressError={progressError}
+          onRetryProgress={onRetryProgress}
           terminalStatus={terminalStatus}
           artifacts={artifacts}
           artifactsLoading={artifactsLoading}

@@ -2832,3 +2832,69 @@ describe('DeliveryProgress notice and rail fallbacks', () => {
     expect(row.querySelector('.aw-agent-meta:not(.is-credits)')).toBeNull();
   });
 });
+
+describe('DeliveryProgress load failure', () => {
+  const step: DeliveryStep = {
+    stepId: 1,
+    name: '旧步骤',
+    status: 'active',
+    agentName: 'worker',
+    executorName: null,
+    error: null,
+    subSteps: null,
+    durationMs: 10_000,
+    attempts: null,
+  };
+
+  it('shows a load error with retry instead of the empty state or fallback steps', () => {
+    const retry = vi.fn();
+    render(<DeliveryProgress steps={[step]} progressError onRetryProgress={retry} />);
+
+    expect(screen.getByText('交付进度加载失败，请稍后重试。')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('尚未启动交付')).not.toBeInTheDocument();
+    expect(screen.queryByText('旧步骤')).not.toBeInTheDocument();
+    expect(screen.queryByText(/未执行|暂无执行/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the load failure state when restart records already name an agent', async () => {
+    server.use(http.get('/api/workitems/100/recovery', () => HttpResponse.json({
+      success: true, code: '0', message: '', traceId: 'trace-load-failure-restarts',
+      data: {
+        closed: false, canReopen: true, executions: [],
+        restarts: [{ restart_round: 1, status: 'FAILED', stop_reason: '数字员工未上线', agent_id: 43, agent_name: 'Chief of Staff', gmt_create: '2026-11-24T10:09:00Z' }],
+      },
+    })));
+    const retry = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeliveryProgress workitemId="100" progressError onRetryProgress={retry} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(queryClient.getQueryState(['workitem-recovery', '100'])?.status).toBe('success');
+      expect(screen.queryByTestId('delivery-rail')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('交付进度加载失败，请稍后重试。')).toBeInTheDocument();
+    expect(screen.queryByText(/未执行|暂无执行/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps old progress when only a refresh error is reported', () => {
+    render(<DeliveryProgress progress={{ steps: [step], agents: [] }} progressError />);
+
+    expect(screen.getByText('旧步骤')).toBeInTheDocument();
+    expect(screen.queryByText('交付进度加载失败，请稍后重试。')).not.toBeInTheDocument();
+  });
+
+  it('keeps the empty state when there is no error and no progress', () => {
+    render(<DeliveryProgress steps={[]} />);
+
+    expect(screen.getByText('尚未启动交付')).toBeInTheDocument();
+    expect(screen.queryByText('交付进度加载失败，请稍后重试。')).not.toBeInTheDocument();
+  });
+});
