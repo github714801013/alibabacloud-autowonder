@@ -505,6 +505,20 @@ public class InboundFrameRouter {
                         long conversationId = json.getLongValue("conversationId");
                         long turnId = json.getLongValue("turnId");
                         int dispatchAttempt = json.getIntValue("dispatchAttempt");
+                        int chunkCount = json.getIntValue("chunkCount");
+                        String payloadFragment = json.getString("payloadFragment");
+                        boolean singleChunkStatus = "status".equals(eventType) && chunkCount <= 1;
+                        ConversationEventIngressDedup.StatusKey statusKey = "status".equals(eventType)
+                                ? ConversationEventIngressDedup.statusKeyOf(es.getTenantId(), conversationId,
+                                turnId, dispatchAttempt, es.getExecutorId())
+                                : null;
+                        // 相同轮次/代次/执行器重复发送的单分片 status 已无落库副作用，直接回执避免占用 DB/Redis 路径。
+                        if (singleChunkStatus
+                                && ingressDedup.isDuplicateStatus(statusKey, payloadFragment)) {
+                            confirmConversationDelivery(es, json);
+                            if (dedupKey != null) ingressDedup.finish(dedupKey);
+                            break;
+                        }
                         // 事务外先拒收 stale/终态事件，避免为旧代次打开行锁和排空缓冲。
                         if (conversationTurnEventService.isRejectable(es.getTenantId(), conversationId,
                                 turnId, dispatchAttempt)) {
@@ -527,9 +541,11 @@ public class InboundFrameRouter {
                             dispatchAttempt,
                             json.getLongValue("eventSeq"),
                             json.getIntValue("chunkIndex"),
-                            json.getIntValue("chunkCount"),
-                            json.getString("eventType"),
-                            json.getString("payloadFragment"));
+                            chunkCount,
+                            eventType,
+                            payloadFragment);
+                        // 首帧或负载变化走完可靠落库后再更新去重缓存；多分片或非法负载会失效旧缓存。
+                        ingressDedup.rememberStatus(statusKey, payloadFragment, singleChunkStatus);
                         confirmConversationDelivery(es, json);
                         if (dedupKey != null) ingressDedup.finish(dedupKey);
                     } else if (conversationTurnEventIngestQueue != null) {

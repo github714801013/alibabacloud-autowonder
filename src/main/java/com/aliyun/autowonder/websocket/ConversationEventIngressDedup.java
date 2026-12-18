@@ -1,5 +1,6 @@
 package com.aliyun.autowonder.websocket;
 
+import com.aliyun.autowonder.json.JSON;
 import com.aliyun.autowonder.json.JSONObject;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -20,8 +21,17 @@ class ConversationEventIngressDedup {
     record Key(long tenantId, long turnId, int dispatchAttempt, long eventSeq, int chunkIndex) {
     }
 
+    record StatusKey(long tenantId, long conversationId, long turnId, int dispatchAttempt, long executorId) {
+    }
+
     private final Cache<Key, Boolean> accepted = CacheBuilder.newBuilder()
             .maximumSize(200_000L)
+            .expireAfterWrite(15L, TimeUnit.MINUTES)
+            .build();
+
+    /** 记录每个轮次最近一次已处理的单分片 status payload，用于跳过无落库副作用的重复帧。 */
+    private final Cache<StatusKey, String> latestStatusPayloads = CacheBuilder.newBuilder()
+            .maximumSize(50_000L)
             .expireAfterWrite(15L, TimeUnit.MINUTES)
             .build();
 
@@ -58,5 +68,52 @@ class ConversationEventIngressDedup {
     /** 帧未成功处理即被丢弃时撤销占位，允许执行器重投后重新入队。 */
     void abandon(Key key) {
         accepted.asMap().remove(key, Boolean.FALSE);
+    }
+
+    /** 字段不全或缺少有效 dispatchAttempt 时返回 null，回退原有可靠路径。 */
+    static StatusKey statusKeyOf(long tenantId, long conversationId, long turnId,
+            int dispatchAttempt, long executorId) {
+        if (tenantId <= 0 || conversationId <= 0 || turnId <= 0
+                || dispatchAttempt <= 0 || executorId <= 0) {
+            return null;
+        }
+        return new StatusKey(tenantId, conversationId, turnId, dispatchAttempt, executorId);
+    }
+
+    /** 仅精确匹配最近已处理 payload；负载变化必须走可靠落库路径。 */
+    boolean isDuplicateStatus(StatusKey key, String payloadFragment) {
+        if (key == null || payloadFragment == null) {
+            return false;
+        }
+        String latest = latestStatusPayloads.getIfPresent(key);
+        return latest != null && latest.equals(payloadFragment);
+    }
+
+    /** 单分片且含有效 status 字段才缓存；多分片、缺字段或非法 JSON 必须失效旧缓存。 */
+    void rememberStatus(StatusKey key, String payloadFragment, boolean singleChunk) {
+        if (key == null) {
+            return;
+        }
+        if (singleChunk && hasStatus(payloadFragment)) {
+            latestStatusPayloads.put(key, payloadFragment);
+        } else {
+            latestStatusPayloads.invalidate(key);
+        }
+    }
+
+    private static boolean hasStatus(String payloadFragment) {
+        if (payloadFragment == null || payloadFragment.isBlank()) {
+            return false;
+        }
+        try {
+            JSONObject payload = JSON.parseObject(payloadFragment);
+            if (payload == null) {
+                return false;
+            }
+            String status = payload.getString("status");
+            return status != null && !status.isBlank();
+        } catch (Exception invalidPayload) {
+            return false;
+        }
     }
 }

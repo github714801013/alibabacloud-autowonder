@@ -75,6 +75,46 @@ class InboundFrameSchedulerTest {
     }
 
     @Test
+    void heartbeatExecutorRejectionDropsSideEffectsWithoutClosingSession() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var rejecting = new AtomicBoolean(true);
+        var heartbeats = new ArrayDeque<Runnable>();
+        Executor heartbeatPool = task -> {
+            if (rejecting.get()) throw new RejectedExecutionException("full");
+            heartbeats.add(task);
+        };
+        var conversations = new ArrayDeque<Runnable>();
+        var controls = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, controls::add, controls::add, heartbeatPool,
+                conversations::add, 1, 1, 1, 1);
+        var session = session(100, 1, "current");
+        var completed = new ArrayList<String>();
+        scheduler.dispatchConversation(session, 29384L, "CONVERSATION_TURN_EVENT",
+                () -> completed.add("conversation"));
+
+        List<LogEvent> events = captureSchedulerWarn(() ->
+                scheduler.heartbeat(session, () -> fail("rejected heartbeat side effects must not run")));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "inbound heartbeat side effects dropped executorId=1 type=HEARTBEAT "
+                                + "reason=EXECUTOR queued=1 pendingHeartbeatCount=0")));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        assertEquals(1, conversations.size());
+
+        conversations.remove().run();
+        assertEquals(List.of("conversation"), completed);
+
+        rejecting.set(false);
+        scheduler.heartbeat(session, () -> completed.add("heartbeat"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        assertEquals(1, heartbeats.size());
+        heartbeats.remove().run();
+        assertEquals(List.of("conversation", "heartbeat"), completed);
+    }
+
+    @Test
     void queuesSkipReplacedSessionAndRetainNewSessionOrderAndTenantIsolation() {
         var registry = new SessionRegistry();
         var tasks = new ArrayDeque<Runnable>();

@@ -282,12 +282,21 @@ public class InboundFrameScheduler {
                     MdcAwareThreadPoolExecutor.wrap(() -> run(key, item), item.context()));
         } catch (RejectedExecutionException unavailable) {
             List<Pending> rejected;
+            int remainingHeartbeat;
             synchronized (queues) {
                 ArrayDeque<Pending> queue = queues.remove(key);
                 rejected = queue == null ? List.of() : List.copyOf(queue);
                 changePendingCount(key, -rejected.size());
+                remainingHeartbeat = pendingHeartbeatCount;
             }
             rejected.stream().map(Pending::abandon).forEach(InboundFrameScheduler::abandon);
+            // 心跳副作用是辅助任务，调度被拒时丢弃即可，不能因此关闭会话。
+            if (key.heartbeat()) {
+                log.warn("inbound heartbeat side effects dropped executorId={} type={} reason=EXECUTOR"
+                                + " queued={} pendingHeartbeatCount={}",
+                        item.session().getExecutorId(), item.type(), rejected.size(), remainingHeartbeat);
+                return;
+            }
             rejected.stream().map(Pending::session).distinct()
                     .forEach(session -> reject(session, key, item.type(), "EXECUTOR"));
         }

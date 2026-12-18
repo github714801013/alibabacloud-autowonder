@@ -30,6 +30,22 @@ class InboundFrameRouterConversationTest {
                 + "\"dispatchInventoryReady\":true}";
     }
 
+    private static String turnEventFrame(long eventSeq, int dispatchAttempt, int chunkIndex, int chunkCount,
+            String eventType, String payloadFragment) {
+        var frame = new com.aliyun.autowonder.json.JSONObject();
+        frame.put("type", "CONVERSATION_TURN_EVENT");
+        frame.put("conversationId", 77L);
+        frame.put("turnId", 55L);
+        frame.put("dispatchAttempt", dispatchAttempt);
+        frame.put("conversationDeliveryProtocolVersion", 1);
+        frame.put("eventSeq", eventSeq);
+        frame.put("chunkIndex", chunkIndex);
+        frame.put("chunkCount", chunkCount);
+        frame.put("eventType", eventType);
+        frame.put("payloadFragment", payloadFragment);
+        return frame.toJSONString();
+    }
+
     private final DispatchService dispatchService = mock(DispatchService.class);
     private final ArtifactService artifactService = mock(ArtifactService.class);
     private final PresenceManager presenceManager = mock(PresenceManager.class);
@@ -399,6 +415,102 @@ class InboundFrameRouterConversationTest {
         ordered.verify(eventService).persistReliableEvent(1L, 9L, 77L, 55L, 2, 7L, 0, 1,
                 "status", "{\"status\":\"running\"}");
         verify(es).sendText(anyString());
+    }
+
+    @Test
+    void duplicateSingleChunkStatusPayloadIsAckedWithoutRepeatingReliablePath() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 2)).thenReturn(false);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        String payload = "{\"type\":\"status\",\"status\":\"running\",\"sessionId\":\"s-1\"}";
+
+        router.route(es, turnEventFrame(1L, 2, 0, 1, "status", payload));
+        router.route(es, turnEventFrame(2L, 2, 0, 1, "status", payload));
+        router.route(es, turnEventFrame(3L, 2, 0, 1, "status", payload));
+        router.route(es, turnEventFrame(2L, 2, 0, 1, "status", payload));
+
+        verify(eventService).isRejectable(1L, 77L, 55L, 2);
+        verify(queue).flushAndWait(1L, 55L);
+        verify(eventService).persistReliableEvent(1L, 9L, 77L, 55L, 2, 1L, 0, 1, "status", payload);
+        var sent = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(basic, times(4)).sendText(sent.capture());
+        var firstAck = com.aliyun.autowonder.json.JSON.parseObject(sent.getAllValues().get(0));
+        assertEquals("CONVERSATION_DELIVERY_ACK", firstAck.getString("type"));
+        assertEquals("CONVERSATION_TURN_EVENT", firstAck.getString("frameType"));
+        var ackSeqs = sent.getAllValues().stream()
+                .map(value -> com.aliyun.autowonder.json.JSON.parseObject(value).getLongValue("eventSeq"))
+                .toList();
+        assertEquals(List.of(1L, 2L, 3L, 2L), ackSeqs);
+    }
+
+    @Test
+    void changedStatusPayloadOrDispatchAttemptStillUsesReliablePath() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(eq(1L), eq(77L), eq(55L), anyInt())).thenReturn(false);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        String running = "{\"type\":\"status\",\"status\":\"running\",\"sessionId\":\"s-1\"}";
+        String waiting = "{\"type\":\"status\",\"status\":\"waiting\",\"sessionId\":\"s-1\"}";
+
+        router.route(es, turnEventFrame(1L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(2L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(3L, 2, 0, 1, "status", waiting));
+        router.route(es, turnEventFrame(4L, 2, 0, 1, "status", waiting));
+        router.route(es, turnEventFrame(5L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(1L, 3, 0, 1, "status", running));
+
+        verify(eventService, times(3)).isRejectable(1L, 77L, 55L, 2);
+        verify(eventService).isRejectable(1L, 77L, 55L, 3);
+        verify(queue, times(4)).flushAndWait(1L, 55L);
+        var payloads = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(eventService, times(4)).persistReliableEvent(eq(1L), eq(9L), eq(77L), eq(55L),
+                anyInt(), anyLong(), anyInt(), anyInt(), eq("status"), payloads.capture());
+        assertEquals(List.of(running, waiting, running, running), payloads.getAllValues());
+        verify(basic, times(6)).sendText(anyString());
+    }
+
+    @Test
+    void invalidOrMultiChunkStatusPayloadsInvalidateStatusFastPath() throws Exception {
+        Session ws = mock(Session.class);
+        RemoteEndpoint.Basic basic = mock(RemoteEndpoint.Basic.class);
+        when(ws.getBasicRemote()).thenReturn(basic);
+        ExecutorSession es = new ExecutorSession(9L, 3L, 1L, ws);
+        ConversationTurnEventService eventService = mock(ConversationTurnEventService.class);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(eventService.isRejectable(1L, 77L, 55L, 2)).thenReturn(false);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(true);
+        router.setConversationTurnEventService(eventService);
+        router.setConversationTurnEventIngestQueue(queue);
+        String running = "{\"type\":\"status\",\"status\":\"running\",\"sessionId\":\"s-1\"}";
+        String missingStatus = "{\"type\":\"status\",\"sessionId\":\"s-2\"}";
+
+        router.route(es, turnEventFrame(1L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(2L, 2, 0, 1, "status", missingStatus));
+        router.route(es, turnEventFrame(3L, 2, 0, 1, "status", missingStatus));
+        router.route(es, turnEventFrame(4L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(5L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(6L, 2, 0, 2, "status", running));
+        router.route(es, turnEventFrame(7L, 2, 0, 1, "status", running));
+        router.route(es, turnEventFrame(8L, 2, 0, 1, "status", running));
+
+        verify(eventService, times(6)).isRejectable(1L, 77L, 55L, 2);
+        verify(queue, times(6)).flushAndWait(1L, 55L);
+        verify(eventService, times(6)).persistReliableEvent(eq(1L), eq(9L), eq(77L), eq(55L),
+                eq(2), anyLong(), anyInt(), anyInt(), eq("status"), anyString());
+        verify(basic, times(8)).sendText(anyString());
     }
 
     @Test
