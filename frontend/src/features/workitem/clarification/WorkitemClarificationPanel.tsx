@@ -145,6 +145,8 @@ export const CLARIFICATION_CARD_DISMISS_MS = 160;
 export const CLARIFICATION_AUTO_SEND_SECONDS = 5;
 /** 网络中断等系统级失败被拦截器统一包成该 code，message 是不可读的英文技术文案。 */
 const SYSTEM_ERROR_CODE = '10000';
+/** 平台提问工具卡 requestId 固定前缀，与后端 ConversationQuestionToolService 一致。 */
+const PLATFORM_QUESTION_REQUEST_PREFIX = 'mcpq-';
 
 export function isNearScrollBottom(
   el: { scrollTop: number; clientHeight: number; scrollHeight: number },
@@ -1106,23 +1108,39 @@ export function WorkitemClarificationPanel({
   // a resolution or terminal event can invalidate a stale snapshot immediately.
   const activeElicitation = useMemo(() => {
     const turnId = convData?.processingTurnId;
-    if (!canWrite || convData?.id !== conversationId || convData?.status !== 'ACTIVE' || !isProcessing || turnId == null
-      || streamedTurnTerminated || !convData.acpInteractionSupported) return null;
-    const activeTurn = convData.turns?.find(turn => turn.id === turnId);
-    if (activeTurn && (activeTurn.status !== 'PROCESSING' || isOutboundTurnDirection(activeTurn.direction))) return null;
-    const resolved = new Set(timeline.filter(node => node.turnId === turnId && node.elicitation?.resolved)
+    if (!canWrite || convData?.id !== conversationId || convData?.status !== 'ACTIVE'
+      || !convData.acpInteractionSupported) return null;
+    if (isProcessing && turnId != null && !streamedTurnTerminated) {
+      const activeTurn = convData.turns?.find(turn => turn.id === turnId);
+      if (activeTurn && (activeTurn.status !== 'PROCESSING' || isOutboundTurnDirection(activeTurn.direction))) return null;
+      const resolved = new Set(timeline.filter(node => node.turnId === turnId && node.elicitation?.resolved)
+        .map(node => node.elicitation!.requestId));
+      const pending = convData.pendingElicitations?.filter(card => card.turnId === turnId && card.status === 'PENDING'
+        && !settledElicitationIds.has(card.requestId) && !deliveredRequestIds.has(card.requestId)
+        && !resolved.has(card.requestId));
+      const card = pending?.find(item => item.requestId === heldRequestId)
+        ?? pending?.find(item => item.requestId === drafts.answer.value?.requestId) ?? pending?.[0];
+      return card && {
+        scope: questionScope, turnId, dispatchAttempt: card.dispatchAttempt,
+        requestId: card.requestId, message: card.message ?? undefined, schema: parseSchemaJson(card.requestedSchema),
+      };
+    }
+    // 二次开发：平台提问工具卡超时收口后仍为 PENDING，轮次结束后回显最新一张供继续作答，
+    // 提交时由后端迟到作答冲突兜底转成普通消息；上游同步时保留。
+    if (isReplying && !streamedTurnTerminated) return null;
+    const resolved = new Set(timeline.filter(node => node.elicitation?.resolved)
       .map(node => node.elicitation!.requestId));
-    const pending = convData.pendingElicitations?.filter(card => card.turnId === turnId && card.status === 'PENDING'
+    const pending = convData.pendingElicitations?.filter(card => card.status === 'PENDING'
+      && card.requestId.startsWith(PLATFORM_QUESTION_REQUEST_PREFIX)
       && !settledElicitationIds.has(card.requestId) && !deliveredRequestIds.has(card.requestId)
       && !resolved.has(card.requestId));
-    const card = pending?.find(item => item.requestId === heldRequestId)
-      ?? pending?.find(item => item.requestId === drafts.answer.value?.requestId) ?? pending?.[0];
+    const card = pending?.[pending.length - 1];
     return card && {
-      scope: questionScope, turnId, dispatchAttempt: card.dispatchAttempt,
+      scope: questionScope, turnId: card.turnId, dispatchAttempt: card.dispatchAttempt,
       requestId: card.requestId, message: card.message ?? undefined, schema: parseSchemaJson(card.requestedSchema),
     };
   }, [canWrite, conversationId, convData, isProcessing, streamedTurnTerminated, timeline, questionScope, drafts,
-    settledElicitationIds, deliveredRequestIds, heldRequestId]);
+    settledElicitationIds, deliveredRequestIds, heldRequestId, isReplying]);
 
   /** 卡片结算后先淡出再卸载（工单 56330）：结算瞬间保留上一张卡片 CLARIFICATION_CARD_DISMISS_MS，
    *  期间输入行不提前出现，避免「卡片与输入框双 present」；新一组卡片到来时立即换新。

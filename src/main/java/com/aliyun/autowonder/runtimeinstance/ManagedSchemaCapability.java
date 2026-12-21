@@ -111,7 +111,7 @@ public final class ManagedSchemaCapability {
                         String table=r.getString(1), name=r.getString(2);
                         if (table.equals("executor") && name.equals("runtime_binding_request_id") && !"ascii_bin".equals(r.getString(6))) return false;
                         if (table.equals("memory_import_snapshot") && name.equals("managed_claim_dispatch_id") && !r.getString(5).contains("VIRTUAL GENERATED")) return false;
-                        actualColumns.put(table+"."+name,new Column(table,name,r.getString(3).toLowerCase(Locale.ROOT),r.getString(4).equals("YES")));
+                        actualColumns.put(table+"."+name,new Column(table,name,normalizeType(r.getString(3)),r.getString(4).equals("YES")));
                         if ((table.equals("runtime_instance") || table.equals("runtime_instance_operation")) && name.equals("id") && !r.getString(5).contains("auto_increment")) return false;
                         if ((table.equals("runtime_instance") && name.equals("installation_id") || table.equals("runtime_instance_operation") && name.equals("request_id")) && !"utf8mb4_0900_bin".equals(r.getString(6))) return false;
                     }
@@ -136,5 +136,9 @@ public final class ManagedSchemaCapability {
             }
             return true;
         } catch(SQLException e) { return false; }
+    }
+    /** OceanBase 等 MySQL 兼容库的 COLUMN_TYPE 会保留整数显示宽度；归一化时保留 unsigned 等语义。 */
+    private static String normalizeType(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("^(bigint|int|tinyint)\\s*\\(\\d+\\)(?=\\s|$)", "$1");
     }
 }

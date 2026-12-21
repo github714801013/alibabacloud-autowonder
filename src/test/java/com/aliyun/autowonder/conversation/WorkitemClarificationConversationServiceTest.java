@@ -341,6 +341,32 @@ class WorkitemClarificationConversationServiceTest {
                 vo.getPendingElicitations().get(0).getRequestedSchema());
     }
 
+    /** 平台提问卡超时后保持 PENDING，轮次结束仍要回显供用户继续作答；其他残留卡继续隐藏。 */
+    @Test
+    void getConversationEchoesPlatformQuestionAfterTimeoutWithoutActiveTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of());
+        AgentConversationElicitationDO platform = new AgentConversationElicitationDO();
+        platform.setRequestId("mcpq-late");
+        platform.setTurnId(55L);
+        platform.setMode("form");
+        platform.setMessage("late question");
+        platform.setSchemaJson("{\"type\":\"object\"}");
+        platform.setStatus("PENDING");
+        AgentConversationElicitationDO stale = new AgentConversationElicitationDO();
+        stale.setRequestId("req-stale");
+        stale.setTurnId(55L);
+        stale.setStatus("PENDING");
+        when(elicitationService.listPending(1L, 77L))
+                .thenReturn(java.util.List.of(platform, stale));
+
+        ClarificationConversationVO vo = service.getConversation(1L, 10011L, 77L);
+
+        assertEquals(1, vo.getPendingElicitations().size());
+        assertEquals("mcpq-late", vo.getPendingElicitations().get(0).getRequestId());
+        assertEquals("late question", vo.getPendingElicitations().get(0).getMessage());
+    }
+
     /** 列表接口不该为每个会话都去查挂起卡片，那是详情页才需要的数据。 */
     @Test
     void listConversationsDoesNotLoadPendingElicitations() {

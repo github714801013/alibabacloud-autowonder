@@ -114,7 +114,11 @@ public class WorkitemClarificationConversationService {
                 pendingElicitationsQuietly(tenantId, conversationId),
                 commandsSnapshotQuietly(tenantId, conversationId));
         if (processing == null) {
-            vo.setPendingElicitations(List.of());
+            // 二次开发：平台提问卡超时后仍保持 PENDING，轮次结束也要回显供用户继续作答；
+            // 其余残留卡仍按上游口径隐藏。上游同步时保留。
+            vo.setPendingElicitations(vo.getPendingElicitations().stream()
+                    .filter(q -> ConversationQuestionToolService.isToolRequest(q.getRequestId()))
+                    .toList());
             Long userId = com.aliyun.autowonder.context.AutoWonderContext.get().getUserId();
             if (userId != null && userId > 0 && "ACTIVE".equals(conv.getStatus())) {
                 vo.setRecoverableTurnId(turnDao.recoverableTurnId(tenantId, conversationId, userId));

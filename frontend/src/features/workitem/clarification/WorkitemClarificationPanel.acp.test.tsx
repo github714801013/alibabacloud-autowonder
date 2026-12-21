@@ -1627,6 +1627,79 @@ describe('超时答题卡的保留与文本回复', () => {
     useAuthStore.getState().clear();
   });
 
+  it('平台提问工具卡在轮次超时结束后保留，提交时按迟到作答冲突转普通消息', async () => {
+    const card = {
+      requestId: 'mcpq-late', turnId: 30704, mode: 'form', message: '选一个',
+      requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '2026-12-21T20:33:14',
+    };
+    let sentContent = '';
+    const { queryClient } = await renderPanel({
+      acpInteractionSupported: true,
+      processingStatus: 'PROCESSING',
+      processingTurnId: 30704,
+      pendingElicitations: [card],
+      turns: [{ id: 30704, direction: 'INBOUND', content: '请给方案', status: 'PROCESSING' }],
+    });
+    expect(await screen.findByTestId('elicitation-wizard-mcpq-late')).toBeInTheDocument();
+
+    mockPanel({
+      acpInteractionSupported: true,
+      processingStatus: null,
+      processingTurnId: null,
+      pendingElicitations: [card],
+      turns: [
+        { id: 30704, direction: 'INBOUND', content: '请给方案', status: 'CANCELED' },
+        { id: 30705, direction: 'OUT', content: '等待回答时间过长，本轮已结束。', status: 'CANCELED' },
+      ],
+    });
+    refetchConversation(queryClient);
+    await screen.findByText('等待回答时间过长，本轮已结束。');
+    expect(screen.getByTestId('elicitation-wizard-mcpq-late')).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('输入消息...')).toBeNull();
+
+    server.use(
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply',
+        () => HttpResponse.json(
+          {
+            success: false, code: '10409',
+            message: '问题所属轮次已不再处理中：30704', traceId: null, data: null,
+          },
+          { status: 409 },
+        ),
+      ),
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+        async ({ request }) => {
+          sentContent = (await request.json() as { content: string }).content;
+          return ok(null);
+        },
+      ),
+    );
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-1'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-mcpq-late'));
+    await waitFor(() => expect(sentContent).toBe('Q1 首选技术栈：Vite + Spring'));
+    await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-mcpq-late')).toBeNull());
+  });
+
+  it('刷新后从剩余的待答卡恢复最新一张超时平台提问', async () => {
+    const older = {
+      requestId: 'mcpq-old', turnId: 30704, mode: 'form', message: '旧问题',
+      requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '2026-12-21T20:33:14',
+    };
+    const latest = {
+      requestId: 'mcpq-new', turnId: 30714, mode: 'form', message: '最新问题',
+      requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '2026-12-21T21:18:35',
+    };
+    await renderPanel({
+      acpInteractionSupported: true,
+      pendingElicitations: [older, latest],
+      turns: [{ id: 30714, direction: 'INBOUND', content: '请给方案', status: 'CANCELED' }],
+    });
+    expect(await screen.findByTestId('elicitation-wizard-mcpq-new')).toBeInTheDocument();
+    expect(screen.queryByTestId('elicitation-wizard-mcpq-old')).toBeNull();
+  });
+
   it('超时后卡片保留可改选，提交时把已选项作为普通消息发送', async () => {
     let sentContent = '';
     await renderPanel({ acpInteractionSupported: true });
