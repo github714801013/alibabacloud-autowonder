@@ -16,6 +16,9 @@ public interface DispatchDao {
 
     DispatchDO findByIdForUpdate(@Param("tenantId") Long tenantId, @Param("id") Long id);
 
+    /** 批量取同一租户下的派发，供恢复对账避免逐行查询。 */
+    List<DispatchDO> listByIds(@Param("tenantId") Long tenantId, @Param("ids") Collection<Long> ids);
+
     DispatchDO findByIdempotencyKey(@Param("tenantId") Long tenantId,
                                     @Param("idempotencyKey") String idempotencyKey);
 

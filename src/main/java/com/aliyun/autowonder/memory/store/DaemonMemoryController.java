@@ -7,13 +7,16 @@ import com.aliyun.autowonder.memory.store.dto.MemoryImportSnapshotRequest;
 import com.aliyun.autowonder.memory.store.dto.MemoryImportCompletionRequest;
 import com.aliyun.autowonder.memory.store.dto.MemoryImportClaimRequest;
 import com.aliyun.autowonder.memory.store.dto.MemoryMaintenanceLeaseRequest;
+import com.aliyun.autowonder.memory.store.dto.MemorySnapshotVO;
 import com.aliyun.autowonder.mcp.DispatchMcpTokenService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/daemon/dispatches/{dispatchId}/memory")
@@ -117,7 +120,36 @@ public class DaemonMemoryController {
                                       @RequestHeader(value = "Authorization", required = false) String authorization) {
         DispatchMcpTokenService.DispatchPrincipal principal = authenticateActive(dispatchId, authorization);
         if (principal == null) return ResponseEntity.status(401).build();
-        return ResponseEntity.ok(memories.snapshotForAgent(principal));
+        long started = System.nanoTime();
+        MemorySnapshotVO snapshot = memories.snapshotForAgent(principal);
+        long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        // 只记录规模与耗时用于断连排查，不输出文档正文或 token；空值按 0 统计避免日志路径异常。
+        int storeCount = snapshot.stores() == null ? 0 : snapshot.stores().size();
+        long documentCount = 0;
+        long documentChars = 0;
+        long documentBytes = 0;
+        if (snapshot.stores() != null) {
+            for (MemorySnapshotVO.Store store : snapshot.stores()) {
+                if (store == null || store.documents() == null) continue;
+                for (MemorySnapshotVO.Document document : store.documents()) {
+                    if (document == null) continue;
+                    documentCount++;
+                    String content = document.contentMd();
+                    if (content != null) {
+                        documentChars += content.length();
+                        documentBytes += content.getBytes(StandardCharsets.UTF_8).length;
+                    }
+                }
+            }
+        }
+        String composed = snapshot.composedIndex();
+        long composedChars = composed == null ? 0 : composed.length();
+        long composedBytes = composed == null ? 0 : composed.getBytes(StandardCharsets.UTF_8).length;
+        log.info("memory snapshot served dispatchId={} agentId={} stores={} documents={} "
+                        + "documentChars={} documentBytes={} composedIndexChars={} composedIndexBytes={} durationMs={}",
+                dispatchId, principal.agentId(), storeCount, documentCount, documentChars, documentBytes,
+                composedChars, composedBytes, durationMs);
+        return ResponseEntity.ok(snapshot);
     }
 
     @PostMapping("/maintenance/claims")

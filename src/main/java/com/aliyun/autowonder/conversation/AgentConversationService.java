@@ -17,7 +17,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -58,12 +60,16 @@ public class AgentConversationService {
 
     private static final int CONVERSATION_LOCK_TIMEOUT_SECONDS = 10;
     private static final long STALE_TURN_REDELIVERY_AFTER_MILLIS = 5 * 60 * 1000L;
+    private static final long REPLACEMENT_REDELIVERY_GRACE_MILLIS = 60 * 1000L;
+    private static final long TURN_EVENT_FRESHNESS_MILLIS = 60 * 1000L;
     private static final int STALE_TURN_RECOVERY_BATCH_SIZE = 100;
-    private static final int MAX_DISPATCH_ATTEMPTS = 3;
+    private static final int MAX_AUTO_REDELIVERIES = 2;
     private static final int MAX_TURN_ERROR_LENGTH = 1024;
     private static final String STATUS_PROCESSING = "PROCESSING";
     private static final String STATUS_QUEUED = "QUEUED";
     private static final String STATUS_CANCELED = "CANCELED";
+    private static final String STATUS_PENDING = "PENDING";
+    private static final String STATUS_EXPIRED = "EXPIRED";
     private static final String DIRECTION_IN = "IN";
     private static final String PROTOCOL_FEATURE_TURN_CANCEL = "CONVERSATION_TURN_CANCEL";
     private static final String PROTOCOL_FEATURE_ACP_INTERACTION = "CONVERSATION_ACP_INTERACTION_V1";
@@ -101,6 +107,9 @@ public class AgentConversationService {
     private ClarificationAttachmentService clarificationAttachmentService;
     private com.aliyun.autowonder.aiusage.AgentConversationUsageService conversationUsageService;
     private ImReplyDeliveryService replyDeliveryService;
+    private ConversationAdmissionService admissionService;
+    private ApplicationEventPublisher eventPublisher;
+    private AgentConversationElicitationDao elicitationDao;
     private final Map<Long, ScheduledFuture<?>> pendingCancels = new ConcurrentHashMap<>();
     private final ScheduledExecutorService cancelTimeoutScheduler =
             Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -119,6 +128,8 @@ public class AgentConversationService {
     private com.aliyun.autowonder.squad.workflow.SquadWorkflowDao workflowDao;
     private long workflowCancellationCursor;
     private com.aliyun.autowonder.user.UserDao userDao;
+    private AgentConversationTurnEventDao turnEventDao;
+    private ConversationTurnEventIngestQueue conversationTurnEventIngestQueue;
 
     @Autowired
     void setWorkflowDao(com.aliyun.autowonder.squad.workflow.SquadWorkflowDao workflowDao) {
@@ -128,6 +139,34 @@ public class AgentConversationService {
     @Autowired
     void setUserDao(com.aliyun.autowonder.user.UserDao userDao) {
         this.userDao = userDao;
+    }
+
+    @Autowired(required = false)
+    void setTurnEventDao(AgentConversationTurnEventDao turnEventDao) {
+        this.turnEventDao = turnEventDao;
+    }
+
+    @Autowired(required = false)
+    void setConversationTurnEventIngestQueue(ConversationTurnEventIngestQueue queue) {
+        this.conversationTurnEventIngestQueue = queue;
+    }
+
+    /**
+     * 平台侧终结不经过执行器 ACK，须在进入锁定事务前落库该轮次待写事件：
+     * 批次内可能包含需要再次锁定轮次行的交互事件，不能在持锁事务内同步 drain。
+     *
+     * @return 是否确认落库；{@code false} 时调用方不得终结轮次，交给执行器重投与后续扫描重试。
+     */
+    private boolean flushTurnEvents(Long tenantId, Long turnId) {
+        if (conversationTurnEventIngestQueue == null || tenantId == null || turnId == null) {
+            return true;
+        }
+        boolean flushed = conversationTurnEventIngestQueue.flushAndWait(tenantId, turnId);
+        if (!flushed) {
+            log.warn("conversation turn finalization deferred: pending events not persisted "
+                    + "tenantId={} turnId={}", tenantId, turnId);
+        }
+        return flushed;
     }
 
     private boolean workflowMayRun(AgentConversationDO conv) {
@@ -156,6 +195,9 @@ public class AgentConversationService {
         for (var turn : turns) {
             workflowCancellationCursor = turn.getId();
             try {
+                if (!flushTurnEvents(turn.getTenantId(), turn.getId())) {
+                    continue;
+                }
                 withConversationLockEffects(conversationLockName(turn.getTenantId(),
                         turn.getConversationId()), () -> {
                     var conv = convDao.findById(turn.getTenantId(), turn.getConversationId());
@@ -308,6 +350,21 @@ public class AgentConversationService {
         this.replyDeliveryService = replyDeliveryService;
     }
 
+    @Autowired(required = false)
+    void setAdmissionService(ConversationAdmissionService admissionService) {
+        this.admissionService = admissionService;
+    }
+
+    @Autowired(required = false)
+    void setEventPublisher(ApplicationEventPublisher eventPublisher) {
+        this.eventPublisher = eventPublisher;
+    }
+
+    @Autowired(required = false)
+    void setElicitationDao(AgentConversationElicitationDao elicitationDao) {
+        this.elicitationDao = elicitationDao;
+    }
+
     void setCancelAckTimeoutSeconds(long cancelAckTimeoutSeconds) {
         this.cancelAckTimeoutSeconds = cancelAckTimeoutSeconds;
     }
@@ -431,14 +488,17 @@ public class AgentConversationService {
                         throw new BizException(ErrorCode.EXECUTOR_NOT_FOUND);
                     }
                 }
+                bindClarificationOwner(existingConv, submittedUserId);
                 if (turnDao.findProcessingInbound(tenantId, existingConv.getId()) != null) {
                     insertInboundTurn(tenantId, existingConv.getId(), content, externalMsgId,
                             sourceContext, STATUS_QUEUED, submittedUserId);
+                    recordQueueDepth(existingConv, 1L);
                     return null;
                 }
                 if (turnDao.findNextQueuedInbound(tenantId, existingConv.getId()) != null) {
                     insertInboundTurn(tenantId, existingConv.getId(), content, externalMsgId,
                             sourceContext, STATUS_QUEUED, submittedUserId);
+                    recordQueueDepth(existingConv, 1L);
                     return nextQueuedDispatch(tenantId, existingConv);
                 }
                 return insertAndPrepareDispatch(tenantId, agentId, content, externalMsgId,
@@ -449,11 +509,23 @@ public class AgentConversationService {
                 content, externalMsgId, sourceContext, submittedUserId);
     }
 
+    private void bindClarificationOwner(AgentConversationDO conv, Long submittedUserId) {
+        if (!WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())
+                || conv.getOwnerUserId() != null || submittedUserId == null) {
+            return;
+        }
+        if (convDao.bindClarificationOwnerIfAbsent(conv.getTenantId(), conv.getId(), submittedUserId) == 1) {
+            conv.setOwnerUserId(submittedUserId);
+        } else {
+            // 当前读避开旧事务快照，不能把条件更新失败的一方当成归属人。
+            conv.setOwnerUserId(convDao.findClarificationOwnerForUpdate(conv.getTenantId(), conv.getId()));
+        }
+    }
+
     private PendingDispatch createConversationAndFirstDispatch(Long tenantId, Long agentId,
             String channel, String channelConversationId, String content, String externalMsgId,
             String sourceContext, Long submittedUserId) {
-        ExecutorSelection selection = trySelectExecutor(tenantId, agentId, null,
-                usesPlatformRouting(channel));
+        ExecutorSelection selection = trySelectNewConversation(tenantId, agentId, channel);
         if (selection == null) {
             throw new NoAvailableExecutor(agentId);
         }
@@ -468,11 +540,15 @@ public class AgentConversationService {
         conv.setAgentId(agentId);
         conv.setAgentVersionId(identity.agentVersionId());
         conv.setChannel(channel);
+        if (WorkitemClarificationConversationService.CHANNEL.equals(channel)) {
+            conv.setOwnerUserId(submittedUserId);
+        }
         conv.setChannelConversationId(channelConversationId);
         conv.setExecutorId(executorId);
         conv.setStatus("ACTIVE");
         conv.setLastTurnAt(new Date());
         convDao.insert(conv);
+        recordConversationBinding(tenantId, agentId, executorId);
         AgentConversationTurnDO turn = insertInboundTurn(tenantId, conv.getId(), content,
                 externalMsgId, sourceContext, STATUS_PROCESSING, submittedUserId);
         if (!recordProcessingDispatchAttempt(tenantId, conv.getId(), turn.getId())) {
@@ -484,7 +560,7 @@ public class AgentConversationService {
 
     private PendingDispatch insertAndPrepareDispatch(Long tenantId, Long agentId, String content,
             String externalMsgId, String sourceContext, AgentConversationDO conv, Long submittedUserId) {
-        ExecutorSelection selection = trySelectExecutor(tenantId, conv);
+        ExecutorSelection selection = selectExistingConversationExecutor(tenantId, conv);
         if (selection == null) {
             // Authenticated web and server-triggered workitem Chief submissions to an
             // existing compatible owner may wait for capacity. Legacy IM and new logical
@@ -505,6 +581,7 @@ public class AgentConversationService {
                         usesPlatformRouting(conv.getChannel()))) {
                     insertInboundTurn(tenantId, conv.getId(), content, externalMsgId,
                             sourceContext, STATUS_QUEUED, submittedUserId);
+                    recordQueueDepth(conv, 1L);
                     return null;
                 }
             }
@@ -542,6 +619,76 @@ public class AgentConversationService {
         return externalMsgId != null && turnDao.findByExternalMsgId(tenantId, externalMsgId) != null;
     }
 
+    /**
+     * 群消息到达时优先消费挂起提问：恰好一道题且文本能无歧义映射时，把消息记为终态回执
+     * 并作为答案投递，等待中的轮次继续执行；否则返回中断信息，由调用方取消等待轮次后
+     * 把消息当新轮次处理，避免消息一直排在等待轮次之后。
+     *
+     * <p>独立事务：调用方（IM 受理）自身有事务，这里任何失败都不能拖垮消息受理。
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public PendingQuestionReply tryAnswerPendingQuestion(Long tenantId, Long agentId, String channel,
+            String channelConversationId, String content, String externalMsgId, String sourceContext,
+            boolean hasAttachments) {
+        PendingQuestionReply none = new PendingQuestionReply(PendingQuestionOutcome.NONE, null, null, null);
+        if (conversationElicitationService == null) {
+            return none;
+        }
+        AgentConversationDO conv = convDao.findByKey(tenantId, channel, channelConversationId, agentId);
+        if (conv == null) {
+            return none;
+        }
+        AtomicReference<PendingQuestionReply> result = new AtomicReference<>(none);
+        withConversationLockEffects(conversationLockName(tenantId, conv.getId()), () -> {
+            AgentConversationTurnDO processing = turnDao.findProcessingInbound(tenantId, conv.getId());
+            if (processing == null) {
+                return null;
+            }
+            List<AgentConversationElicitationDO> pending = conversationElicitationService
+                    .listPending(tenantId, conv.getId()).stream()
+                    .filter(row -> processing.getId().equals(row.getTurnId()))
+                    // 二次开发：工具等待窗口已过的卡不能再消费 IM 文本，否则答案会被吞掉；
+                    // 上游同步时保留。
+                    .filter(row -> !ConversationQuestionToolService.isToolRequest(row.getRequestId())
+                            || conversationElicitationService.isAnswerWindowOpen(row))
+                    .toList();
+            if (pending.isEmpty()) {
+                return null;
+            }
+            AgentConversationElicitationDO question = pending.size() == 1 ? pending.get(0) : null;
+            // 带图片的消息不能当作文字答案；多题并列时也无法判断在回答哪一题。
+            String answer = question == null || hasAttachments ? null
+                    : ConversationElicitationTextAnswer.map(content, question.getSchemaJson());
+            if (answer == null) {
+                result.set(new PendingQuestionReply(PendingQuestionOutcome.INTERRUPT, conv.getId(),
+                        processing.getId(), question == null ? null : question.getRequestId()));
+                return null;
+            }
+            // 先落终态回执，重复回调不会再消费一次；答案在事务提交后投递。
+            insertInboundTurn(tenantId, conv.getId(), content, externalMsgId, sourceContext,
+                    "SUCCESS", null);
+            String requestId = question.getRequestId();
+            runAfterCommit(() -> deliverPendingAnswer(tenantId, conv.getId(), requestId, answer));
+            result.set(new PendingQuestionReply(PendingQuestionOutcome.ANSWERED, conv.getId(), null, null));
+            return null;
+        });
+        return result.get();
+    }
+
+    private void deliverPendingAnswer(Long tenantId, Long conversationId, String requestId,
+            String answerJson) {
+        try {
+            conversationElicitationService.reply(tenantId, conversationId, requestId, "accept",
+                    answerJson, null);
+            log.info("conversation pending question answered from im conversationId={} requestId={}",
+                    conversationId, requestId);
+        } catch (RuntimeException e) {
+            // 投递失败时提问仍为 PENDING，用户可以再发一条消息重试。
+            log.warn("conversation pending question answer failed conversationId={} requestId={} "
+                    + "errorType={}", conversationId, requestId, e.getClass().getSimpleName());
+        }
+    }
+
     @Transactional
     public void recoverStaleTurnsForExecutor(Long tenantId, Long executorId) {
         recoverStaleTurnsForExecutor(tenantId, executorId, Collections.emptySet(), false,
@@ -558,7 +705,8 @@ public class AgentConversationService {
     @Transactional
     public void recoverInactiveTurnsForReplacedExecutor(Long tenantId, Long executorId,
             Collection<Long> activeConversationTurnIds) {
-        Date cutoff = new Date();
+        // 换执行器时留出宽限期：原执行器的终态回执与最后几条事件可能仍在路上。
+        Date cutoff = new Date(System.currentTimeMillis() - REPLACEMENT_REDELIVERY_GRACE_MILLIS);
         recoverStaleTurnsForExecutor(tenantId, executorId, activeConversationTurnIds, true,
                 cutoff, STALE_TURN_RECOVERY_BATCH_SIZE);
     }
@@ -761,22 +909,42 @@ public class AgentConversationService {
                 }
                 return effects;
             }
+            // 二次开发：答题卡在 ACK 时仍未获得答案（仍 PENDING 或已超时）时，模型在工具返回后的
+            // 续写不能作为普通答复发布；上游同步时保留。
+            boolean questionExpiredAck = isQuestionExpiredAck(tenantId, turnId, status, replyMarkdown);
+            if (questionExpiredAck) {
+                log.info("conversation ack treated as question timeout tenantId={} conversationId={} turnId={}",
+                        tenantId, conversationId, turnId);
+            }
+            String finalStatus = questionExpiredAck ? STATUS_CANCELED : status;
+            String finalError = questionExpiredAck ? null : error;
             int finalized = expectedAttempt == null || expectedAttempt <= 0
-                    ? turnDao.updateInboundStatusIfProcessing(tenantId, conversationId, turnId, status, error)
+                    ? turnDao.updateInboundStatusIfProcessing(tenantId, conversationId, turnId, finalStatus, finalError)
                     : turnDao.updateInboundStatusIfProcessingAttempt(tenantId, conversationId,
-                            turnId, status, error, expectedAttempt);
+                            turnId, finalStatus, finalError, expectedAttempt);
             if (finalized != 1) {
                 log.warn("conversation ack ignored: turn not active IN PROCESSING conversationId={} turnId={}",
                         conversationId, turnId);
                 return null;
             }
-            if ("FAILED".equalsIgnoreCase(status) && WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())) {
+            // 轮次已终结：用户主动取消则关闭卡片；正常/失败终结则置 EXPIRED 保留卡片，
+            // 供前端按超时卡片继续文本作答，同时唤醒平台侧工具等待线程。
+            // 二次开发：答题卡超时收口不关闭卡片，保持 PENDING 供用户稍后作答；
+            // 上游同步时保留。
+            if (questionExpiredAck) {
+                // 命中超时收口：卡片保持 PENDING，由迟到回答链路转成新消息。
+            } else if (STATUS_CANCELED.equalsIgnoreCase(status)
+                    || ("FAILED".equalsIgnoreCase(status)
+                        && WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel()))) {
                 cancelPendingElicitations(tenantId, conversationId, turnId);
+            } else {
+                expirePendingElicitations(tenantId, conversationId, turnId);
             }
             // 只有真正终结了本轮（finalized == 1）才记录用量，重放/被拒绝的 ACK 不重复计费。
             if (conversationUsageService != null) {
                 conversationUsageService.recordTurnUsage(tenantId, conv, turnId, usage);
             }
+            publishClarificationReply(tenantId, conv, inboundTurn, turnId, finalStatus, replyMarkdown);
             if (cliSessionId != null && !cliSessionId.isEmpty()) {
                 if(providerBindings==null || !providerBindings.managed(tenantId,conv.getExecutorId()))
                     convDao.updateCliSessionRef(tenantId, conversationId, cliSessionId);
@@ -792,28 +960,40 @@ public class AgentConversationService {
             out.setConversationId(conversationId);
             out.setDirection("OUT");
             bindRestrictedWorkitemReplySource(conv, turnId, out);
-            out.setContent(STATUS_CANCELED.equalsIgnoreCase(status)
-                    ? canceledReplyContent(resolvedReply)
-                    : outboundReplyContent(resolvedReply, error));
-            if (inboundTurn.getSourceContext() == null && (resolvedReply == null || resolvedReply.isBlank())) {
-                String code = STATUS_CANCELED.equalsIgnoreCase(status) ? "CANCELED"
-                        : error != null && !error.isBlank() ? "REPLY_FAILED" : "EMPTY_OUTPUT";
-                out.setSourceContext(ConversationTurnDisplay.source(conv.getChannel(), "content", code,
-                        "REPLY_FAILED".equals(code) ? java.util.Map.of("detail", error) : java.util.Map.of()));
+            if (questionExpiredAck) {
+                out.setContent(com.aliyun.autowonder.common.i18n.SystemMessages.render(
+                        "conversation.question_wait_expired", null,
+                        "The waiting period for an answer ended. Continue with a new message."));
+                out.setSourceContext(ConversationTurnDisplay.source(conv.getChannel(), "content",
+                        "QUESTION_EXPIRED", java.util.Map.of()));
+            } else {
+                out.setContent(STATUS_CANCELED.equalsIgnoreCase(status)
+                        ? canceledReplyContent(resolvedReply)
+                        : outboundReplyContent(resolvedReply, error));
+                if (inboundTurn.getSourceContext() == null && (resolvedReply == null || resolvedReply.isBlank())) {
+                    String code = STATUS_CANCELED.equalsIgnoreCase(status) ? "CANCELED"
+                            : error != null && !error.isBlank() ? "REPLY_FAILED" : "EMPTY_OUTPUT";
+                    out.setSourceContext(ConversationTurnDisplay.source(conv.getChannel(), "content", code,
+                            "REPLY_FAILED".equals(code) ? java.util.Map.of("detail", error) : java.util.Map.of()));
+                }
             }
             out.setRequestId(currentRequestId());
-            out.setStatus(status);
-            out.setError(error);
-            preserveFullError(out, error);
-            boolean replyToChannel = "SUCCESS".equalsIgnoreCase(status) && resolvedReply != null;
+            out.setStatus(finalStatus);
+            out.setError(finalError);
+            preserveFullError(out, finalError);
+            boolean replyToChannel = "SUCCESS".equalsIgnoreCase(finalStatus) && resolvedReply != null;
             boolean deliveryMarked = replyToChannel && markImReplyDeliverable(conv, turnId, out);
             turnDao.insert(out);
             convDao.updateStatusAndLastTurn(tenantId, conversationId, "ACTIVE", new Date());
-            if (STATUS_CANCELED.equalsIgnoreCase(status)) {
+            if (STATUS_CANCELED.equalsIgnoreCase(finalStatus)) {
                 cancelPendingCancelTimeout(turnId);
                 publishCanceledStatusEvent(tenantId, conversationId, turnId);
             } else {
-                publishAckTerminalStatusEvent(tenantId, conversationId, turnId, status);
+                publishAckTerminalStatusEvent(tenantId, conversationId, turnId, finalStatus);
+                if ("FAILED".equalsIgnoreCase(finalStatus)
+                        && WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())) {
+                    publishDispatchFailed(conv, inboundTurn, finalError);
+                }
             }
             PendingChannelReply channelReply = null;
             if (replyToChannel) {
@@ -822,8 +1002,8 @@ public class AgentConversationService {
                         currentRequestId(), deliveryMarked ? out.getId() : null);
             }
             return new PostCommitEffects(channelReply, nextQueuedDispatch(tenantId, conv),
-                    terminalNotice(conv, status,
-                            channelReply == null ? null : channelReply.replyMarkdown(), error));
+                    terminalNotice(conv, finalStatus,
+                            channelReply == null ? null : channelReply.replyMarkdown(), finalError));
         });
     }
 
@@ -863,6 +1043,42 @@ public class AgentConversationService {
         String streamed = turnEventService.streamedReplyText(tenantId, conversationId, turnId,
                 turn == null ? null : turn.getDispatchAttempt());
         return streamed == null || streamed.isBlank() ? replyMarkdown : streamed;
+    }
+
+    /** 只有成功轮次且本轮没有提问时才把普通文本答复推给提问人；同轮提问由提问通知负责。 */
+    private void publishClarificationReply(Long tenantId, AgentConversationDO conv,
+            AgentConversationTurnDO inboundTurn, Long turnId, String status, String replyMarkdown) {
+        if (eventPublisher == null || !"SUCCESS".equalsIgnoreCase(status)) return;
+        if (!WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())) return;
+        if (!WorkitemClarificationConversationService.BIZ_REF_TYPE.equals(conv.getBizRefType())
+                || conv.getBizRefId() == null) return;
+        if (replyMarkdown == null || replyMarkdown.isBlank()) return;
+        if (inboundTurn.getSubmittedUserId() == null) return;
+        if (hasQuestionInTurn(tenantId, turnId)) return;
+        eventPublisher.publishEvent(new WorkitemClarificationReplyCompleted(tenantId,
+                conv.getBizRefId(), conv.getId(), conv.getAgentId(), turnId, replyMarkdown,
+                inboundTurn.getSubmittedUserId()));
+    }
+
+    private boolean hasQuestionInTurn(Long tenantId, Long turnId) {
+        return elicitationDao != null && elicitationDao.countByTurn(tenantId, turnId,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%") > 0;
+    }
+
+    /**
+     * 答题卡在 ACK 时仍未获得答案（工具等待到期、执行器提前放弃而 ACK 时才置 EXPIRED，或仍为
+     * PENDING）时，模型随后的续写不是对用户输入的答复，不能作为普通回复发布；上游同步时保留。
+     */
+    private boolean isQuestionExpiredAck(Long tenantId, Long turnId, String status,
+            String replyMarkdown) {
+        if (!"SUCCESS".equalsIgnoreCase(status) || replyMarkdown == null || replyMarkdown.isBlank()
+                || elicitationDao == null || turnId == null) return false;
+        AgentConversationElicitationDO latest = elicitationDao.findLatestQuestionByTurn(tenantId, turnId,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%");
+        if (latest == null) return false;
+        if (STATUS_PENDING.equals(latest.getStatus())) return true;
+        return STATUS_EXPIRED.equals(latest.getStatus())
+                && (latest.getAnswerJson() == null || latest.getAnswerJson().isBlank());
     }
 
     private void publishCanceledStatusEvent(Long tenantId, Long conversationId, Long turnId) {
@@ -929,10 +1145,9 @@ public class AgentConversationService {
             }
             turn.setSourceContext(context.toJSONString());
             expired.set(true);
-            runAfterCommit(() -> {
-                conversationElicitationService.notifySystemStopped(settled);
-                sendQuestionExpiryStop(conv, turn);
-            });
+            // 二次开发：兜底只停止轮次，不关闭答题卡（保持 PENDING 供用户稍后作答）；
+            // 上游同步时保留。
+            runAfterCommit(() -> sendQuestionExpiryStop(conv, turn));
             return null;
         });
         return expired.get();
@@ -985,6 +1200,9 @@ public class AgentConversationService {
     }
 
     void handleQuestionExpiryTimeout(AgentConversationDO conv, Long turnId, int attempt) {
+        if (!flushTurnEvents(conv.getTenantId(), turnId)) {
+            return;
+        }
         Runnable finalize = () -> withConversationLockEffects(conversationLockName(conv.getTenantId(), conv.getId()), () -> {
             var current = turnDao.findByConversationTurnForUpdate(conv.getTenantId(), conv.getId(), turnId);
             if (current == null || !java.util.Objects.equals(current.getDispatchAttempt(), attempt)
@@ -999,6 +1217,30 @@ public class AgentConversationService {
             else finalize.run();
         } catch (RuntimeException e) {
             log.warn("question expiry finalization deferred to recovery conversationId={} turnId={}", conv.getId(), turnId, e);
+        }
+    }
+
+    /**
+     * 挂起提问无法由群消息作答时中断等待：优先取消等待轮次（取消确认最多等
+     * {@code cancelAckTimeoutSeconds}），运行时不支持取消时降级为「跳过」该提问，
+     * 让 Agent 继续执行并排空后续消息。
+     *
+     * <p>独立事务：取消不受支持等失败不能把调用方（IM 受理）的事务标记为回滚。
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void interruptPendingQuestion(Long tenantId, Long conversationId, Long turnId,
+            String requestId) {
+        try {
+            requestTurnCancel(tenantId, conversationId, turnId);
+            return;
+        } catch (RuntimeException e) {
+            log.info("conversation turn cancel unavailable, declining pending question "
+                    + "conversationId={} turnId={} errorType={}", conversationId, turnId,
+                    e.getClass().getSimpleName());
+        }
+        if (requestId != null && conversationElicitationService != null) {
+            conversationElicitationService.reply(tenantId, conversationId, requestId, "decline",
+                    null, null);
         }
     }
 
@@ -1039,6 +1281,58 @@ public class AgentConversationService {
     }
 
     /**
+     * 会话重试：把最新一条失败的入站轮次恢复为可派发并重新投递同一轮次，
+     * 复用原内容与附件；执行器不可用时由渠道入口先抛错，轮次保持 FAILED。
+     */
+    @Transactional
+    public void retryTurn(Long tenantId, Long conversationId, Long turnId) {
+        if (tenantId == null || conversationId == null || turnId == null) {
+            throw new KeyedIllegalArgumentException("conversation.retry_ids_required", null,
+                    "tenantId, conversationId and turnId are required");
+        }
+        AgentConversationDO conv = convDao.findById(tenantId, conversationId);
+        if (conv == null) {
+            throw new KeyedIllegalArgumentException("conversation.not_found", null,
+                    "conversation not found");
+        }
+        withConversationLock(conversationLockName(tenantId, conversationId),
+                () -> retryTurnLocked(tenantId, conv, turnId));
+    }
+
+    private PendingDispatch retryTurnLocked(Long tenantId, AgentConversationDO conv, Long turnId) {
+        AgentConversationTurnDO turn = inboundTurn(tenantId, conv.getId(), turnId);
+        if (turn == null) {
+            throw BizException.keyed(ErrorCode.NOT_FOUND, "conversation.turn_not_found", null,
+                    "conversation turn not found: " + turnId);
+        }
+        if (!DIRECTION_IN.equals(turn.getDirection())) {
+            throw turnNotRetryable(turnId, "direction=" + turn.getDirection());
+        }
+        if (!"FAILED".equals(turn.getStatus())) {
+            throw turnNotRetryable(turnId, "status=" + turn.getStatus());
+        }
+        AgentConversationTurnDO latest = turnDao.findLatestInbound(tenantId, conv.getId());
+        if (latest == null || !turnId.equals(latest.getId())) {
+            throw turnNotRetryable(turnId, "not the latest inbound turn");
+        }
+        if (turnDao.findProcessingInbound(tenantId, conv.getId()) != null
+                || turnDao.findNextQueuedInbound(tenantId, conv.getId()) != null) {
+            throw turnNotRetryable(turnId, "conversation has an active inbound turn");
+        }
+        if (turnDao.resetFailedInboundForRetry(tenantId, conv.getId(), turnId) != 1) {
+            throw turnNotRetryable(turnId, "turn state changed concurrently");
+        }
+        recordQueueDepth(conv, 1L);
+        // 重置后走既有排队推进；执行器在线但无空位时保持 QUEUED，由排队恢复任务继续推进。
+        return nextQueuedDispatch(tenantId, conv);
+    }
+
+    private BizException turnNotRetryable(Long turnId, String diagnostic) {
+        return BizException.keyed(ErrorCode.CONFLICT, "conversation.turn_not_retryable", null,
+                "conversation turn not retryable: " + turnId + " (" + diagnostic + ")");
+    }
+
+    /**
      * 取消 / 重投前先把该轮所有挂起卡片 cancel 掉 —— ACP 要求挂起请求必须有终态，
      * 否则执行器侧的 JSON-RPC 请求会一直悬着，用户也会对着一个投不进去的表单填。
      *
@@ -1066,6 +1360,29 @@ public class AgentConversationService {
             return;
         }
         runAfterCommit(() -> conversationElicitationService.notifyCanceled(settled));
+    }
+
+    /**
+     * 轮次正常/失败终结但卡片仍要保留：置 EXPIRED，前端按超时卡片继续作答。
+     * 与取消路径一致，状态转移留在事务内，唤醒与浏览器通知在提交后执行。
+     */
+    private void expirePendingElicitations(Long tenantId, Long conversationId, Long turnId) {
+        if (conversationElicitationService == null) {
+            return;
+        }
+        List<AgentConversationElicitationDO> settled;
+        try {
+            settled = conversationElicitationService.expirePendingForTurn(tenantId, conversationId,
+                    turnId);
+        } catch (RuntimeException e) {
+            log.warn("conversation pending elicitation expire failed conversationId={} turnId={}: {}",
+                    conversationId, turnId, e.getMessage());
+            return;
+        }
+        if (settled.isEmpty()) {
+            return;
+        }
+        runAfterCommit(() -> conversationElicitationService.notifySystemStopped(settled));
     }
 
     /**
@@ -1112,6 +1429,9 @@ public class AgentConversationService {
             // Runtime 已应答取消（ack 路径会先移除定时器），无需兜底。
             return;
         }
+        if (!flushTurnEvents(conv.getTenantId(), turnId)) {
+            return;
+        }
         log.warn("conversation cancel ack timeout conversationId={} turnId={}",
                 conv.getId(), turnId);
         try {
@@ -1155,10 +1475,11 @@ public class AgentConversationService {
         if (finalized != 1) {
             return null;
         }
-        if (questionExpiryStop(turn) != null && conversationElicitationService != null) {
-            var settled = conversationElicitationService.settlePendingForTurn(tenantId, conv.getId(), turnId);
-            runAfterCommit(() -> conversationElicitationService.notifySystemStopped(settled));
+        if (STATUS_QUEUED.equals(turn.getStatus())) {
+            recordQueueDepth(conv, -1L);
         }
+        // 二次开发：系统过期停止轮次时不再关闭答题卡，卡片保持 PENDING 供用户稍后
+        // 作答；上游同步时保留。
         String resolvedPartial = canceledPartialContent(tenantId, conv.getId(), turnId, turn,
                 partialContent);
         AgentConversationTurnDO out = new AgentConversationTurnDO();
@@ -1227,6 +1548,9 @@ public class AgentConversationService {
 
     private void recoverStaleTurn(AgentConversationTurnDO stale, boolean activityReported,
             Set<Long> activeConversationTurnIds, Date cutoff) {
+        if (!flushTurnEvents(stale.getTenantId(), stale.getId())) {
+            return;
+        }
         withConversationLockEffects(conversationLockName(stale.getTenantId(),
                 stale.getConversationId()), () -> {
             AgentConversationDO conv = convDao.findById(stale.getTenantId(), stale.getConversationId());
@@ -1271,28 +1595,58 @@ public class AgentConversationService {
                         stale.getConversationId(), stale.getId(), conv.getExecutorId());
                 return null;
             }
+            if (turnEventDao != null) {
+                Date latestEventAt = turnEventDao.findLatestEventTime(stale.getTenantId(),
+                        stale.getConversationId(), stale.getId());
+                long latestEventMillis = latestEventAt == null ? 0L : latestEventAt.getTime();
+                // 事件异步落库时数据库可能暂时看不到最新分片：活跃集合的最后写入时间同样代表轮次存活。
+                long latestBufferedMillis = conversationTurnEventIngestQueue == null ? 0L
+                        : conversationTurnEventIngestQueue.latestActiveWriteMillis(
+                                stale.getTenantId(), stale.getId());
+                long latestMillis = Math.max(latestEventMillis, latestBufferedMillis);
+                if (latestMillis > 0L && System.currentTimeMillis() - latestMillis
+                        < TURN_EVENT_FRESHNESS_MILLIS) {
+                    log.info("conversation stale turn recovery skipped: recent events "
+                                    + "conversationId={} turnId={}",
+                            stale.getConversationId(), stale.getId());
+                    return null;
+                }
+            }
             AgentConversationTurnDO current = turnDao.findByConversationTurn(stale.getTenantId(),
                     stale.getConversationId(), stale.getId());
             if (!isActiveInboundTurn(current, stale.getConversationId())) {
                 return null;
             }
-            if (current.getDispatchAttempt() != null
-                    && current.getDispatchAttempt() >= MAX_DISPATCH_ATTEMPTS) {
+            int autoRedeliveries = current.getAutoRedeliveryCount() == null
+                    ? 0 : current.getAutoRedeliveryCount();
+            if (runtimePresence != null && runtimePresence.isExecutorOnline(conv.getExecutorId())
+                    && elicitationDao != null && !elicitationDao.listPendingByTurn(stale.getTenantId(),
+                            stale.getId()).isEmpty()) {
+                // 执行器在线且本轮正阻塞在答题卡上等用户选择：事件静默是等待本身造成的。
+                // 重投会取消卡片并让用户已选的答案落空；耗尽分支同样先跳过，
+                // 卡片由 30 分钟兜底过期任务收口后，下一次扫描再按原策略处理。
+                log.info("conversation stale turn recovery skipped: question pending "
+                                + "conversationId={} turnId={}",
+                        stale.getConversationId(), stale.getId());
+                return null;
+            }
+            if (autoRedeliveries >= MAX_AUTO_REDELIVERIES) {
                 // 执行器已重启 / 掉线，它侧的挂起 requestId 不存在了：卡片必须立刻
                 // 失效，否则最长 30 分钟内用户的回答会落库成功却进黑洞（spec §4.6）。
                 String error = "conversation runtime did not acknowledge after "
-                        + current.getDispatchAttempt() + " delivery attempts";
+                        + (autoRedeliveries + 1) + " delivery attempts";
                 int finalized = updateOwnedFailure(stale.getTenantId(), conv, current.getId(), STATUS_PROCESSING,
                         current.getSourceContext(), error, "DELIVERY_ATTEMPTS_EXHAUSTED",
-                        java.util.Map.of("attempts", current.getDispatchAttempt()));
+                        java.util.Map.of("attempts", autoRedeliveries + 1));
                 if (finalized != 1) {
                     return null;
                 }
                 cancelPendingElicitations(stale.getTenantId(), stale.getConversationId(),
                         stale.getId());
+                publishDispatchFailed(conv, current, error);
                 log.warn("conversation stale turn exhausted delivery attempts conversationId={} "
                                 + "turnId={} attempts={}", stale.getConversationId(), stale.getId(),
-                        current.getDispatchAttempt());
+                        autoRedeliveries + 1);
                 return new PostCommitEffects(null,
                         nextQueuedDispatch(stale.getTenantId(), conv));
             }
@@ -1339,13 +1693,17 @@ public class AgentConversationService {
         }
         ExecutorSelection selection;
         try {
-            selection = trySelectExecutor(tenantId, conv);
+            selection = selectExistingConversationExecutor(tenantId, conv);
         } catch (ExecutorProtocolCompatibilityException compatibilityFailure) {
             deferSelectionCompatibilityFailure(tenantId, conv, next, STATUS_QUEUED,
                     compatibilityFailure);
             return null;
         }
         if (selection == null) {
+            // 等待空闲槽位超过上限：轮次失败并提示执行器繁忙；等待上一轮结束的排队不在此列。
+            if (admissionService != null && admissionService.queueWaitExpired(next.getId())) {
+                failQueuedTurnForBusy(tenantId, conv, next);
+            }
             return null;
         }
         int rows = turnDao.updateStatusIfCurrent(tenantId, next.getId(), STATUS_QUEUED,
@@ -1353,14 +1711,23 @@ public class AgentConversationService {
         if (rows != 1) {
             return null;
         }
+        recordQueueDepth(conv, -1L);
+        if (admissionService != null) {
+            admissionService.clearQueueWait(next.getId());
+        }
         if (!recordProcessingDispatchAttempt(tenantId, conv.getId(), next.getId())) {
             return null;
         }
+        AgentConversationTurnDO dispatched = turnDao.findByConversationTurn(tenantId, conv.getId(),
+                next.getId());
+        int attempt = dispatched != null && dispatched.getDispatchAttempt() != null
+                ? dispatched.getDispatchAttempt()
+                : (next.getDispatchAttempt() == null ? 0 : next.getDispatchAttempt()) + 1;
         bindSelectedExecutor(tenantId, conv, selection);
         AgentIdentitySnapshot identity = refreshConversationIdentity(tenantId, conv,
                 selection.agentVersionId());
         return new PendingDispatch(conv, next.getId(), next.getContent(), next.getSourceContext(),
-                identity.systemPrompt(), next.getRequestId(), 1);
+                identity.systemPrompt(), next.getRequestId(), attempt);
     }
 
     private AgentConversationTurnDO inboundTurn(Long tenantId, Long conversationId, Long turnId) {
@@ -1810,6 +2177,10 @@ public class AgentConversationService {
                         dispatch.sourceContext(), error, "DISPATCH_FAILED", java.util.Map.of("detail", captured.detail()));
             }
         }
+        if (finalized == 1) {
+            publishDispatchFailed(dispatch.conv(), inboundTurn(dispatch.conv().getTenantId(),
+                    dispatch.conv().getId(), dispatch.turnId()), error);
+        }
         log.error("conversation runtime dispatch failed conversationId={} turnId={} finalized={} error={}",
                 dispatch.conv().getId(), dispatch.turnId(), finalized, error, failure);
     }
@@ -1848,6 +2219,16 @@ public class AgentConversationService {
         return new PostCommitEffects(channelReply,
                 nextQueuedDispatch(dispatch.conv().getTenantId(), dispatch.conv()),
                 terminalNotice(dispatch.conv(), "FAILED", reply, error));
+    }
+
+    /** 轮次以失败终态落库后发布事件；未注入发布器或会话为空时跳过。 */
+    private void publishDispatchFailed(AgentConversationDO conv, AgentConversationTurnDO inbound, String error) {
+        if (eventPublisher == null || conv == null) {
+            return;
+        }
+        eventPublisher.publishEvent(new ConversationDispatchFailedEvent(conv.getTenantId(), conv.getId(),
+                conv.getOwnerUserId(), conv.getBizRefType(), conv.getBizRefId(), conv.getTitle(),
+                inbound == null ? null : inbound.getSubmittedUserId(), error));
     }
 
     private DispatchFailure dispatchFailureSummary(Throwable failure) {
@@ -1955,6 +2336,10 @@ public class AgentConversationService {
 
     private AgentIdentitySnapshot refreshConversationIdentity(Long tenantId,
             AgentConversationDO conv, Long agentVersionId) {
+        if (WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())
+                && conv.getOwnerUserId() == null) {
+            conv.setOwnerUserId(convDao.findClarificationOwnerForUpdate(tenantId, conv.getId()));
+        }
         AgentIdentitySnapshot identity = resolveIdentity(conv.getAgentId(), agentVersionId, conv.getChannel(),
                 conv.getExecutorId());
         if (!identity.agentVersionId().equals(conv.getAgentVersionId())) {
@@ -2010,14 +2395,87 @@ public class AgentConversationService {
                 : new ExecutorSelection(executorId, agent.getOnlineVersionId());
     }
 
+    /** 新建会话选机：优先会话均衡准入，降级或没有候选时退回既有轮询。 */
+    private ExecutorSelection trySelectNewConversation(Long tenantId, Long agentId, String channel) {
+        AgentDO agent = agentDao.findById(agentId);
+        if (agent == null || agent.getOnlineVersionId() == null) {
+            throw new IllegalStateException("agent has no online version: " + agentId);
+        }
+        boolean platform = usesPlatformRouting(channel);
+        Long executorId = admissionService == null ? null
+                : admissionService.selectNewConversation(tenantId, agentId,
+                        agent.getOnlineVersionId(), platform);
+        if (executorId == null) {
+            executorId = platform
+                    ? executorRouter.selectPlatform(tenantId, agentId, agent.getOnlineVersionId(), null)
+                    : executorRouter.select(tenantId, agentId, agent.getOnlineVersionId(), null);
+        }
+        return executorId == null ? null
+                : new ExecutorSelection(executorId, agent.getOnlineVersionId());
+    }
+
+    private void recordConversationBinding(Long tenantId, Long agentId, Long executorId) {
+        if (admissionService != null && tenantId != null && agentId != null && executorId != null) {
+            admissionService.recordBinding(tenantId, agentId, executorId);
+        }
+    }
+
+    /** 队列深度旁路计数：入队 +1、出队 -1，计数异常不影响轮次状态。 */
+    private void recordQueueDepth(AgentConversationDO conv, long delta) {
+        if (admissionService != null && conv != null && conv.getTenantId() != null
+                && conv.getAgentId() != null && conv.getExecutorId() != null) {
+            admissionService.recordQueueDepth(conv.getTenantId(), conv.getAgentId(),
+                    conv.getExecutorId(), delta);
+        }
+    }
+
+    /** 排队超时：轮次标记失败并呈现「执行器繁忙」，同时释放队列深度与起算点。 */
+    private void failQueuedTurnForBusy(Long tenantId, AgentConversationDO conv,
+            AgentConversationTurnDO turn) {
+        String error = "executor busy: queued turn exceeded queue timeout";
+        int rows = updateOwnedFailure(tenantId, conv, turn.getId(), STATUS_QUEUED, null,
+                error, "EXECUTOR_BUSY", java.util.Map.of());
+        if (rows == 1) {
+            admissionService.clearQueueWait(turn.getId());
+            publishDispatchFailed(conv, turn, error);
+        }
+    }
+
+    /** 澄清会话（带工单业务引用）硬绑自身执行器；托管续接沿用官方续接路由。 */
+    private ExecutorSelection selectExistingConversationExecutor(Long tenantId, AgentConversationDO conv) {
+        if (WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())
+                && WorkitemClarificationConversationService.BIZ_REF_TYPE.equals(conv.getBizRefType())
+                && conv.getExecutorId() != null
+                && !executorRouter.isManagedContinuation(conv)) {
+            return trySelectBoundExecutor(tenantId, conv.getAgentId(), conv.getExecutorId());
+        }
+        return trySelectExecutor(tenantId, conv);
+    }
+
+    /** 严格使用会话绑定的执行器：不可用返回 null，不回落其他机器。 */
+    private ExecutorSelection trySelectBoundExecutor(Long tenantId, Long agentId, long executorId) {
+        AgentDO agent = agentDao.findById(agentId);
+        if (agent == null || agent.getOnlineVersionId() == null) {
+            throw new IllegalStateException("agent has no online version: " + agentId);
+        }
+        Long selected = executorRouter.selectStrict(tenantId, agentId, agent.getOnlineVersionId(),
+                executorId);
+        return selected == null ? null
+                : new ExecutorSelection(selected, agent.getOnlineVersionId());
+    }
+
     private void bindSelectedExecutor(Long tenantId, AgentConversationDO conv,
             ExecutorSelection selection) {
         Long executorId = selection.executorId();
-        if(executorRouter.isManagedContinuation(conv) && !executorId.equals(conv.getExecutorId()))
+        Long previousExecutorId = conv.getExecutorId();
+        if(executorRouter.isManagedContinuation(conv) && !executorId.equals(previousExecutorId))
             throw new com.aliyun.autowonder.runtimeinstance.ProviderBindingPolicy.SessionIdentityMismatch();
-        if (!executorId.equals(conv.getExecutorId())) {
+        if (!executorId.equals(previousExecutorId)) {
             conv.setExecutorId(executorId);
             convDao.updateExecutor(tenantId, conv.getId(), executorId);
+            if (admissionService != null) {
+                admissionService.bindOrTransfer(tenantId, conv.getAgentId(), previousExecutorId, executorId);
+            }
         }
     }
 
@@ -2027,8 +2485,11 @@ public class AgentConversationService {
         String error = "conversation executor compatibility failed: " + failure.getMessage();
         runAfterCommit(() -> {
             Runnable finalizeTarget = () -> {
-                updateOwnedFailure(tenantId, conv, turn.getId(), expectedStatus, turn.getSourceContext(),
+                int rows = updateOwnedFailure(tenantId, conv, turn.getId(), expectedStatus, turn.getSourceContext(),
                         error, "EXECUTOR_COMPATIBILITY_FAILED", java.util.Map.of("detail", failure.getMessage()));
+                if (rows == 1) {
+                    publishDispatchFailed(conv, turn, error);
+                }
             };
             if (failureTransactionTemplate != null) {
                 failureTransactionTemplate.executeWithoutResult(status -> finalizeTarget.run());
@@ -2043,9 +2504,13 @@ public class AgentConversationService {
         String source = existingContext == null
                 ? ConversationTurnDisplay.source(conv.getChannel(), "error", code, args) : null;
         if (STATUS_QUEUED.equals(expectedStatus)) {
-            return source == null
+            int rows = source == null
                     ? turnDao.updateStatusIfCurrent(tenantId, turnId, expectedStatus, "FAILED", diagnostic)
                     : turnDao.updateStatusAndContextIfCurrent(tenantId, turnId, expectedStatus, "FAILED", diagnostic, source);
+            if (rows == 1) {
+                recordQueueDepth(conv, -1L);
+            }
+            return rows;
         }
         return source == null
                 ? turnDao.updateInboundStatusIfProcessing(tenantId, conv.getId(), turnId, "FAILED", diagnostic)
@@ -2098,6 +2563,21 @@ public class AgentConversationService {
         }
     }
 
+    /** 群消息到达时对挂起提问的处理结论。 */
+    public enum PendingQuestionOutcome {
+        /** 没有可消费的挂起提问，按普通消息处理。 */
+        NONE,
+        /** 消息已作为提问答案消费，不再提交新轮次。 */
+        ANSWERED,
+        /** 提问无法由该消息作答，调用方应中断等待轮次后按新消息处理。 */
+        INTERRUPT
+    }
+
+    /** INTERRUPT 时携带要中断的等待轮次与提问，供调用方取消或跳过。 */
+    public record PendingQuestionReply(PendingQuestionOutcome outcome, Long conversationId,
+            Long turnId, String requestId) {
+    }
+
     private record PendingDispatch(AgentConversationDO conv, Long turnId, String content,
             String sourceContext, String systemPrompt, String requestId, Integer dispatchAttempt) {
     }
@@ -2126,5 +2606,15 @@ public class AgentConversationService {
     }
 
     private record RuntimeActivity(boolean reported, Set<Long> activeTurnIds) {
+    }
+
+    /** 工单澄清会话的成功轮次产生了普通文本答复，通知监听器据此推送给提问人。 */
+    public record WorkitemClarificationReplyCompleted(long tenantId, long workitemId,
+            long conversationId, Long agentId, long turnId, String replyMarkdown, long recipientId) {
+    }
+
+    /** 会话轮次以失败终态结束时发布，携带通知所需的最小字段；由通知监听器在事务提交后消费。 */
+    public record ConversationDispatchFailedEvent(long tenantId, long conversationId, Long ownerUserId,
+            String bizRefType, Long bizRefId, String conversationTitle, Long submittedUserId, String error) {
     }
 }

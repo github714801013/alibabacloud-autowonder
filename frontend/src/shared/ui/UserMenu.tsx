@@ -5,6 +5,7 @@ import { AwStrokeIcon } from '@/shared/ui/AwStrokeIcon';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '@/shared/auth/store';
+import { disconnectRealtime } from '@/shared/realtime/client';
 import { logout } from '@/features/auth/api';
 import { beginSsoLogin, logoutFederatedSession } from '@/features/auth/ssoApi';
 /** Shared signed-in account control for workspace selection and app headers. */
@@ -24,6 +25,7 @@ export function UserMenu() {
     if (refreshToken) {
       try { await logout(refreshToken); } catch { /* 当前访问会话已由联动登出撤销，继续清理客户端。 */ }
     }
+    disconnectRealtime();
     clear();
     queryClient.clear();
     if (enterpriseLogoutIncomplete || destination === '/login') navigate('/login?local=1',{state:{enterpriseLogoutIncomplete}});

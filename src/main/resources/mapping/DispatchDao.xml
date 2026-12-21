@@ -89,6 +89,12 @@
         WHERE tenant_id = #{tenantId} AND id = #{id} AND is_deleted = 0 FOR UPDATE
     </select>
 
+    <select id="listByIds" resultMap="dispatchMap">
+        SELECT <include refid="cols"/> FROM dispatch
+        WHERE tenant_id = #{tenantId} AND is_deleted = 0 AND id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
+
     <select id="findByIdempotencyKey" resultMap="dispatchMap">
         SELECT <include refid="cols"/> FROM dispatch
         WHERE tenant_id = #{tenantId} AND idempotency_key = #{idempotencyKey} AND is_deleted = 0
@@ -464,7 +470,6 @@
     <update id="returnDispatchedToPending">
         UPDATE dispatch
         SET status = 'PENDING',
-            executor_id = NULL,
             package_oss_ref = NULL,
             version = version + 1,
             modifier_id = #{modifierId}
@@ -479,7 +484,6 @@
     <update id="returnPackagingToPending">
         UPDATE dispatch
         SET status = 'PENDING',
-            executor_id = NULL,
             package_oss_ref = NULL,
             version = version + 1,
             modifier_id = #{modifierId}
@@ -493,7 +497,6 @@
     <update id="returnOwnedActiveToPending">
         UPDATE dispatch
         SET status = 'PENDING',
-            executor_id = NULL,
             package_oss_ref = NULL,
             result_summary = NULL,
             error = NULL,

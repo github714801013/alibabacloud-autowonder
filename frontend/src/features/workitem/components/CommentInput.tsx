@@ -1,16 +1,20 @@
 import { i18n } from '@/shared/i18n';
 import { useTranslation } from 'react-i18next';
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type CSSProperties, type ChangeEvent, type KeyboardEvent } from 'react';
-import { Alert, Button, Input, Space, Spin, message } from 'antd';
+import { Alert, Button, Input, Select, Space, Spin, message } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { PaperClipOutlined } from '@ant-design/icons';
 import { AwStrokeIcon } from '@/shared/ui/AwStrokeIcon';
 import { MentionMenu, type MentionMenuRow, type MentionMenuSection } from '@/shared/ui/MentionMenu';
+import { useQuery } from '@tanstack/react-query';
 import { useAddComment, useMentionCandidates, useUploadRequirementDocuments } from '../hooks';
 import type { Artifact, Comment as WorkitemComment, Participant } from '@/shared/types/workitem';
 import { executionApprovalPath } from '../executionApproval';
 import { ApiError, ErrorCodes } from '@/shared/types/common';
 import { useAccessCommand } from '@/shared/auth/useAccessCommand';
+import { getAiCollaborationDefaults } from '@/features/settings/api';
+import { readLocalClarifyDefaults } from '@/features/settings/aiDefaults';
+import { renderPromptTemplate, resolvePromptTemplates } from '@/features/settings/clarificationPromptTemplates';
 import {
   DOCUMENT_ACCEPT_ATTRIBUTE, DOCUMENT_UPLOAD_MESSAGES, PartialDocumentUploadError, documentsFromDataTransfer,
   filesFromClipboard, pastedFileForUpload, transferContainsFiles, validateDocumentSelection,
@@ -74,6 +78,7 @@ function mergeUploadedArtifacts(drafts: CommentAttachmentDraft[], uploaded: read
 export function CommentInput({ mobile, workitemId, participants = [], documents = [] }: CommentInputProps) {
   const { t } = useTranslation('workitem');
   const [content, setContent] = useState('');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | undefined>();
   const [targetAgentIds, setTargetAgentIds] = useState<number[]>([]);
   const [targetHumanIds, setTargetHumanIds] = useState<number[]>([]);
   const [selectedMentionNames, setSelectedMentionNames] = useState<Map<string, string>>(new Map());
@@ -98,6 +103,43 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
   const [dragActive, setDragActive] = useState(false);
   const dragDepth = useRef(0);
   const busy = isPending || sending;
+
+  const aiDefaults = useQuery({
+    queryKey: ['ai-collaboration-defaults'],
+    queryFn: getAiCollaborationDefaults,
+    staleTime: 5 * 60_000,
+  });
+  // 本地模板覆盖仅对非所有者生效，且需空间配置查询成功后参与解析，与澄清面板保持一致。
+  const localClarifyDefaults = useMemo(
+    () => (aiDefaults.data?.owner ? {} : readLocalClarifyDefaults()),
+    [aiDefaults.data?.owner],
+  );
+  const builtinTemplateTexts = useMemo(() => ({
+    firstName: t('clarification.builtinFirstTemplateName'),
+    firstContent: t('clarification.bootstrapPrompt', { workitemId: '{{workitemId}}' }),
+    reclarifyName: t('clarification.builtinReclarifyTemplateName'),
+    reclarifyContent: t('clarification.reclarifyPrompt', { workitemId: '{{workitemId}}' }),
+  }), [t]);
+  const spacePromptTemplates = aiDefaults.data?.clarify?.promptTemplates;
+  const useLocalTemplateOverrides = aiDefaults.isSuccess && spacePromptTemplates !== undefined;
+  const resolvedTemplates = useMemo(
+    () => resolvePromptTemplates(
+      builtinTemplateTexts,
+      spacePromptTemplates,
+      useLocalTemplateOverrides ? localClarifyDefaults : {},
+    ),
+    [builtinTemplateTexts, spacePromptTemplates, useLocalTemplateOverrides, localClarifyDefaults],
+  );
+  const templateOptions = useMemo(() => {
+    const optionsOf = (kind: 'builtin' | 'custom') => resolvedTemplates.templates
+      .filter((template) => template.kind === kind)
+      .map((template) => ({ value: template.id, label: template.name }));
+    const custom = optionsOf('custom');
+    return [
+      { label: t('comment.builtinTemplateGroup'), options: optionsOf('builtin') },
+      ...(custom.length > 0 ? [{ label: t('comment.customTemplateGroup'), options: custom }] : []),
+    ];
+  }, [resolvedTemplates, t]);
 
   const selectFiles = (files: File[]) => {
     if (sendLock.current || isPending || files.length === 0) return;
@@ -289,6 +331,17 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     });
   };
 
+  const handleTemplateSelect = (templateId: string) => {
+    const template = resolvedTemplates.templates.find((item) => item.id === templateId);
+    if (!template) return;
+    const nextValue = renderPromptTemplate(template.content, workitemId);
+    setSelectedTemplateId(templateId);
+    setContent(nextValue);
+    syncSelectedMentions(nextValue);
+    clearMentionQuery();
+    textAreaRef.current?.focus();
+  };
+
   const handleSend = () => {
     const trimmed = content.trim();
     if (sendLock.current || isPending || (!trimmed && attachments.length === 0)) return;
@@ -334,6 +387,7 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
             setAttachments([]);
             setDeliveryClosed(false);
             setContent('');
+            setSelectedTemplateId(undefined);
             setTargetAgentIds([]);
             setTargetHumanIds([]);
             setSelectedMentionNames(new Map());
@@ -582,6 +636,17 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
             <div style={{ position: 'relative' }}>{menu}{textarea}</div>
             {files}
             <div className="aw-cm-input-row">
+              <Select
+                size="small"
+                data-testid="comment-template-select"
+                aria-label={t('comment.insertTemplate')}
+                placeholder={t('comment.insertTemplate')}
+                value={selectedTemplateId}
+                onSelect={handleTemplateSelect}
+                options={templateOptions}
+                disabled={busy}
+                style={{ minWidth: 120, maxWidth: 180 }}
+              />
               <Button size="small" className="aw-card-head-btn" icon={<PaperClipOutlined />} disabled={busy}
                 onClick={openFiles}>
                 {t('comment.attachFiles')}

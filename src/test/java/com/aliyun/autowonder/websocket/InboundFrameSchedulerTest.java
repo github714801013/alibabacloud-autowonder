@@ -1,5 +1,12 @@
 package com.aliyun.autowonder.websocket;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 
@@ -11,6 +18,7 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -77,6 +85,46 @@ class InboundFrameSchedulerTest {
     }
 
     @Test
+    void heartbeatExecutorRejectionDropsSideEffectsWithoutClosingSession() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var rejecting = new AtomicBoolean(true);
+        var heartbeats = new ArrayDeque<Runnable>();
+        Executor heartbeatPool = task -> {
+            if (rejecting.get()) throw new RejectedExecutionException("full");
+            heartbeats.add(task);
+        };
+        var conversations = new ArrayDeque<Runnable>();
+        var controls = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, controls::add, controls::add, heartbeatPool,
+                conversations::add, 1, 1, 1, 1);
+        var session = session(100, 1, "current");
+        var completed = new ArrayList<String>();
+        scheduler.dispatchConversation(session, 29384L, "CONVERSATION_TURN_EVENT",
+                () -> completed.add("conversation"));
+
+        List<LogEvent> events = captureSchedulerWarn(() ->
+                scheduler.heartbeat(session, () -> fail("rejected heartbeat side effects must not run")));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "inbound heartbeat side effects dropped executorId=1 type=HEARTBEAT "
+                                + "reason=EXECUTOR queued=1 pendingHeartbeatCount=0")));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        assertEquals(1, conversations.size());
+
+        conversations.remove().run();
+        assertEquals(List.of("conversation"), completed);
+
+        rejecting.set(false);
+        scheduler.heartbeat(session, () -> completed.add("heartbeat"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        assertEquals(1, heartbeats.size());
+        heartbeats.remove().run();
+        assertEquals(List.of("conversation", "heartbeat"), completed);
+    }
+
+    @Test
     void queuesSkipReplacedSessionAndRetainNewSessionOrderAndTenantIsolation() {
         var registry = new SessionRegistry();
         var tasks = new ArrayDeque<Runnable>();
@@ -93,7 +141,7 @@ class InboundFrameSchedulerTest {
         scheduler.dispatch(otherTenant, 55, "TASK_ACK", () -> events.add("other-tenant"));
         scheduler.dispatch(replacement, 55, "TASK_PROGRESS", () -> events.add("new-progress"));
         while (!tasks.isEmpty()) tasks.remove().run();
-        assertEquals(List.of("other-tenant", "new-ack", "new-progress"), events);
+        assertEquals(List.of("new-ack", "other-tenant", "new-progress"), events);
     }
 
     @Test
@@ -244,5 +292,318 @@ class InboundFrameSchedulerTest {
         }
         assertEquals(List.of(3L, 6L, 9L, 12L, 15L), renewed);
         assertTrue(tasks.isEmpty());
+    }
+
+    @Test
+    void boundsPerDispatchBacklogWithoutClosingOtherExecutors() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 10, 1);
+        // 一个执行器会话承载多个 dispatch，拒绝粒度为整条会话，因此只会影响同一执行器。
+        var busy = session(100, 1, "busy");
+        var other = session(100, 2, "other");
+        scheduler.dispatch(busy, 55, "TASK_RESULT", () -> { });
+        scheduler.dispatch(busy, 55, "TASK_RESULT", () -> fail("critical backlog must be bounded"));
+        verify(busy.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+        scheduler.dispatch(other, 56, "TASK_PROGRESS", () -> { });
+        verify(other.getSession(), never()).close(any(CloseReason.class));
+    }
+
+    @Test
+    void queuedProgressKeepsOnlyTheLatestWithoutClosingSession() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 10, 2);
+        var session = session(100, 1, "busy");
+        var completed = new ArrayList<String>();
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("first"));
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("stale"));
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("latest"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        while (!tasks.isEmpty()) tasks.remove().run();
+        assertEquals(List.of("first", "latest"), completed);
+    }
+
+    @Test
+    void progressOverflowDropsIncomingFrameInsteadOfClosingSession() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 10, 1);
+        var session = session(100, 1, "busy");
+        var completed = new ArrayList<String>();
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("first"));
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("dropped"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        while (!tasks.isEmpty()) tasks.remove().run();
+        assertEquals(List.of("first"), completed);
+    }
+
+    @Test
+    void progressMergeKeepsQueuedCriticalFramesInOrder() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 10, 3);
+        var session = session(100, 1, "busy");
+        var completed = new ArrayList<String>();
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("p1"));
+        scheduler.dispatch(session, 55, "TASK_ACK", () -> completed.add("ack"));
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("p2"));
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("p3"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        while (!tasks.isEmpty()) tasks.remove().run();
+        assertEquals(List.of("p1", "ack", "p3"), completed);
+    }
+
+    @Test
+    void perDispatchLimitDoesNotApplyToHeartbeatLane() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 10, 1);
+        var session = session(100, 1, "busy");
+        var completed = new ArrayList<String>();
+        scheduler.dispatch(session, 55, "TASK_PROGRESS", () -> completed.add("progress"));
+        scheduler.heartbeat(session, () -> completed.add("heartbeat"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        while (!tasks.isEmpty()) tasks.remove().run();
+        assertEquals(List.of("progress", "heartbeat"), completed);
+    }
+
+    @Test
+    void conversationFramesRunInArrivalOrderPerTurn() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8);
+        var session = session(100, 1, "busy");
+        var completed = new ArrayList<String>();
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> completed.add("event-1"));
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_ACK", () -> completed.add("ack"));
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> completed.add("event-2"));
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+        while (!tasks.isEmpty()) tasks.remove().run();
+        assertEquals(List.of("event-1", "ack", "event-2"), completed);
+    }
+
+    @Test
+    void conversationFramesUseTheirOwnLaneInsteadOfDispatchControls() {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var controls = new ArrayDeque<Runnable>();
+        var conversations = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, controls::add, controls::add, controls::add,
+                conversations::add, 8, 8, 8, 8);
+        var session = session(100, 1, "busy");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> { });
+        scheduler.dispatch(session, 56, "TASK_ACK", () -> { });
+        assertEquals(1, conversations.size());
+        assertEquals(1, controls.size());
+    }
+
+    @Test
+    void conversationFrameInvokesAbandonWhenSessionIsNoLongerCurrent() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(false);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8);
+        var session = session(100, 1, "busy");
+        var abandoned = new ArrayList<String>();
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT",
+                () -> fail("stale action must not execute"), () -> abandoned.add("event"));
+
+        assertEquals(List.of("event"), abandoned);
+        assertTrue(tasks.isEmpty());
+        verify(session.getSession(), never()).close(any(CloseReason.class));
+    }
+
+    @Test
+    void conversationFrameAbandonsWhenExecutorPoolRejects() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var rejecting = new AtomicBoolean(true);
+        var tasks = new ArrayDeque<Runnable>();
+        Executor pool = task -> {
+            if (rejecting.get()) throw new RejectedExecutionException("full");
+            tasks.add(task);
+        };
+        var scheduler = new InboundFrameScheduler(registry, pool, pool, pool, pool, 8, 8, 8, 8);
+        var session = session(100, 1, "busy");
+        var abandoned = new AtomicBoolean();
+
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT",
+                () -> fail("rejected conversation action must not execute"), () -> abandoned.set(true));
+
+        assertTrue(abandoned.get());
+        assertTrue(tasks.isEmpty());
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
+    void conversationPerTurnOverflowClosesSessionForReplay() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        var session = session(100, 1, "busy");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
+    void conversationGlobalOverflowClosesSessionForReplay() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 2, 8);
+        var session = session(100, 1, "busy");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        scheduler.dispatchConversation(session, 56, "CONVERSATION_TURN_EVENT", () -> {});
+        scheduler.dispatchConversation(session, 57, "CONVERSATION_TURN_EVENT", () -> {});
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
+    void staleSessionQueueIsPurgedBeforeCapacityAndAbandonedOnce() throws Exception {
+        var registry = new SessionRegistry();
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 1, 1);
+        var old = session(100, 1, "old");
+        var replacement = session(100, 1, "new");
+        registry.register(old);
+        var oldActions = new AtomicInteger();
+        var oldAbandons = new AtomicInteger();
+        scheduler.dispatchConversation(old, 77, "CONVERSATION_TURN_EVENT",
+                oldActions::incrementAndGet, oldAbandons::incrementAndGet);
+        assertTrue(scheduler.isConversationQueueFull(100, 77));
+        assertFalse(scheduler.isConversationQueueFull(100, 78));
+        registry.register(replacement);
+        var newActions = new AtomicInteger();
+        scheduler.dispatchConversation(replacement, 77, "CONVERSATION_TURN_EVENT",
+                newActions::incrementAndGet);
+
+        assertEquals(1, oldAbandons.get());
+        assertTrue(scheduler.isConversationQueueFull(100, 77));
+        assertEquals(2, tasks.size());
+
+        tasks.remove().run();
+        assertEquals(0, oldActions.get());
+        assertEquals(1, oldAbandons.get());
+
+        tasks.remove().run();
+        assertEquals(1, newActions.get());
+        assertFalse(scheduler.isConversationQueueFull(100, 77));
+        verify(replacement.getSession(), never()).close(any(CloseReason.class));
+    }
+
+    @Test
+    void stalePurgeOnlyRemovesMatchingKeyAndKeepsCurrentEntries() {
+        var registry = new SessionRegistry();
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 8);
+        var old = session(100, 1, "old");
+        var otherTenant = session(200, 2, "other");
+        registry.register(old);
+        registry.register(otherTenant);
+        var old55Actions = new AtomicInteger();
+        var old55Abandons = new AtomicInteger();
+        var old56Actions = new AtomicInteger();
+        var old56Abandons = new AtomicInteger();
+        var otherActions = new AtomicInteger();
+        scheduler.dispatchConversation(old, 55, "CONVERSATION_TURN_EVENT",
+                old55Actions::incrementAndGet, old55Abandons::incrementAndGet);
+        scheduler.dispatchConversation(old, 56, "CONVERSATION_TURN_EVENT",
+                old56Actions::incrementAndGet, old56Abandons::incrementAndGet);
+        scheduler.dispatchConversation(otherTenant, 55, "CONVERSATION_TURN_EVENT",
+                otherActions::incrementAndGet);
+        var replacement = session(100, 1, "new");
+        registry.register(replacement);
+        var new55First = new AtomicInteger();
+        var new55Second = new AtomicInteger();
+        scheduler.dispatchConversation(replacement, 55, "CONVERSATION_TURN_EVENT", new55First::incrementAndGet);
+        scheduler.dispatchConversation(replacement, 55, "CONVERSATION_TURN_EVENT", new55Second::incrementAndGet);
+
+        assertEquals(1, old55Abandons.get());
+        assertEquals(0, old56Abandons.get());
+        while (!tasks.isEmpty()) tasks.remove().run();
+
+        assertEquals(0, old55Actions.get());
+        assertEquals(0, old56Actions.get());
+        assertEquals(1, old56Abandons.get());
+        assertEquals(1, otherActions.get());
+        assertEquals(1, new55First.get());
+        assertEquals(1, new55Second.get());
+    }
+
+    @Test
+    void conversationTurnOverflowWarningKeepsLegacySignatureAndAddsCounts() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 8, 1);
+        var session = session(100, 1, "turbo");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        List<LogEvent> events = captureSchedulerWarn(() ->
+                scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {}));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "inbound frame queue full executorId=1 turnId=55 type=CONVERSATION_TURN_EVENT "
+                                + "reason=CONVERSATION_TURN; closing session for replay "
+                                + "queued=1 pendingConversationCount=1")));
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    @Test
+    void conversationGlobalOverflowWarningRetainsReasonAndPendingCount() throws Exception {
+        var registry = mock(SessionRegistry.class);
+        when(registry.isCurrent(any())).thenReturn(true);
+        var tasks = new ArrayDeque<Runnable>();
+        var scheduler = new InboundFrameScheduler(registry, tasks::add, tasks::add, tasks::add, 8, 8, 1, 8);
+        var session = session(100, 1, "busy");
+        scheduler.dispatchConversation(session, 55, "CONVERSATION_TURN_EVENT", () -> {});
+        List<LogEvent> events = captureSchedulerWarn(() ->
+                scheduler.dispatchConversation(session, 56, "CONVERSATION_TURN_EVENT", () -> {}));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "inbound frame queue full executorId=1 turnId=56 type=CONVERSATION_TURN_EVENT "
+                                + "reason=CONVERSATION_GLOBAL; closing session for replay "
+                                + "queued=0 pendingConversationCount=1")));
+        verify(session.getSession()).close(argThat(reason -> reason.getCloseCode().getCode() == 1013));
+    }
+
+    private static List<LogEvent> captureSchedulerWarn(Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(InboundFrameScheduler.class);
+        Level previous = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.WARN);
+        try {
+            action.run();
+            return new ArrayList<>(appender.events);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("inbound-frame-scheduler-test", null, PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
     }
 }

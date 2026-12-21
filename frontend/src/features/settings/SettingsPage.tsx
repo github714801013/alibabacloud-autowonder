@@ -25,9 +25,11 @@ import {
   updateSettings,
 } from './api';
 import type { AiUsageVO, SettingItem, SettingVO, UpdateQuotaRequest } from './api';
+import { AiCollaborationDefaultsPage } from './AiCollaborationDefaultsPage';
 import { getPlatformImChannels, PLATFORM_IM_CHANNELS_QUERY_KEY, selectedImProvider } from '@/features/platform/brandingApi';
 import { Alert } from 'antd';
 import { useAccessCommand } from '@/shared/auth/useAccessCommand';
+import { useAuthStore } from '@/shared/auth/store';
 
 
 type SettingSchema = {
@@ -57,9 +59,14 @@ const SYSTEM_SETTINGS: SettingSchema[] = [
 
 const NOTIFY_TYPES = [
   { type: 'WORKITEM_ASSIGNED', labelKey: 'assigned' },
+  { type: 'COMMENT_MENTION', labelKey: 'commentMention' },
+  { type: 'WORKITEM_INPUT_REQUIRED', labelKey: 'inputRequired' },
+  { type: 'WORKITEM_CLARIFICATION_REPLY', labelKey: 'clarificationReply' },
+  { type: 'WORKITEM_APPROVAL_REQUIRED', labelKey: 'approvalRequired' },
   { type: 'DELIVERY_BLOCKED', labelKey: 'deliveryBlocked' },
   { type: 'AI_SESSION_DONE', labelKey: 'aiDone' },
   { type: 'REVIEW_REQUIRED', labelKey: 'reviewRequired' },
+  { type: 'CONVERSATION_DISPATCH_FAILED', labelKey: 'conversationDispatchFailed' },
 ] as const;
 
 function settingsToInitialValues(schema: SettingSchema[], settings: SettingVO[]) {
@@ -90,10 +97,17 @@ function SettingFields({ schema }: { schema: SettingSchema[] }) {
   );
 }
 
-function useSettingsGroup(group: string, form: FormInstance<Record<string, string>>, schema: SettingSchema[]) {
+function useSettingsGroup(
+  group: string,
+  form: FormInstance<Record<string, string>>,
+  schema: SettingSchema[],
+  enabled = true,
+) {
   const query = useQuery({
     queryKey: ['settings', group],
     queryFn: () => listSettingsByGroup(group),
+    // 二次开发：通知配置已对普通成员开放，非管理员不请求 ADMIN 级的 /api/settings 接口，避免整页加载失败；上游同步时保留。
+    enabled,
   });
 
   useEffect(() => {
@@ -239,6 +253,8 @@ function NotifySettingsTab() {
   const editor = useContext(MobileEditor);
   const queryClient = useQueryClient();
   const runAccessCommand = useAccessCommand();
+  // 二次开发：个人通知偏好对所有空间成员开放（含只读），平台「通知渠道」配置仍仅管理员可操作；上游同步时保留。
+  const isAdmin = useAuthStore((state) => state.accessLevel) === 'ADMIN';
   const [prefForm] = Form.useForm<Record<string, boolean>>();
   const [settingsForm] = Form.useForm<Record<string, string>>();
 
@@ -253,14 +269,14 @@ function NotifySettingsTab() {
       : providerKey === 'wecom' ? 'enableWeCom' as const : item.labelKey,
   })), [providerKey]);
   const prefsQuery = useQuery({ queryKey: ['notify-prefs'], queryFn: listNotifyPrefs });
-  const settingsQuery = useSettingsGroup('NOTIFY', settingsForm, notifySettings);
+  const settingsQuery = useSettingsGroup('NOTIFY', settingsForm, notifySettings, isAdmin);
 
   useEffect(() => {
     const prefs = prefsQuery.data ?? [];
     const byType = new Map(prefs.map((item) => [item.type, item]));
     const values = Object.fromEntries(NOTIFY_TYPES.flatMap(({ type }) => {
       const pref = byType.get(type);
-      const providerPref = providerKey === 'wecom' ? false : pref?.[providerKey] ?? false;
+      const providerPref = pref?.[providerKey] ?? false;
       return [
         [`${type}.inApp`, pref?.inApp ?? true],
         [`${type}.${providerKey}`, providerPref],
@@ -272,22 +288,20 @@ function NotifySettingsTab() {
   const saveMut = useMutation({
     mutationFn: async () => {
       const prefValues = prefForm.getFieldsValue();
-      const settingValues = settingsForm.getFieldsValue();
-      const settingsSave = updateSettings('NOTIFY', buildSettingItems(notifySettings, settingValues));
-      // WeCom has no per-type legacy preference; only its workspace switch is persisted.
-      if (providerKey === 'wecom') {
-        await settingsSave;
+      const savePrefs = updateNotifyPrefs(NOTIFY_TYPES.map(({ type }) => ({
+        type,
+        inApp: Boolean(prefValues[`${type}.inApp`]),
+        dingtalk: providerKey === 'dingtalk' && Boolean(prefValues[`${type}.dingtalk`]),
+        feishu: providerKey === 'feishu' && Boolean(prefValues[`${type}.feishu`]),
+        wecom: providerKey === 'wecom' && Boolean(prefValues[`${type}.wecom`]),
+      })));
+      // 二次开发：普通成员只保存个人偏好；平台配置接口为 ADMIN 级，仅管理员一并提交；上游同步时保留。
+      if (!isAdmin) {
+        await savePrefs;
         return;
       }
-      await Promise.all([
-        updateNotifyPrefs(NOTIFY_TYPES.map(({ type }) => ({
-          type,
-          inApp: Boolean(prefValues[`${type}.inApp`]),
-          dingtalk: providerKey === 'dingtalk' && Boolean(prefValues[`${type}.dingtalk`]),
-          feishu: providerKey === 'feishu' && Boolean(prefValues[`${type}.feishu`]),
-        }))),
-        settingsSave,
-      ]);
+      const settingValues = settingsForm.getFieldsValue();
+      await Promise.all([savePrefs, updateSettings('NOTIFY', buildSettingItems(notifySettings, settingValues))]);
     },
     onSuccess: () => {
       editor?.saved();
@@ -297,11 +311,11 @@ function NotifySettingsTab() {
     },
   });
 
-  if (channelQuery.isLoading || prefsQuery.isLoading || settingsQuery.isLoading) {
+  if (channelQuery.isLoading || prefsQuery.isLoading || (isAdmin && settingsQuery.isLoading)) {
     return <Spin />;
   }
 
-  if (channelQuery.isError || prefsQuery.isError || settingsQuery.isError) return <Alert type="error" message={t('notifyLoadFailed')} />;
+  if (channelQuery.isError || prefsQuery.isError || (isAdmin && settingsQuery.isError)) return <Alert type="error" message={t('notifyLoadFailed')} />;
 
   const prefColumns: ColumnsType<{ type: string; label: string }> = [
     { title: t('eventType'), dataIndex: 'label' },
@@ -315,24 +329,21 @@ function NotifySettingsTab() {
       ),
     },
   ];
-  if (providerKey !== 'wecom') {
-    prefColumns.push({
-      title: providerLabel,
-      align: 'center',
-      render: (_, row) => (
-        <Form.Item name={`${row.type}.${providerKey}`} valuePropName="checked" noStyle>
-          <Switch aria-label={t('preferenceName', { event: row.label, channel: providerLabel })} />
-        </Form.Item>
-      ),
-    });
-  }
+  prefColumns.push({
+    title: providerLabel,
+    align: 'center',
+    render: (_, row) => (
+      <Form.Item name={`${row.type}.${providerKey}`} valuePropName="checked" noStyle>
+        <Switch aria-label={t('preferenceName', { event: row.label, channel: providerLabel })} />
+      </Form.Item>
+    ),
+  });
 
-  const showPreferences = !isMobile || providerKey !== 'wecom';
   const channels = [['inApp', t('inApp')], [providerKey, providerLabel]];
   return (
     <EditorLayout>
       <Row gutter={16}>
-        {showPreferences && <Col xs={24} lg={14}>
+        <Col xs={24} lg={isAdmin ? 14 : 24}>
           <Card title={t('notifyPrefs')} size="small">
             <Form form={prefForm}>
               {isMobile ? NOTIFY_TYPES.map(({ type, labelKey }) => (
@@ -350,24 +361,29 @@ function NotifySettingsTab() {
               )) : <Table rowKey="type" columns={prefColumns} dataSource={NOTIFY_TYPES.map(item => ({ ...item, label: t(item.labelKey) }))} pagination={false} size="small" />}
             </Form>
           </Card>
-        </Col>}
-        <Col xs={24} lg={10}>
-          <Card title={t('notifyChannel')} size="small" data-testid="notify-settings-panel">
-            <Form form={settingsForm} layout="vertical">
-              <Alert type="info" message={t('providerHint', { provider: providerLabel })} style={{ marginBottom: 16 }} />
-              {isMobile ? <Form.Item name={notifySettings[0].key}
-                getValueProps={(value) => ({ checked: value === 'true' })}
-                getValueFromEvent={(checked: boolean) => String(checked)}
-                label={t(notifySettings[0].labelKey)}>
-                <Switch aria-label={t(notifySettings[0].labelKey)} />
-              </Form.Item> : <SettingFields schema={notifySettings} />}
-            </Form>
-          </Card>
         </Col>
+        {/* 二次开发：平台通知渠道配置仅管理员可见，普通成员只操作个人偏好；上游同步时保留。 */}
+        {isAdmin && (
+          <Col xs={24} lg={10}>
+            <Card title={t('notifyChannel')} size="small" data-testid="notify-settings-panel">
+              <Form form={settingsForm} layout="vertical">
+                <Alert type="info" message={t('providerHint', { provider: providerLabel })} style={{ marginBottom: 16 }} />
+                {isMobile ? <Form.Item name={notifySettings[0].key}
+                  getValueProps={(value) => ({ checked: value === 'true' })}
+                  getValueFromEvent={(checked: boolean) => String(checked)}
+                  label={t(notifySettings[0].labelKey)}>
+                  <Switch aria-label={t(notifySettings[0].labelKey)} />
+                </Form.Item> : <SettingFields schema={notifySettings} />}
+              </Form>
+            </Card>
+          </Col>
+        )}
       </Row>
 
       <SaveActions><Button type="primary" icon={<AwStrokeIcon name="check" />} aria-label={t('saveNotify')} loading={saveMut.isPending} onClick={() =>
-        runAccessCommand('ADMIN', t('saveNotify'), () => saveMut.mutate())
+        isAdmin
+          ? runAccessCommand('ADMIN', t('saveNotify'), () => saveMut.mutate())
+          : saveMut.mutate()
       }>
         {t('saveNotify')}
       </Button></SaveActions>
@@ -433,6 +449,7 @@ export function SettingsPage() {
     { key: 'AI', icon: 'spark', label: t('aiTab'), description: t('mobileAI'), children: <AiSettingsTab /> },
     { key: 'NOTIFY', icon: 'bell', label: t('notifyTab'), description: t('mobileNotify'), children: <NotifySettingsTab /> },
     { key: 'SYSTEM', icon: 'sliders', label: t('systemTab'), description: t('mobileDefaults'), children: <SystemSettingsTab /> },
+    { key: 'AI_DEFAULTS', icon: 'spark', label: t('aiDefaultsTab'), description: t('aiDefaultsTab'), children: <AiCollaborationDefaultsPage /> },
   ];
   if (isMobile) return <MobileEditor.Provider value={{ cancel, saved: () => { dirty.current = false; } }}>
     <Form.Provider onFormChange={() => { dirty.current = true; }}>

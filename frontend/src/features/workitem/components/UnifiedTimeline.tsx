@@ -242,6 +242,7 @@ const SystemCard = memo(function SystemCard({ item, participants, onTransitionDe
   // renderSystemItem 走 i18n 单例，需订阅语言变化才能让 memo 卡片随切换重渲染
   const { t } = useTranslation('workitem');
   const note = item.eventType === 'STATUS_CHANGE' ? item.note?.trim() : '';
+  const handoffFallback = item.eventType === 'ASSIGN' ? item.handoffFallback?.trim() : '';
   const mobile = !!onTransitionDetails;
   const time = (
     <time className="aw-tle-time" dateTime={item.gmtCreate} title={mobile ? formatDateTime(item.gmtCreate) : undefined}>
@@ -276,6 +277,7 @@ const SystemCard = memo(function SystemCard({ item, participants, onTransitionDe
         {time}
       </div>
       {note ? <div className="aw-tle-note">{t('projection.event.status_change.note', { note })}</div> : null}
+      {handoffFallback ? <div className="aw-tle-note">{handoffFallback}</div> : null}
     </div>
   );
 });

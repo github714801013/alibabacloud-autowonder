@@ -4,7 +4,8 @@ import com.aliyun.autowonder.auth.jwt.JwtService;
 import com.aliyun.autowonder.auth.jwt.TokenPayload;
 import com.aliyun.autowonder.json.JSON;
 import com.aliyun.autowonder.json.JSONObject;
-
+import io.jsonwebtoken.ExpiredJwtException;
+import io.jsonwebtoken.JwtException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,6 +18,7 @@ import javax.websocket.OnMessage;
 import javax.websocket.OnOpen;
 import javax.websocket.Session;
 import javax.websocket.server.ServerEndpoint;
+import java.util.concurrent.atomic.AtomicLong;
 
 @ServerEndpoint("/ws")
 public class BrowserRealtimeEndpoint {
@@ -24,6 +26,9 @@ public class BrowserRealtimeEndpoint {
     private static final Logger log = LoggerFactory.getLogger(BrowserRealtimeEndpoint.class);
     private static final ConcurrentHashMap<Session, Long> SESSION_WORKSPACES =
             new ConcurrentHashMap<>();
+    private static final long EXPIRED_LOG_INTERVAL_MS = 60_000L;
+    private static final AtomicLong LAST_EXPIRED_LOG_AT = new AtomicLong();
+    private static final AtomicLong SUPPRESSED_EXPIRED_LOGS = new AtomicLong();
 
     private volatile boolean authenticated = false;
 
@@ -77,7 +82,20 @@ public class BrowserRealtimeEndpoint {
             return;
         }
         JwtService jwtService = WsSpringContext.getBean(JwtService.class);
-        TokenPayload payload = jwtService.parse(token);
+        TokenPayload payload;
+        try {
+            payload = jwtService.parse(token);
+        } catch (JwtException invalid) {
+            // 过期/非法 token 都属可预期鉴权失败：按 1008 + auth required 关闭，前端据此刷新 token。
+            if (invalid instanceof ExpiredJwtException) {
+                logExpired(session.getId());
+            } else {
+                log.warn("browser realtime token invalid sessionId={} reason={}",
+                        session.getId(), invalid.getMessage());
+            }
+            closeQuietly(session, "auth required");
+            return;
+        }
         if (payload.getCurrentWorkspaceId() == null) {
             closeQuietly(session, "missing workspace");
             return;
@@ -207,6 +225,18 @@ public class BrowserRealtimeEndpoint {
             SESSION_WORKSPACES.remove(session);
             session.close(new CloseReason(CloseReason.CloseCodes.VIOLATED_POLICY, reason));
         } catch (Exception ignore) {
+        }
+    }
+
+    // 旧页面会拿着过期 token 反复重连，按分钟合并日志，避免单个客户端异常刷屏。
+    private static void logExpired(String sessionId) {
+        long now = System.currentTimeMillis();
+        long last = LAST_EXPIRED_LOG_AT.get();
+        if (now - last >= EXPIRED_LOG_INTERVAL_MS && LAST_EXPIRED_LOG_AT.compareAndSet(last, now)) {
+            log.warn("browser realtime token expired sessionId={} suppressed={}",
+                    sessionId, SUPPRESSED_EXPIRED_LOGS.getAndSet(0));
+        } else {
+            SUPPRESSED_EXPIRED_LOGS.incrementAndGet();
         }
     }
 }

@@ -1,25 +1,34 @@
 import { appendContextBlock, buildQuestionContext } from '@/features/workitem/clarification/continueQuestion';
 import { conversationNotice } from '@/features/workitem/clarification/conversationNotice';
 import { questionRefreshSignature } from '@/features/workitem/clarification/answerHistory';
+import { hiddenFailedOutboundTurnIds } from '@/features/workitem/clarification/hooks';
 import { AnswerDeliveryStatus } from "@/features/workitem/clarification/cards/AnswerDeliveryStatus";
 import { useTranslation } from 'react-i18next';
+import { i18n } from '@/shared/i18n';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Input, Spin, Switch, Tag, message } from 'antd';
-import { PictureOutlined, StopOutlined, HolderOutlined, FullscreenOutlined, CompressOutlined, LockOutlined } from '@ant-design/icons';
+import type { TextAreaRef } from 'antd/es/input/TextArea';
+import { PictureOutlined, StopOutlined, HolderOutlined, FullscreenOutlined, CompressOutlined, LockOutlined, ReloadOutlined } from '@ant-design/icons';
 import { AwStrokeIcon } from '@/shared/ui/AwStrokeIcon';
 import { useAuthStore } from '@/shared/auth/store';
 import { useDisplayMode } from '@/shared/layout/DisplayModeProvider';
 import { isChiefRoute } from '@/shared/layout/chiefRoute';
 import { useRealtime } from '@/shared/realtime/useRealtime';
 import { useLocale } from '@/shared/i18n/LocaleProvider';
-import { AutoConversationTurnContent, ConversationTurnCopyButton } from '@/shared/ui/AutoConversationTurnContent';
+import { AutoConversationTurnContent, ConversationTurnCopyButton, readConversationTurnText } from '@/shared/ui/AutoConversationTurnContent';
 import { useConversationTurnHistory } from '@/shared/ui/useConversationTurnHistory';
+import { composeQuotedContent } from '@/shared/ui/quote-block';
+import { QuoteCard, QuotePill, useTextQuote } from '@/shared/ui/TextQuote';
 import { ChiefTurnEvents } from './ChiefTurnEvents';
 import { ChiefSetupPanel } from './ChiefSetupPanel';
 import { ChiefGuidedSetup } from './ChiefGuidedSetup';
 import { ElicitationWizard } from '@/features/workitem/clarification/cards/ElicitationWizard';
+import type { ElicitationReply } from '@/features/workitem/clarification/cards/ElicitationCard';
+import type { QuestionHistoryEntry } from '@/features/workitem/clarification/answerHistory';
+import type { ClarificationElicitation } from '@/features/workitem/clarification/types';
+import { ApiError, ErrorCodes } from '@/shared/types/common';
 import { buildExecutorLaunchCommand } from '@/features/executor/api';
 import { formatDateTime } from '@/shared/i18n/format';
 import * as api from './api';
@@ -45,6 +54,8 @@ import './chiefOfStaff.css';
 
 interface Preference { conversationId: number | null; x: number; y: number; width: number; height: number; docked: boolean; expanded: boolean; }
 const INBOUND = 'IN';
+const QUEUED = 'QUEUED';
+const CANCELED = 'CANCELED';
 const PENDING = 'PENDING';
 const pageKeys = {
   workitems: 'pages.workitems', agents: 'pages.agents', sdlcs: 'pages.sdlcs', repos: 'pages.repos',
@@ -96,7 +107,10 @@ export function wideResizeExit(
     // .aw-chief-panel sits 48px above the launcher, so the root offset needs that gap to keep the panel still
     y: Math.min(Math.max(0, Math.round(viewport.height - rect.bottom - PANEL_LAUNCH_GAP)), maxY) };
 }
-function schema(text: string | null) { try { return JSON.parse(text || '{}') as unknown; } catch { return {}; } }
+function parseJsonObject(value: unknown) {
+  if (typeof value !== 'string') return value ?? {};
+  try { return JSON.parse(value || '{}') as unknown; } catch { return {}; }
+}
 const retryableContinuationStatuses = new Set(['FAILED', 'CANCELED']);
 function planOrder(left: api.ActionPlan, right: api.ActionPlan) {
   const a = Number(left.id); const b = Number(right.id);
@@ -158,6 +172,8 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
   const [os, setOs] = useState<'posix' | 'windows'>('posix');
   const pendingMessage = useRef<PendingDraftMessage | null>(draftCache.get(workspaceId)?.pendingMessage ?? null);
   const scenarioSending = useRef(false);
+  // 双击或回车连发会在 isPending 回渲染前再次进入发送，用同步锁保证一次只提交一条。
+  const sendLock = useRef(false);
   // 引导发送前预留的去重标识；同一次发送的重试必须复用它，成功后清空。
   const reservedClientMessageId = useRef<string | null>(draftCache.get(workspaceId)?.reservedClientMessageId ?? null);
   // 引导已创建的会话：重复准备发送时复用，不新建第二个初始化对话。
@@ -188,6 +204,7 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
   const pendingResize = useRef(false);
   const followLatest = useRef(true);
   const scroll = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<TextAreaRef>(null);
   const planNodes = useRef(new Map<string, HTMLElement>());
   const followContent = useCallback(() => {
     const element = scroll.current;
@@ -217,8 +234,6 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
     conversationId: prefs.conversationId, turns: new Map<number, ReadonlySet<string>>(),
   }));
   // 渲染期不写 state：换会话后旧轮次的结算集合直接按会话 id 作废，下一次上报会重建。
-  const liveSettledTurns = liveSettledQuestions.conversationId === prefs.conversationId
-    ? liveSettledQuestions.turns : null;
   const recordSettledQuestions = useCallback((conversationId: number, turnId: number, requestIds: readonly string[]) => {
     if (currentConversationId.current !== conversationId) return;
     setLiveSettledQuestions(previous => {
@@ -234,9 +249,96 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
     });
   }, []);
   const processing = conversation.data?.processingStatus === 'PROCESSING' || conversation.data?.processingStatus === 'QUEUED';
+  // 只读成员与非 owner 不可操作；owner 未加载时不误判。
+  const canOperateConversation = canWrite && conversation.data?.owner !== false;
+  // 停止只撤当前 PROCESSING 轮次；QUEUED 时撤队头会误删排队消息。
+  const stoppable = canOperateConversation && conversation.data?.processingStatus === 'PROCESSING'
+    && conversation.data?.cancelSupported === true && conversation.data?.processingTurnId != null;
+  // 计数取最新详情快照，避免历史分页窗口变化导致数量漂移。
+  const queuedCount = (conversation.data?.turns ?? [])
+    .filter(turn => turn.direction === INBOUND && turn.status === QUEUED).length;
   const refresh = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: scopedKey, predicate: query => query.queryKey[3] !== 'turnEvents' });
   }, [queryClient, scopedKey]);
+  const seenPendingQuestions = useRef(new Map<string, ClarificationElicitation>());
+  useEffect(() => {
+    // 切换会话后重新开始：旧会话的卡片只能从历史里「继续回答」，不能再次自动弹出。
+    seenPendingQuestions.current = new Map();
+  }, [prefs.conversationId]);
+  useEffect(() => {
+    if (prefs.conversationId === null) return;
+    for (const card of conversation.data?.pendingElicitations ?? []) {
+      seenPendingQuestions.current.set(`${prefs.conversationId}:${card.requestId}`, card);
+    }
+  }, [conversation.data?.pendingElicitations, prefs.conversationId]);
+  const [expiredQuestions, setExpiredQuestions] = useState(() => ({
+    conversationId: prefs.conversationId,
+    cards: [] as ClarificationElicitation[],
+    dismissed: new Set<string>(),
+  }));
+  if (expiredQuestions.conversationId !== prefs.conversationId) {
+    setExpiredQuestions({ conversationId: prefs.conversationId, cards: [], dismissed: new Set() });
+  }
+  const recordExpiredQuestions = useCallback((conversationId: number, _turnId: number, requestIds: readonly string[]) => {
+    if (currentConversationId.current !== conversationId || requestIds.length === 0) return;
+    setExpiredQuestions(previous => {
+      if (previous.conversationId !== conversationId) return previous;
+      const cards = [...previous.cards];
+      for (const requestId of requestIds) {
+        if (previous.dismissed.has(requestId) || cards.some(card => card.requestId === requestId)) continue;
+        // 只保留本次会话亲眼见过的待答卡片：历史里早已过期的卡片由「继续回答」入口承担。
+        const card = seenPendingQuestions.current.get(`${conversationId}:${requestId}`);
+        if (card) cards.push(card);
+      }
+      return cards.length === previous.cards.length ? previous : { ...previous, cards };
+    });
+  }, []);
+  const dismissExpiredQuestion = useCallback((conversationId: number, requestId: string) => {
+    setExpiredQuestions(previous => {
+      if (previous.conversationId !== conversationId
+          || (previous.dismissed.has(requestId)
+            && !previous.cards.some(card => card.requestId === requestId))) return previous;
+      const dismissed = new Set(previous.dismissed);
+      dismissed.add(requestId);
+      return {
+        ...previous,
+        cards: previous.cards.filter(card => card.requestId !== requestId),
+        dismissed,
+      };
+    });
+  }, []);
+  const [sendingQuestionId, setSendingQuestionId] = useState<string | null>(null);
+  const sendQuestionText = useCallback(async (conversationId: number, requestId: string, text: string) => {
+    if (!text.trim()) return false;
+    setSendingQuestionId(requestId);
+    try {
+      await api.sendMessage(conversationId, text, createUuidV4(), null);
+      dismissExpiredQuestion(conversationId, requestId);
+      refresh();
+      return true;
+    } catch (error) {
+      void message.error(error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      setSendingQuestionId(null);
+    }
+  }, [dismissExpiredQuestion, refresh]);
+  const replyQuestion = useMutation({
+    mutationFn: ({ conversationId, requestId, reply }: {
+      conversationId: number; requestId: string; reply: ElicitationReply;
+    }) => api.replyElicitation(conversationId, requestId, reply.action, reply.content),
+    onSuccess: refresh,
+    onError: (error: Error, variables) => {
+      if (error instanceof ApiError && error.code === ErrorCodes.CONFLICT
+          && variables.reply.action === 'accept' && variables.reply.text) {
+        void sendQuestionText(variables.conversationId, variables.requestId, variables.reply.text);
+        return;
+      }
+      void message.error(error.message);
+    },
+  });
+  const [historyQuestion, setHistoryQuestion] = useState<QuestionHistoryEntry | null>(null);
+  useEffect(() => { setHistoryQuestion(null); }, [prefs.conversationId]);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleRefresh = useCallback(() => {
     if (refreshTimer.current !== null) return;
@@ -454,9 +556,33 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
   const perform = useMutation({ mutationFn: async (action: () => Promise<unknown>) => action(), onSuccess: refresh,
     onError: (error: Error) => { void message.error(error.message); } });
   const canUseConversation = prefs.conversationId ? (conversation.data?.canContinue ?? setup.data?.ready ?? false) : !!setup.data?.ready;
+  // 撤回排队轮次：文本（含已序列化的引用块）原样回填，附件不恢复。
+  const withdraw = useMutation({
+    mutationFn: (turn: { conversationId: number; id: number; content: string; contentHasMore?: boolean }) =>
+      api.cancelTurn(turn.conversationId, turn.id),
+    onSuccess: async (_result, turn) => {
+      refresh();
+      // 切换会话后不得把旧会话的撤回结果回填到新会话。
+      if (currentConversationId.current !== turn.conversationId) return;
+      // 历史快照超长会截断；撤回要回填完整原文，按轮次内容接口补齐。
+      const content = turn.contentHasMore
+        ? await readConversationTurnText(`/api/platform/conversations/${turn.conversationId}`,
+          turn.conversationId, turn.id, new AbortController().signal).catch(() => turn.content)
+        : turn.content;
+      if (currentConversationId.current !== turn.conversationId) return;
+      // 先清活动引用卡，避免回填文本里的序列化引用与旧引用叠加成两份。
+      removeQuote();
+      setDraft(content);
+      inputRef.current?.focus();
+    },
+    onError: (_error, turn) => {
+      if (currentConversationId.current === turn.conversationId) void message.error(t('withdrawFailed'));
+    },
+  });
   const submit = useMutation({ mutationFn: async (preset: string | void) => {
     const text = preset ?? draft;
-    if (!canWrite || (!prefs.conversationId && !setup.data?.agentId) || !canUseConversation || (!text.trim() && !images.length)) return;
+    const body = text.trim();
+    if (!canWrite || (!prefs.conversationId && !setup.data?.agentId) || !canUseConversation || (!body && !images.length && !quote)) return;
     if (preset !== undefined) setDraft(preset);
     let id = prefs.conversationId;
     if (id === null) {
@@ -465,7 +591,8 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
       if (current.user?.id !== userId || current.currentWorkspace?.id !== workspaceId) return;
       setPrefs(p => ({ ...p, conversationId: id }));
     }
-    const content = text.trim() ? text : t('imageOnlyMessage');
+    // 引用块与正文用空行分隔，保证渲染成独立引用段落；失败路径不清引用，可直接重试。
+    const content = composeQuotedContent(quote, body) || t('imageOnlyMessage');
     if (!pendingMessage.current || pendingMessage.current.content !== content || JSON.stringify(pendingMessage.current.imageIds) !== JSON.stringify(images.map(image => image.id))) pendingMessage.current = { content, id: reservedClientMessageId.current ?? createUuidV4(), path: context ? contextPath : null, imageIds: images.map(image => image.id) };
     followLatest.current = true;
     turnHistory.returnLatest();
@@ -473,10 +600,10 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
     if (pending.imageIds.length) await api.sendMessage(id, pending.content, pending.id, pending.path, pending.imageIds);
     else await api.sendMessage(id, pending.content, pending.id, pending.path);
     const sent = { conversationId: id, clientMessageId: pending.id };
-    pendingMessage.current = null; reservedClientMessageId.current = null; setDraft(''); setImages([]); setHistory(false); refresh();
+    pendingMessage.current = null; reservedClientMessageId.current = null; setDraft(''); setImages([]); removeQuote(); setHistory(false); refresh();
     emitGuideEvent({ type: 'send-succeeded', ...sent });
   }, onError: (error: Error) => { void message.error(error.message); emitGuideEvent({ type: 'send-failed' }); },
-    onSettled: () => { scenarioSending.current = false; } });
+    onSettled: () => { scenarioSending.current = false; sendLock.current = false; } });
   const upload = useMutation({ mutationFn: async (files: File[]) => {
     if (!canWrite || !canUseConversation || conversation.data?.archivedAt || conversation.error) return;
     const verdict = validateImageSelection(files, { existingCount: images.length, existingTotalBytes: images.reduce((sum, image) => sum + image.size, 0) });
@@ -493,6 +620,11 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
       setImages(current => [...current, image]);
     }
   }, onError: (error: Error) => { void message.error(error.message); } });
+  function sendNow() {
+    if (sendLock.current || inputDisabled) return;
+    sendLock.current = true;
+    submit.mutate();
+  }
   function toggleDock(event: MouseEvent<HTMLButtonElement>) {
     if (suppressClick.current) { suppressClick.current = false; return; }
     const docking = !prefs.docked;
@@ -543,8 +675,24 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
   const pageLabel = t(pageKey || 'pages.other');
   const contextLabel = contextMatch ? t('resourceContext', { resource: pageLabel, id: contextMatch[2] }) : pageLabel;
   const canContinue = canWrite && !processing && !submit.isPending && !upload.isPending && !perform.isPending
+    && !replyQuestion.isPending && sendingQuestionId === null
     && canUseConversation && !conversation.data?.archivedAt && !conversation.error;
+  const [retryingInboundId, setRetryingInboundId] = useState<number | null>(null);
+  const hiddenFailedOutbound = useMemo(
+    () => hiddenFailedOutboundTurnIds(conversation.data?.turns ?? [], retryingInboundId),
+    [conversation.data?.turns, retryingInboundId],
+  );
+  // 只给最新一条失败的用户消息提供重试，且只有会话 Owner 能操作。
+  const latestInbound = [...(conversation.data?.turns ?? [])].reverse()
+    .find(turn => turn.direction === INBOUND);
+  const retryableTurnId = latestInbound && canWrite && conversation.data?.owner === true
+    && !processing && canUseConversation && !conversation.data?.archivedAt && !conversation.error
+    && (latestInbound.status ?? '').toUpperCase() === 'FAILED'
+    && !(conversation.data?.turns ?? []).some(turn => turn.direction === INBOUND
+      && (turn.status === 'PROCESSING' || turn.status === 'QUEUED'))
+    ? latestInbound.id : null;
   const settledQuestions = new Set([...(conversation.data?.answerDeliveries ?? []), ...(conversation.data?.questionHistory ?? [])].map(card => card.requestId));
+  const expiredQuestionIds = new Set(expiredQuestions.cards.map(card => card.requestId));
   const currentQuestionTurnId = conversation.data?.processingTurnId ?? [...(conversation.data?.turns ?? [])].reverse().find(turn => turn.direction === INBOUND)?.id;
   const turnNotices = new Map(turnHistory.turns.map(turn => [turn.id, [
     conversationNotice(turn.display?.content, 'content', workitemT),
@@ -577,7 +725,6 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
     return { anchoredPlans, orphanPlans };
   }, [conversation.data?.turns, plans.data]);
   const pendingPlans = useMemo(() => (plans.data ?? []).filter(plan => plan.status === PENDING).sort(planOrder), [plans.data]);
-  // 收尾阶段只多一条成功讲解；对话本身还在跑，输入区必须保留（处理中即正常禁用/停止态）。
   const composerVisible = !history && !guideConfiguring;
   // 轮询重取会短暂清空 error，导致输入区闪回可输入；按会话 id 锁存失败态，直到取到数据或换会话。
   const [failedConversation, setFailedConversation] = useState<{ id: number | null; failed: boolean }>({ id: null, failed: false });
@@ -602,8 +749,17 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
         ? t('composerDisabledReadOnly')
       : !canUseConversation
         ? t('composerDisabledSetup')
-        : null;
+        : conversation.data?.owner === false
+          ? t('composerDisabledNotOwner')
+          : null;
   const inputDisabled = inputDisabledReason !== null;
+  const { quote, truncated, pill, acceptPill, removeQuote } = useTextQuote({
+    containerRef: scroll,
+    enabled: open && composerVisible && !!setup.data?.ready && !conversation.data?.archivedAt && !conversation.error
+      && canOperateConversation && !submit.isPending && !upload.isPending,
+    resetKey: prefs.conversationId,
+    onAccept: () => inputRef.current?.focus(),
+  });
   const pendingNoticeVisible = composerVisible && pendingPlans.length > 0 && !conversation.data?.archivedAt;
   function copyMessage(content: string) {
     void copyTextToClipboard(content).then(ok => {
@@ -663,6 +819,7 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
         </div>
       </header>
       {guided && <GuideStrip />}
+      <QuotePill pill={pill} label={i18n.t('shared:quote.pill')} onAccept={acceptPill} />
       {!guided && <div className="aw-chief-context"><span>{t('contextHeader', { page: contextLabel })}</span><Switch size="small" checked={context} onChange={setContext} aria-label={t('pageContext')} /></div>}
       <div ref={scroll} onScroll={() => { const el = scroll.current; if (el) { followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100; turnHistory.onScroll(el); } }} className="aw-chief-body" aria-live="polite">
         <div className="aw-chief-body-inner">
@@ -705,14 +862,14 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
             onNavigateExecutors={() => navigate('/executors')}
           />}
           {!prefs.conversationId && setup.data?.ready && <ChiefWelcome
-              disabled={!canContinue || !!draft.trim() || images.length > 0}
+              disabled={!canContinue || !!draft.trim() || images.length > 0 || !!quote}
               onOptimize={() => {
-                if (scenarioSending.current || !canContinue || draftRef.current.trim() || imagesRef.current.length) return;
+                if (scenarioSending.current || !canContinue || draftRef.current.trim() || imagesRef.current.length || quote) return;
                 scenarioSending.current = true;
                 submit.mutate(t('scenarios.optimizePrompt'));
               }}
               onInitialize={() => {
-                if (scenarioSending.current || !canContinue || draftRef.current.trim() || imagesRef.current.length) return;
+                if (scenarioSending.current || !canContinue || draftRef.current.trim() || imagesRef.current.length || quote) return;
                 scenarioSending.current = true;
                 submit.mutate(guideT('prompt.initial'));
               }} />}
@@ -721,25 +878,37 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
               : <><Input aria-label={t('rename')} value={rename} onChange={e => setRename(e.target.value)} maxLength={255} /><Button disabled={!rename.trim()} onClick={() => perform.mutate(async () => { await api.patchConversation(prefs.conversationId!, { title: rename }); setRename(null); })}>{t('save')}</Button></>}
             <Button size="small" onClick={() => perform.mutate(() => api.patchConversation(prefs.conversationId!, { archived: !conversation.data!.archivedAt }))}>{conversation.data.archivedAt ? t('restore') : t('archive')}</Button>
           </div>}
-          {turnHistory.turns.map(turn => <section key={turn.id} data-turn-id={turn.id} className={`aw-chief-message ${turn.direction === INBOUND ? 'aw-chief-user' : ''}`}>
-            <div className="aw-chief-message-heading">
+          {turnHistory.turns.filter(turn => !hiddenFailedOutbound.has(turn.id)).map(turn => <section key={turn.id} data-turn-id={turn.id} data-quote-message className={`aw-chief-message ${turn.direction === INBOUND ? 'aw-chief-user' : ''}`}>
+            <div className="aw-chief-message-heading" data-quote-ignore>
               {turn.direction !== INBOUND && <div className="aw-chief-secondary">{t('name')}</div>}
-              <div className="aw-chief-message-actions">{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
+              {turn.direction === INBOUND && turn.status === QUEUED && <Tag>{t('queued')}</Tag>}
+              {turn.direction === INBOUND && turn.status === CANCELED && <Tag>{t('withdrawn')}</Tag>}
+              <div className="aw-chief-message-actions">{turn.direction === INBOUND && turn.status === QUEUED && canOperateConversation && <Button type="text" size="small" disabled={withdraw.isPending} loading={withdraw.isPending && withdraw.variables?.id === turn.id} onClick={() => withdraw.mutate({ conversationId: prefs.conversationId!, id: turn.id, content: turn.content, contentHasMore: turn.contentHasMore })}>{t('withdraw')}</Button>}{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
             </div>
-            {turn.direction === INBOUND ? <><AutoConversationTurnContent base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} enabled={open} /><ChiefTurnEvents key={`${prefs.conversationId}:${turn.id}`} onContentChange={followContent} onSettledQuestions={recordSettledQuestions} scope={scopedKey} conversationId={prefs.conversationId!} turnId={turn.id} processing={processing && turn.id === conversation.data?.processingTurnId}
+            {turn.direction === INBOUND ? <><AutoConversationTurnContent base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} enabled={open} /><div data-quote-ignore><ChiefTurnEvents key={`${prefs.conversationId}:${turn.id}`} onContentChange={followContent} onSettledQuestions={recordSettledQuestions} onExpiredQuestions={recordExpiredQuestions} scope={scopedKey} conversationId={prefs.conversationId!} turnId={turn.id} processing={processing && turn.id === conversation.data?.processingTurnId}
                 questionHistory={conversation.data?.questionHistory ?? conversation.data?.answerDeliveries}
                 questionHistoryPaged={conversation.data?.questionHistoryPaged}
                 questionRefreshKey={questionRefreshSignature([...(conversation.data?.pendingElicitations ?? []), ...(conversation.data?.answerDeliveries ?? [])], turn.id)}
                 answerDeliveries={conversation.data?.answerDeliveries}
                 canContinue={canContinue} onContinue={entry => {
                   if (!canContinue) return;
-                  const { block } = buildQuestionContext(turn.content, entry);
-                  setDraft(current => appendContextBlock(current, block));
-                }} /></>
+                  // 超时/取消/跳过的题保留表单，走本地向导按文本补答；其余按官方拼回输入区。
+                  if (entry.status === 'EXPIRED' || entry.status === 'CANCELED' || entry.status === 'DECLINED'
+                    || entry.action === 'cancel' || entry.action === 'decline') {
+                    setHistoryQuestion(entry);
+                  } else {
+                    const { block } = buildQuestionContext(turn.content, entry);
+                    setDraft(current => appendContextBlock(current, block));
+                  }
+                }} /></div></>
               : turnNotices.get(turn.id)?.[0] ?? <AutoConversationTurnContent base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} enabled={open} copyCodeBlocks />}
             {!!turn.images?.length && <div className="aw-chief-images">{turn.images.map(image => <a key={image.id} href={image.url} target="_blank" rel="noreferrer"><img src={image.url} alt={image.name} /></a>)}</div>}
             <div className="aw-chief-message-actions">{turn.contentHasMore ? <ConversationTurnCopyButton base={`/api/platform/conversations/${prefs.conversationId}`} conversationId={prefs.conversationId!} turn={turn} label={t('copyMessage')} /> : <Button type="text" size="small" icon={<AwStrokeIcon name="copy" />} aria-label={t('copyMessage')} title={t('copyMessage')} onClick={() => copyMessage(turn.content)} />}</div>
             {turn.error && <Alert type="error" message={turnNotices.get(turn.id)?.[1] ?? turn.error} />}
+            {turn.direction === INBOUND && turn.id === retryableTurnId &&
+              <div className="aw-chief-actions"><Button size="small" icon={<ReloadOutlined />} loading={perform.isPending}
+                onClick={() => perform.mutate(() => api.retryTurn(prefs.conversationId!, turn.id),
+                  { onSuccess: () => setRetryingInboundId(turn.id) })}>{t('retry')}</Button></div>}
             {planLayout.anchoredPlans.get(turn.id)?.map(renderPlan)}
           </section>)}
           {turnHistory.browsingHistory && <Button onClick={() => { turnHistory.returnLatest(); followLatest.current = true; requestAnimationFrame(followContent); }}>{historyLatestLabel}</Button>}
@@ -749,8 +918,34 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
             {planLayout.orphanPlans.map(renderPlan)}
           </div>}
           <AnswerDeliveryStatus cards={conversation.data?.answerDeliveries} currentTurnId={currentQuestionTurnId} />
-          {conversation.data?.pendingElicitations?.filter(card => !settledQuestions.has(card.requestId)
-            && !liveSettledTurns?.get(card.turnId)?.has(card.requestId)).map(card => <ElicitationWizard key={card.requestId} requestId={card.requestId} message={card.message || undefined} schema={schema(card.requestedSchema)} submitting={perform.isPending} onReply={reply => perform.mutate(() => api.replyElicitation(prefs.conversationId!, card.requestId, reply.action, reply.content))} />)}
+          {[...(conversation.data?.pendingElicitations ?? []).filter(card => !expiredQuestionIds.has(card.requestId)
+            && !expiredQuestions.dismissed.has(card.requestId)
+            && !settledQuestions.has(card.requestId)
+            && !(liveSettledQuestions.conversationId === prefs.conversationId
+              && liveSettledQuestions.turns.get(card.turnId)?.has(card.requestId))),
+          ...expiredQuestions.cards].map(card => {
+            const expired = expiredQuestionIds.has(card.requestId);
+            return <ElicitationWizard key={card.requestId} requestId={card.requestId}
+              message={card.message || undefined} schema={parseJsonObject(card.requestedSchema)}
+              submitting={perform.isPending || replyQuestion.isPending || sendingQuestionId === card.requestId}
+              expired={expired}
+              canSubmit={!expired || canWrite}
+              readOnlyHint={expired && !canWrite ? workitemT('dispatchRequests.writersCanReply') : undefined}
+              onReply={reply => {
+                const conversationId = prefs.conversationId;
+                if (conversationId !== null) {
+                  replyQuestion.mutate({ conversationId, requestId: card.requestId, reply });
+                }
+              }}
+              onReplyText={text => {
+                const conversationId = prefs.conversationId;
+                if (conversationId !== null) void sendQuestionText(conversationId, card.requestId, text);
+              }}
+              onSkip={() => {
+                const conversationId = prefs.conversationId;
+                if (conversationId !== null) dismissExpiredQuestion(conversationId, card.requestId);
+              }} />;
+          })}
         </>}
         {processing && conversation.data?.processingTurnId != null
           && (history || guideConfiguring || !turnHistory.turns.some(turn => turn.id === conversation.data?.processingTurnId && turn.direction === INBOUND))
@@ -774,17 +969,49 @@ function Assistant({ userId, workspaceId, hideLauncher, draftCache }: { userId: 
       {composerVisible && <footer className="aw-chief-composer"
         data-guide-spot={guided && guideRuntime.stage === 3 ? 'send' : undefined}>
         <div className="aw-chief-composer-inner">
+        {historyQuestion && <ElicitationWizard
+          key={`history-${historyQuestion.requestId}`}
+          requestId={historyQuestion.requestId}
+          message={historyQuestion.message}
+          schema={parseJsonObject(historyQuestion.requestedSchema)}
+          submitting={replyQuestion.isPending || sendingQuestionId === historyQuestion.requestId}
+          expired
+          onReply={() => setHistoryQuestion(null)}
+          onReplyText={text => {
+            const entry = historyQuestion;
+            const conversationId = prefs.conversationId;
+            if (conversationId !== null) {
+              void sendQuestionText(conversationId, entry.requestId, text).then(sent => {
+                if (sent) setHistoryQuestion(null);
+              });
+            }
+          }}
+          onSkip={() => setHistoryQuestion(null)}
+        />}
+        {quote && (
+          <div style={{ marginBottom: 8 }}>
+            <QuoteCard
+              quote={quote}
+              truncated={truncated}
+              label={i18n.t('shared:quote.cardLabel')}
+              removeLabel={i18n.t('shared:quote.remove')}
+              truncatedLabel={i18n.t('shared:quote.truncated')}
+              onRemove={removeQuote}
+            />
+          </div>
+        )}
+        {queuedCount > 0 && <div className="aw-chief-secondary" role="status" aria-live="polite" style={{ marginBottom: 8 }}>{t('queuedCount', { count: queuedCount })}</div>}
         <div className={`aw-chief-input-shell${inputDisabled ? ' aw-chief-input-disabled' : ''}`} onPaste={event => { const files = filesFromClipboard(event.clipboardData).filter(file => file.type.startsWith('image/')); if (files.length && !inputDisabled && !upload.isPending && !submit.isPending) { event.preventDefault(); upload.mutate(files); } }}>
           {!!images.length && <div className="aw-chief-images">{images.map(image => <div className="aw-chief-image-draft" key={image.id}><img src={image.url} alt={image.name} /><Button type="text" size="small" icon={<AwStrokeIcon name="x" />} aria-label={t('removeImage', { name: image.name })} onClick={() => setImages(current => current.filter(item => item.id !== image.id))} /></div>)}</div>}
-          <Input.TextArea id="aw-chief-composer-input" aria-label={t('input')} aria-describedby={inputDisabled ? 'aw-chief-composer-note' : undefined} value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); if ((draft.trim() || images.length) && !submit.isPending && !upload.isPending && !processing && !inputDisabled) submit.mutate(); } }} placeholder={t('placeholder')} autoSize={{ minRows: 2, maxRows: 5 }} disabled={inputDisabled} />
+          <Input.TextArea ref={inputRef} id="aw-chief-composer-input" aria-label={t('input')} aria-describedby={inputDisabled ? 'aw-chief-composer-note' : undefined} value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); if ((draft.trim() || images.length || quote) && !submit.isPending && !upload.isPending && !inputDisabled) sendNow(); } }} placeholder={t('placeholder')} autoSize={{ minRows: 2, maxRows: 5 }} disabled={inputDisabled} />
           <div className="aw-chief-input-tools">
             <input ref={filePicker} type="file" accept={IMAGE_ACCEPT} multiple hidden aria-label={t('uploadImage')} onChange={e => { const files = Array.from(e.target.files || []); e.target.value = ''; if (files.length && !inputDisabled) upload.mutate(files); }} />
             <Button type="text" size="small" icon={<PictureOutlined />} aria-label={t('uploadImage')} loading={upload.isPending} disabled={inputDisabled || submit.isPending || upload.isPending} onClick={() => filePicker.current?.click()} />
             {inputDisabled
               ? <span className="aw-chief-composer-note" id="aw-chief-composer-note"><LockOutlined aria-hidden="true" />{inputDisabledReason}</span>
               : <span className="aw-chief-secondary">{t('privateSaved')}</span>}
-            {processing && conversation.data?.cancelSupported ? <Button className="aw-chief-send" type="text" shape="circle" size="small" icon={<StopOutlined />} aria-label={t('stop')} loading={perform.isPending} onClick={() => perform.mutate(() => api.cancelTurn(prefs.conversationId!, conversation.data!.processingTurnId!))} />
-              : <Button className="aw-chief-send" type="primary" shape="circle" size="small" aria-label={t('send')} icon={<AwStrokeIcon name="up" />} loading={submit.isPending} disabled={(!draft.trim() && !images.length) || upload.isPending || processing || inputDisabled} onClick={() => submit.mutate()} />}
+            {stoppable && <Button className="aw-chief-send" type="text" shape="circle" size="small" icon={<StopOutlined />} aria-label={t('stop')} loading={perform.isPending} onClick={() => perform.mutate(() => api.cancelTurn(prefs.conversationId!, conversation.data!.processingTurnId!))} />}
+            <Button className="aw-chief-send" type="primary" shape="circle" size="small" aria-label={t('send')} icon={<AwStrokeIcon name="up" />} loading={submit.isPending} disabled={(!draft.trim() && !images.length && !quote) || upload.isPending || inputDisabled} style={stoppable ? { marginLeft: 0 } : undefined} onClick={sendNow} />
           </div>
         </div>
         </div>

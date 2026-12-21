@@ -131,6 +131,8 @@ public enum ErrorCode {
     EXECUTOR_CLIENT_KIND_MISSING("17011", "执行器缺少客户端类型，无法生成启动命令"),
     SESSION_IDENTITY_MISMATCH("17012", "会话的执行环境身份不匹配，请恢复原执行环境或显式重建会话。"),
     EXECUTOR_BINDING_PINNED("17013", "执行器仍被托管会话或运行资源引用，暂时无法退役。"),
+    EXECUTOR_LAUNCH_CONFIG_EXTRA_ARGS_INVALID("17014", "扩展命令参数不合法"),
+    EXECUTOR_LAUNCH_CONFIG_PREFIX_COMMAND_INVALID("17015", "前置命令不合法"),
     PACKAGE_BUILD_FAILED("17020", "任务包打包失败"),
     STORAGE_ERROR("17021", "对象存储操作失败"),
     // 1703x 调度

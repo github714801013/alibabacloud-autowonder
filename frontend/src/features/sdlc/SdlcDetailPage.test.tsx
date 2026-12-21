@@ -15,13 +15,16 @@ import { MobileDetailFrame, detailScreen } from '@/app/mobile/MobileDetailFrame'
 
 function renderPage(initialPath = '/sdlcs/1') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[initialPath]}>
-        <Routes><Route path="/sdlcs/:id" element={<SdlcDetailPage />} /></Routes>
-      </MemoryRouter>
-    </QueryClientProvider>,
-  );
+  return {
+    queryClient,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={[initialPath]}>
+          <Routes><Route path="/sdlcs/:id" element={<SdlcDetailPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 beforeEach(() => {
@@ -56,7 +59,36 @@ describe('SdlcDetailPage', () => {
     expect(updates).toEqual([{ stageTimingEnabled: true }, { stageTimingEnabled: false }]);
   });
 
-  it('loads human approval without preselecting creator and saves selected members and tags', async () => {
+  it('keeps the error page when the first load already fails with 502', async () => {
+    server.use(http.get('/api/sdlcs/1', () => HttpResponse.json(
+      { success: false, code: '502', message: 'Bad Gateway', traceId: null }, { status: 502 },
+    )));
+    renderPage();
+
+    expect(await screen.findByText('加载失败')).toBeInTheDocument();
+  });
+
+  // 需求：502 后台刷新失败不能把已加载的页面整页换成错误页。
+  it('keeps the loaded sdlc when a background refresh fails with 502', async () => {
+    server.use(http.get('/api/sdlcs/1', () => HttpResponse.json({
+      success: true, data: { id: '1', name: 'raw', status: 'DRAFT', steps: [] },
+    })));
+    const { queryClient } = renderPage();
+    expect(await screen.findByText('raw')).toBeInTheDocument();
+
+    server.use(http.get('/api/sdlcs/1', () => HttpResponse.json(
+      { success: false, code: '502', message: 'Bad Gateway', traceId: null }, { status: 502 },
+    )));
+    void queryClient.invalidateQueries({ queryKey: ['sdlc', '1'] });
+
+    await waitFor(() => expect(
+      queryClient.getQueryCache().findAll({ queryKey: ['sdlc', '1'], exact: true })[0]?.state.status,
+    ).toBe('error'));
+    expect(screen.getByText('raw')).toBeInTheDocument();
+    expect(screen.queryByText('加载失败')).not.toBeInTheDocument();
+  });
+
+    it('loads human approval without preselecting creator and saves selected members and tags', async () => {
     let saved: Record<string, unknown> | undefined;
     server.use(
       http.get('/api/sdlcs/1', () => HttpResponse.json({ success: true, data: {

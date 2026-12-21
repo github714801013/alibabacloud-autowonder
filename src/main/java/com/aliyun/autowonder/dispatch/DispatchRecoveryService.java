@@ -859,6 +859,80 @@ public class DispatchRecoveryService {
         });
     }
 
+    /** 准备阶段（materialize 仓库）瞬时失败的可重试判定结果。 */
+    public enum PrepareRetryOutcome { RETRIED, EXHAUSTED, REJECTED }
+
+    public record PrepareRetry(PrepareRetryOutcome outcome, int attempt, int maxAttempts) {
+        static PrepareRetry rejected() { return new PrepareRetry(PrepareRetryOutcome.REJECTED, 0, 0); }
+        static PrepareRetry exhausted(int maxAttempts) { return new PrepareRetry(PrepareRetryOutcome.EXHAUSTED, maxAttempts, maxAttempts); }
+        static PrepareRetry retried(int attempt, int maxAttempts) { return new PrepareRetry(PrepareRetryOutcome.RETRIED, attempt, maxAttempts); }
+    }
+
+    /** 准备阶段瞬时失败：计入共用重试预算后重驱动，由补偿任务按退避接管；不标记执行器不可用。 */
+    public PrepareRetry retryPrepareFailure(DispatchDO d, String reason) {
+        PrepareRetry result = tx.execute(s -> {
+            lockSubject(d);
+            DispatchDO current = dispatches.findById(d.getId());
+            // 只有可退回 PENDING 的活跃执行才重试；暂停、终态、已排队与版本不符一律拒绝，避免重复消费结果时反复占用预算。
+            if (current == null || !DispatchStatus.isPauseable(current.getStatus())
+                    || !Objects.equals(current.getVersion(), d.getVersion()) || fenced(current)) {
+                return PrepareRetry.rejected();
+            }
+            jdbc.update("INSERT IGNORE INTO dispatch_recovery (tenant_id,dispatch_id) VALUES (?,?)", d.getTenantId(), d.getId());
+            int count = jdbc.queryForObject("SELECT retry_count FROM dispatch_recovery WHERE tenant_id=? AND dispatch_id=? FOR UPDATE", Integer.class, d.getTenantId(), d.getId());
+            int maxAttempts = Math.max(0, packageRetries);
+            if (count >= maxAttempts) return PrepareRetry.exhausted(maxAttempts);
+            String storedReason = reason == null ? "PREPARE_REPO_TRANSIENT_ERROR" : reason.substring(0, Math.min(512, reason.length()));
+            Timestamp nextRetryAt = new Timestamp(System.currentTimeMillis()
+                    + (Math.max(1000, retryDelayMs) * (1L << Math.min(count, 8))));
+            if (!newRowPrepareRetry(current)) {
+                jdbc.update("UPDATE dispatch_recovery SET retry_count=retry_count+1,phase='PREPARE',reason=?,next_retry_at=?,gmt_modified=NOW() WHERE tenant_id=? AND dispatch_id=?",
+                        storedReason, nextRetryAt, d.getTenantId(), d.getId());
+                int rows = dispatches.returnOwnedActiveToPending(current.getId(), current.getTenantId(), current.getExecutorId(), current.getVersion(), 0L);
+                if (rows != 1) throw new IllegalStateException("PREPARE_RETRY_REQUEUE_CONFLICT");
+                return PrepareRetry.retried(count + 1, maxAttempts);
+            }
+            // 普通工单换新 dispatch 行：新 attempt 对应执行器新 capsule 目录，旧行取消留痕。
+            Integer maxAttempt = dispatches.findMaxAttempt(current.getTenantId(), current.getWorkitemId(), current.getSdlcStepId());
+            DispatchDO next = new DispatchDO();
+            next.setTenantId(current.getTenantId());
+            next.setSourceType(ExecutionSourceType.WORKITEM.name());
+            next.setWorkitemId(current.getWorkitemId());
+            next.setSdlcStepId(current.getSdlcStepId());
+            next.setAgentId(current.getAgentId());
+            next.setAgentVersionId(current.getAgentVersionId());
+            next.setExecutorId(current.getExecutorId());
+            next.setDeliverySourceDispatchId(current.getDeliverySourceDispatchId());
+            next.setStatus(DispatchStatus.PENDING);
+            next.setAttempt(Math.max(maxAttempt == null ? 0 : maxAttempt,
+                    current.getAttempt() == null ? 0 : current.getAttempt()) + 1);
+            next.setIdempotencyKey("prepare:" + current.getId());
+            next.setResumeFromDispatchId(current.getId());
+            next.setResumeMode(current.getResumeMode());
+            next.setCreatorId(0L);
+            next.setModifierId(0L);
+            next.setVersion(0);
+            if (dispatches.updateStatus(current.getId(), current.getTenantId(), DispatchStatus.CANCELED,
+                    null, null, null, null, storedReason, current.getVersion(), 0L) != 1) {
+                throw new IllegalStateException("PREPARE_RETRY_FENCE_CONFLICT");
+            }
+            projectTerminal(current, DispatchStatus.CANCELED, storedReason);
+            insert(next);
+            jdbc.update("INSERT INTO dispatch_recovery (tenant_id,dispatch_id,retry_count,phase,reason,next_retry_at) VALUES (?,?,?,'PREPARE',?,?) "
+                            + "ON DUPLICATE KEY UPDATE retry_count=VALUES(retry_count),phase=VALUES(phase),reason=VALUES(reason),"
+                            + "next_retry_at=VALUES(next_retry_at),gmt_modified=NOW()",
+                    next.getTenantId(), next.getId(), count + 1, storedReason, nextRetryAt);
+            return PrepareRetry.retried(count + 1, maxAttempts);
+        });
+        return result == null ? PrepareRetry.rejected() : result;
+    }
+
+    /** 只有普通工单的非交互派发换新行；交互派发与定时任务保持同行退回 PENDING。 */
+    private static boolean newRowPrepareRetry(DispatchDO d) {
+        return d.executionSourceType() == ExecutionSourceType.WORKITEM
+                && !DispatchService.isInteractionDispatchValue(d);
+    }
+
     /** Bounded repair queries use the same terminal projection as the live transition. */
     public void reconcile() {
         var rows = jdbc.queryForList("SELECT DISTINCT d.id FROM workitem_comment_delivery g JOIN dispatch d ON d.id=g.dispatch_id AND d.tenant_id=g.tenant_id "
@@ -1165,7 +1239,7 @@ public class DispatchRecoveryService {
 
     private void reconcileStops(Long executorId) {
         String executorFilter = executorId == null ? "" : " AND d.executor_id=?";
-        String sql = "SELECT r.dispatch_id, r.requested_at FROM dispatch_recovery r "
+        String sql = "SELECT r.dispatch_id, r.tenant_id, r.requested_at FROM dispatch_recovery r "
                 + "JOIN dispatch d ON d.id=r.dispatch_id AND d.tenant_id=r.tenant_id "
                 + "WHERE r.stop_pending=1" + executorFilter
                 + " AND (r.last_sent_at IS NULL OR r.last_sent_at < ?) ORDER BY r.last_sent_at LIMIT 200";
@@ -1174,9 +1248,22 @@ public class DispatchRecoveryService {
                 : new Object[]{executorId, new Timestamp(System.currentTimeMillis() - 30_000L)};
         // DATETIME getObject results differ across JDBC drivers (LocalDateTime
         // in Connector/J). A typed read keeps conversion at the JDBC boundary.
-        for (var stop : jdbc.query(sql, (rs, index) ->
-                new PendingStop(rs.getLong("dispatch_id"), rs.getTimestamp("requested_at")), args)) {
-            DispatchDO d = dispatches.findById(stop.dispatchId());
+        List<PendingStop> stops = jdbc.query(sql, (rs, index) ->
+                new PendingStop(rs.getLong("dispatch_id"), rs.getLong("tenant_id"),
+                        rs.getTimestamp("requested_at")), args);
+        // 心跳驱动的对账每次都可能命中多行；按租户批量取回，避免逐行 findById 放大连接池压力。
+        Map<Long, List<Long>> idsByTenant = new HashMap<>();
+        for (PendingStop stop : stops) {
+            idsByTenant.computeIfAbsent(stop.tenantId(), key -> new ArrayList<>()).add(stop.dispatchId());
+        }
+        Map<Long, DispatchDO> dispatchesById = new HashMap<>();
+        for (Map.Entry<Long, List<Long>> entry : idsByTenant.entrySet()) {
+            for (DispatchDO dispatch : dispatches.listByIds(entry.getKey(), entry.getValue())) {
+                dispatchesById.put(dispatch.getId(), dispatch);
+            }
+        }
+        for (PendingStop stop : stops) {
+            DispatchDO d = dispatchesById.get(stop.dispatchId());
             if (d != null && runtimeProvesStopped(d, stop.requestedAt())
                     && onStopped(d.getTenantId(), d.getExecutorId(), d.getId())) {
                 log.info("stop intent self-healed from runtime running set dispatchId={} executorId={}",
@@ -1187,7 +1274,7 @@ public class DispatchRecoveryService {
         }
     }
 
-    private record PendingStop(long dispatchId, Timestamp requestedAt) {}
+    private record PendingStop(long dispatchId, long tenantId, Timestamp requestedAt) {}
 
     /**
      * A live runtime that explicitly reports its running dispatch set without this

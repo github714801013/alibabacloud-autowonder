@@ -17,6 +17,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.Arguments;
 import org.mockito.ArgumentCaptor;
@@ -286,6 +287,10 @@ class AgentConversationServiceTest {
         svc.setConversationUsageService(null);
         svc.setTurnEventService(null);
         svc.setUserDao(null);
+        svc.setAdmissionService(null);
+        svc.setEventPublisher(null);
+        svc.setElicitationDao(null);
+        svc.setTurnEventDao(null);
         TransactionSynchronizationManager.initSynchronization();
         TransactionSynchronizationManager.setActualTransactionActive(true);
         when(turnDao.acquireConversationLock(anyString(), anyInt())).thenReturn(1);
@@ -295,6 +300,10 @@ class AgentConversationServiceTest {
                 .thenReturn(1);
         when(convDao.updateAgentVersion(anyLong(), anyLong(), anyLong())).thenReturn(1);
         when(executorRouter.select(anyLong(), anyLong(), anyLong(), nullable(Long.class)))
+                .thenAnswer(invocation -> executorSelector.select(invocation.getArgument(1),
+                        invocation.getArgument(3)));
+        // 严格选机复用同一组可用性桩：用例只关心执行器可用与否，不关心路由强制语义。
+        when(executorRouter.selectStrict(anyLong(), anyLong(), anyLong(), anyLong()))
                 .thenAnswer(invocation -> executorSelector.select(invocation.getArgument(1),
                         invocation.getArgument(3)));
         AgentDO agent = new AgentDO();
@@ -483,6 +492,64 @@ class AgentConversationServiceTest {
         verify(transport).send(eq(conv), eq(55L), eq("waiting"), any(), eq(1));
     }
 
+    /** 排队等待空闲槽位超过上限：轮次失败并呈现执行器繁忙，不静默继续等待。 */
+    @Test
+    void queuedTurnFailsWithExecutorBusyWhenQueueWaitExceedsTimeout() {
+        var conv = existingConversationWithSession();
+        conv.setChannel("WORKITEM_CLARIFICATION");
+        var queued = processingInboundTurn(77L); queued.setStatus("QUEUED"); queued.setContent("waiting");
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        svc.setAdmissionService(admission);
+        when(turnDao.listQueuedInboundAfter(0L, 100)).thenReturn(java.util.List.of(queued));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+        when(executorSelector.select(3L, 9L)).thenReturn(null);
+        when(admission.queueWaitExpired(55L)).thenReturn(true);
+        when(turnDao.updateStatusAndContextIfCurrent(eq(1L), eq(55L), eq("QUEUED"), eq("FAILED"),
+                contains("executor busy"), anyString())).thenReturn(1);
+
+        svc.recoverQueuedTurns();
+        commitTransactionSynchronizations();
+
+        ArgumentCaptor<String> source = ArgumentCaptor.forClass(String.class);
+        verify(turnDao).updateStatusAndContextIfCurrent(eq(1L), eq(55L), eq("QUEUED"), eq("FAILED"),
+                contains("executor busy"), source.capture());
+        assertEquals("EXECUTOR_BUSY",
+                ConversationTurnDisplay.project(conv.getChannel(), source.getValue()).error().code());
+        verify(admission).recordQueueDepth(1L, 3L, 9L, -1L);
+        verify(admission).clearQueueWait(55L);
+    }
+
+    /** 排队超时（无 ACK 失败路径）：不再给渠道补失败 OUT 行，也不走队列或 sink。 */
+    @ParameterizedTest @ValueSource(strings = {"WECOM", "DINGTALK"})
+    void busyQueuedTurnDoesNotEnqueueFailureReply(String channel) {
+        ImReplyDeliveryService queue = mock(ImReplyDeliveryService.class);
+        svc.setReplyDeliveryService(queue);
+        var conv = existingConversationWithSession();
+        conv.setChannel(channel);
+        var queued = processingInboundTurn(77L);
+        queued.setStatus("QUEUED");
+        queued.setContent("waiting");
+        queued.setExternalMsgId("msg-55");
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        svc.setAdmissionService(admission);
+        when(turnDao.listQueuedInboundAfter(0L, 100)).thenReturn(java.util.List.of(queued));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+        when(executorSelector.select(3L, 9L)).thenReturn(null);
+        when(admission.queueWaitExpired(55L)).thenReturn(true);
+        when(turnDao.updateStatusIfCurrent(1L, 55L, "QUEUED", "FAILED",
+                "executor busy: queued turn exceeded queue timeout")).thenReturn(1);
+
+        svc.recoverQueuedTurns();
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).insert(any());
+        verify(sinkRegistry, never()).find(any());
+        verifyNoInteractions(queue);
+    }
+
+
     @Test
     void newSubmissionDoesNotOvertakeAnExistingQueue() {
         AgentConversationDO conv = existingConversationWithSession();
@@ -532,6 +599,28 @@ class AgentConversationServiceTest {
         assertFalse(stored.getValue().getSourceContext().contains("https://oss.example"));
         assertTrue(runtime.getValue().contains(context));
         assertTrue(runtime.getValue().contains("Inspect this workitem"));
+    }
+
+    @Test
+    void wecomTurnWithoutUsableCreatorIdKeepsPlainRuntimeContent() {
+        var conversation=existingConversationWithSession();
+        conversation.setChannel("WECOM");
+        conversation.setChannelConversationId("5:chat-1");
+        when(convDao.findByKey(1L,"WECOM","5:chat-1",3L)).thenReturn(conversation);
+        when(executorSelector.select(3L,9L)).thenReturn(9L);
+        when(turnDao.insert(any())).thenAnswer(invocation->{AgentConversationTurnDO row=invocation.getArgument(0);row.setId(56L);return 1;});
+        String[] contexts={"not-json","{\"creatorId\":0}"," "};
+        for(int i=0;i<contexts.length;i++){
+            svc.submitTurn(1L,3L,"WECOM","5:chat-1","你好","WECOM:bot:msg-"+i,contexts[i]);
+        }
+        commitTransactionSynchronizations();
+        var runtime=ArgumentCaptor.forClass(String.class);
+        verify(transport,times(3)).send(any(),eq(56L),runtime.capture(),any(),any());
+        for(String value:runtime.getAllValues()){
+            assertFalse(value.contains("Authenticated AutoWonder context"),
+                    "无可用 creatorId 时不得输出委托身份行");
+            assertTrue(value.contains("你好"));
+        }
     }
 
     @Test
@@ -621,6 +710,119 @@ class AgentConversationServiceTest {
     }
 
     @Test
+    void firstClarificationTurnStoresItsSpeakerAsTheConversationOwner() {
+        when(executorSelector.select(3L, null)).thenReturn(9L);
+        when(convDao.insert(any())).thenAnswer(invocation -> {
+            AgentConversationDO conversation = invocation.getArgument(0);
+            conversation.setId(77L);
+            return 1;
+        });
+        when(turnDao.insert(any())).thenAnswer(invocation -> {
+            AgentConversationTurnDO turn = invocation.getArgument(0);
+            turn.setId(88L);
+            return 1;
+        });
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "澄清", "owner-first",
+                null, 42L);
+        commitTransactionSynchronizations();
+
+        verify(convDao).insert(argThat(conversation -> Long.valueOf(42L).equals(conversation.getOwnerUserId())));
+        verify(transport).send(argThat(conversation -> Long.valueOf(42L).equals(conversation.getOwnerUserId())),
+                eq(88L), eq("澄清"), anyString(), any());
+    }
+
+    @Test
+    void existingClarificationBindsItsFirstSpeakerBeforeDispatch() {
+        AgentConversationDO conversation = existingConversationWithSession();
+        conversation.setChannel("WORKITEM_CLARIFICATION");
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conversation);
+        when(convDao.bindClarificationOwnerIfAbsent(1L, 77L, 42L)).thenReturn(1);
+        when(executorSelector.select(3L, 9L)).thenReturn(9L);
+        when(turnDao.insert(any())).thenAnswer(invocation -> {
+            AgentConversationTurnDO turn = invocation.getArgument(0);
+            turn.setId(90L);
+            return 1;
+        });
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "澄清", "owner-existing",
+                null, 42L);
+        verifyNoInteractions(transport);
+        commitTransactionSynchronizations();
+
+        verify(transport).send(argThat(value -> Long.valueOf(42L).equals(value.getOwnerUserId())),
+                eq(90L), eq("澄清"), anyString(), any());
+    }
+
+    @Test
+    void queuedClarificationBindsOwnerAndLaterSpeakersCannotReplaceIt() {
+        AgentConversationDO conversation = existingConversationWithSession();
+        conversation.setChannel("WORKITEM_CLARIFICATION");
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conversation);
+        when(convDao.bindClarificationOwnerIfAbsent(1L, 77L, 42L)).thenReturn(1);
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "排队", "owner-queued",
+                null, 42L);
+        commitTransactionSynchronizations();
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "接力", "owner-later",
+                null, 99L);
+        commitTransactionSynchronizations();
+
+        assertEquals(42L, conversation.getOwnerUserId());
+        verify(convDao, never()).bindClarificationOwnerIfAbsent(1L, 77L, 99L);
+        verify(turnDao, times(2)).insert(argThat(turn -> "QUEUED".equals(turn.getStatus())));
+        verifyNoInteractions(transport);
+    }
+
+    @Test
+    void clarificationLosingTheOwnerClaimDispatchesAsThePersistedOwner() {
+        AgentConversationDO conversation = existingConversationWithSession();
+        conversation.setChannel("WORKITEM_CLARIFICATION");
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conversation);
+        when(convDao.findClarificationOwnerForUpdate(1L, 77L)).thenReturn(42L);
+        when(executorSelector.select(3L, 9L)).thenReturn(9L);
+        when(turnDao.insert(any())).thenAnswer(invocation -> {
+            AgentConversationTurnDO turn = invocation.getArgument(0);
+            turn.setId(90L);
+            return 1;
+        });
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "接力", "owner-race",
+                null, 99L);
+        commitTransactionSynchronizations();
+
+        verify(transport).send(argThat(value -> Long.valueOf(42L).equals(value.getOwnerUserId())),
+                eq(90L), eq("接力"), anyString(), any());
+    }
+
+    @Test
+    void duplicateClarificationDoesNotBindAnOwner() {
+        AgentConversationDO conversation = existingConversationWithSession();
+        conversation.setChannel("WORKITEM_CLARIFICATION");
+        AgentConversationTurnDO existing = new AgentConversationTurnDO();
+        existing.setConversationId(77L);
+        existing.setDirection("IN");
+        existing.setSubmittedUserId(42L);
+        when(turnDao.findByExternalMsgId(1L, "owner-duplicate")).thenReturn(existing);
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conversation);
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "重试", "owner-duplicate",
+                null, 42L);
+
+        verify(convDao, never()).bindClarificationOwnerIfAbsent(anyLong(), anyLong(), anyLong());
+        verify(turnDao, never()).insert(any());
+        verifyNoInteractions(transport);
+    }
+
+    @Test
+    void invalidSpeakerIsRejectedBeforeConversationAccess() {
+        assertThrows(BizException.class, () -> svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION",
+                "conv-x", "澄清", "owner-invalid", null, 0L));
+        verifyNoInteractions(convDao, turnDao, transport);
+    }
+
+    @Test
     void submitTurnUsesBoundedHashedLogicalConversationLockName() {
         String longChannelConversationId = "conv-" + "x".repeat(300);
         when(turnDao.findByExternalMsgId(1L, "msg-long")).thenReturn(null);
@@ -699,6 +901,8 @@ class AgentConversationServiceTest {
     void submitTurnResumeForwardsStickyExecutorAndSendsCurrentSystemPrompt() {
         when(turnDao.findByExternalMsgId(1L, "msg-r")).thenReturn(null);
         AgentConversationDO conv = existingConversationWithSession();
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        svc.setAdmissionService(admission);
         when(convDao.findByKey(1L, "DINGTALK", "conv-x", 3L)).thenReturn(conv);
         when(executorSelector.select(eq(3L), eq(9L))).thenReturn(9L);
         when(turnDao.insert(any())).thenAnswer(inv -> {
@@ -718,6 +922,8 @@ class AgentConversationServiceTest {
         verify(turnDao).acquireConversationLock("agent-conversation:1:77", 10);
         verify(turnDao).releaseConversationLock("agent-conversation:1:77");
         verify(convDao, never()).updateExecutor(anyLong(), anyLong(), anyLong());
+        // 选机结果与既有绑定一致时不得结转，否则同一会话会被重复扣减。
+        verifyNoInteractions(admission);
         verify(transport).send(any(), eq(90L), eq("more"), argThat(prompt ->
                 prompt != null && prompt.contains("默认数字人")), any());
     }
@@ -726,6 +932,8 @@ class AgentConversationServiceTest {
     void submitTurnCanFallbackFromPreferredExecutorThroughFeatureAwareRouter() {
         when(turnDao.findByExternalMsgId(1L, "msg-fallback")).thenReturn(null);
         AgentConversationDO conv = existingConversationWithSession();
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        svc.setAdmissionService(admission);
         when(convDao.findByKey(1L, "DINGTALK", "conv-x", 3L)).thenReturn(conv);
         when(executorRouter.select(1L, 3L, 50L, 9L)).thenReturn(10L);
         when(turnDao.insert(any())).thenAnswer(inv -> {
@@ -739,6 +947,8 @@ class AgentConversationServiceTest {
 
         verify(convDao).updateExecutor(1L, 77L, 10L);
         assertEquals(10L, conv.getExecutorId());
+        // 改绑结转：旧执行器 9 的均衡窗口计数扣回，新执行器 10 计入。
+        verify(admission).bindOrTransfer(1L, 3L, 9L, 10L);
         verify(transport).send(eq(conv), eq(92L), eq("more"), any(), any());
     }
 
@@ -964,6 +1174,525 @@ class AgentConversationServiceTest {
     }
 
     @Test
+    void clarificationAckPublishesReplyCompletedForTheRequester() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(701L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        when(elicitations.countByTurn(1L, 55L, ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(0);
+        svc.setEventPublisher(publisher);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        verify(publisher).publishEvent(new AgentConversationService.WorkitemClarificationReplyCompleted(
+                1L, 10L, 77L, 3L, 55L, "reply-md", 701L));
+    }
+
+    @Test
+    void clarificationAckSkipsReplyNotificationWhenTheTurnHasAQuestion() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(701L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        when(elicitations.countByTurn(1L, 55L, ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(1);
+        svc.setEventPublisher(publisher);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    /** 答题卡超时未答后，模型在同一轮继续发出的正文不得作为普通回复展示。 */
+    @Test
+    void clarificationAckSuppressesModelReplyAfterQuestionToolExpired() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(701L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var expired = new AgentConversationElicitationDO();
+        expired.setStatus("EXPIRED");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(expired);
+        svc.setEventPublisher(publisher);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null,
+                "阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", null);
+
+        var out = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(out.capture());
+        assertNotEquals("阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", out.getValue().getContent());
+        assertEquals("CANCELED", out.getValue().getStatus());
+        var display = ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext());
+        assertNotNull(display);
+        assertEquals("QUESTION_EXPIRED", display.content().code());
+        verifyNoInteractions(publisher);
+    }
+
+    /** 超时后又追问并已获得答案时，最终回复属于正常延续，不得被误杀。 */
+    @Test
+    void clarificationAckKeepsModelReplyWhenLatestQuestionWasAnswered() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var answered = new AgentConversationElicitationDO();
+        answered.setStatus("ANSWERED");
+        answered.setAnswerJson("{\"q0\":\"A\"}");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(answered);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "已按补充信息整理", null);
+
+        var out = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(out.capture());
+        assertEquals("已按补充信息整理", out.getValue().getContent());
+        assertEquals("SUCCESS", out.getValue().getStatus());
+        assertNull(ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext()));
+    }
+
+    /** 执行器提前放弃工具调用、卡片在 ACK 时仍为 PENDING，同样按超时收口。 */
+    @Test
+    void clarificationAckSuppressesModelReplyWhileQuestionStillPending() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var pending = new AgentConversationElicitationDO();
+        pending.setStatus("PENDING");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(pending);
+        svc.setElicitationDao(elicitations);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null,
+                "阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", null);
+
+        var out = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(out.capture());
+        assertNotEquals("阶段 | 澄清（第 93 轮 · 大疆体系打标规则调整）", out.getValue().getContent());
+        assertEquals("CANCELED", out.getValue().getStatus());
+        var display = ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext());
+        assertNotNull(display);
+        assertEquals("QUESTION_EXPIRED", display.content().code());
+    }
+
+    /** 执行器结束轮次后卡片仍要保留：置 EXPIRED 并唤醒工具等待线程，不能标成已取消。 */
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"SUCCESS", "FAILED", "WEIRD"})
+    void ackTerminalExpiresPendingQuestionsSoTheCardStaysAnswerableAndTheToolWaitEnds(String status) {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        java.util.List<AgentConversationElicitationDO> settled = canceledCards();
+        when(elicitationService.expirePendingForTurn(1L, 77L, 55L)).thenReturn(settled);
+        stubAckSettlement(existingConversationWithSession(), status, 701L);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, status, null, "reply-md", null);
+
+        verify(elicitationService).expirePendingForTurn(1L, 77L, 55L);
+        verify(elicitationService, never()).notifySystemStopped(any());
+        commitTransactionSynchronizations();
+        verify(elicitationService).notifySystemStopped(settled);
+    }
+
+    /** 答案等待超时的 ACK 收口只结束轮次，卡片保持 PENDING 供迟到作答。 */
+    @Test
+    void ackQuestionTimeoutKeepsPendingCardAnswerable() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        var elicitations = mock(AgentConversationElicitationDao.class);
+        var pending = new AgentConversationElicitationDO();
+        pending.setStatus("PENDING");
+        when(elicitations.findLatestQuestionByTurn(1L, 55L,
+                ConversationQuestionToolService.REQUEST_ID_PREFIX + "%")).thenReturn(pending);
+        svc.setElicitationDao(elicitations);
+        stubAckSettlement(existingConversationWithSession(), "CANCELED", 701L);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "模型续写", null);
+
+        verify(elicitationService, never()).expirePendingForTurn(anyLong(), anyLong(), anyLong());
+        verify(elicitationService, never()).settlePendingForTurn(anyLong(), anyLong(), anyLong());
+        verify(elicitationService, never()).notifySystemStopped(any());
+        commitTransactionSynchronizations();
+        verify(elicitationService, never()).notifySystemStopped(any());
+    }
+
+    /** 用户主动取消轮次时卡片应关闭，不能按超时卡片继续保留。 */
+    @Test
+    void ackCanceledClosesPendingQuestions() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        java.util.List<AgentConversationElicitationDO> settled = canceledCards();
+        when(elicitationService.settlePendingForTurn(1L, 77L, 55L)).thenReturn(settled);
+        stubAckSettlement(existingConversationWithSession(), "CANCELED", 701L);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "CANCELED", null, "reply-md", null);
+
+        verify(elicitationService).settlePendingForTurn(1L, 77L, 55L);
+        verify(elicitationService, never()).expirePendingForTurn(anyLong(), anyLong(), anyLong());
+        commitTransactionSynchronizations();
+        verify(elicitationService).notifyCanceled(settled);
+    }
+
+    /** 同轮没有挂起卡时终结轮次不应产生任何卡片通知。 */
+    @Test
+    void ackTerminalWithoutPendingQuestionsSkipsNotifications() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        when(elicitationService.expirePendingForTurn(1L, 77L, 55L)).thenReturn(java.util.List.of());
+        stubAckSettlement(existingConversationWithSession(), "SUCCESS", 701L);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        commitTransactionSynchronizations();
+        verify(elicitationService, never()).notifySystemStopped(any());
+        verify(elicitationService, never()).notifyCanceled(any());
+    }
+
+    @Test
+    void clarificationAckSkipsReplyNotificationForNonClarificationChannel() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel("DINGTALK");
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "SUCCESS", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    static java.util.stream.Stream<Arguments> restrictedChiefReplies() {
+        return java.util.stream.Stream.of(WorkitemChiefChannel.DISCUSSION, WorkitemChiefChannel.APPROVAL_CLASSIFICATION)
+                .flatMap(channel -> java.util.stream.Stream.of("SUCCESS", "FAILED", "CANCELED")
+                        .map(status -> Arguments.of(channel, status)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("restrictedChiefReplies")
+    void restrictedChiefReplyPersistsItsExactInboundWithoutCreatingAnImDelivery(String channel, String status) {
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel(channel);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, status, null)).thenReturn(1);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, status, null, "current-request-only", null);
+        commitTransactionSynchronizations();
+
+        ArgumentCaptor<AgentConversationTurnDO> captor = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
+        verify(turnDao).insert(captor.capture());
+        AgentConversationTurnDO reply = captor.getValue();
+        assertEquals("OUT", reply.getDirection());
+        assertEquals(status, reply.getStatus());
+        assertEquals(55L, reply.getSourceInboundTurnId());
+        assertNull(reply.getDeliveryStatus());
+        assertNull(reply.getDeliveryAttempt());
+        assertEquals(77L, reply.getConversationId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {WorkitemChiefChannel.DISCUSSION, WorkitemChiefChannel.APPROVAL_CLASSIFICATION})
+    void aForeignExecutorCannotCreateASourcedChiefReply(String channel) {
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel(channel);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+
+        svc.acknowledgeTurn(1L, 8L, 77L, 55L, "SUCCESS", null, "foreign", null);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).insert(any());
+    }
+
+    @Test
+    void ackFailedOnNonClarificationChannelSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel("DINGTALK");
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void clarificationFailedAckWithoutErrorStillPublishesDispatchFailedEvent() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "FAILED", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", null, "reply-md", null);
+
+        ArgumentCaptor<AgentConversationService.ConversationDispatchFailedEvent> event =
+                ArgumentCaptor.forClass(AgentConversationService.ConversationDispatchFailedEvent.class);
+        verify(publisher).publishEvent(event.capture());
+        assertNull(event.getValue().error());
+    }
+
+    @Test
+    void clarificationCanceledAckSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "CANCELED", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "CANCELED", null, "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void clarificationFailedAckPublishesDispatchFailedEvent() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(701L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        ArgumentCaptor<AgentConversationService.ConversationDispatchFailedEvent> event =
+                ArgumentCaptor.forClass(AgentConversationService.ConversationDispatchFailedEvent.class);
+        verify(publisher).publishEvent(event.capture());
+        assertEquals(1L, event.getValue().tenantId());
+        assertEquals(77L, event.getValue().conversationId());
+        assertEquals(10L, event.getValue().bizRefId());
+        assertEquals(701L, event.getValue().submittedUserId());
+        assertEquals("boom", event.getValue().error());
+    }
+
+    @Test
+    void clarificationSuccessfulAckSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "SUCCESS", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        verify(publisher, never()).publishEvent(any(AgentConversationService.ConversationDispatchFailedEvent.class));
+    }
+
+    @Test
+    void wecomFailedAckSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel("WECOM");
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+        ConversationChannelSink sink = mock(ConversationChannelSink.class);
+        when(sinkRegistry.find("WECOM")).thenReturn(sink);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void failedAckRetryPublishesAgain() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        AgentConversationTurnDO first = processingInboundTurn(77L);
+        first.setSubmittedUserId(701L);
+        AgentConversationTurnDO second = processingInboundTurn(77L);
+        second.setSubmittedUserId(701L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(first, second);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "FAILED", "boom")).thenReturn(1, 1);
+        when(turnDao.insert(any())).thenReturn(1);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verify(publisher, times(2)).publishEvent(any(AgentConversationService.ConversationDispatchFailedEvent.class));
+    }
+
+    @Test
+    void lateFailedAckAfterTerminalTurnSkipsDispatchFailedNotification() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        AgentConversationTurnDO terminal = processingInboundTurn(77L);
+        terminal.setStatus("FAILED");
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(terminal);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "FAILED", "boom", "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void clarificationAckSkipsReplyNotificationForBlankReply() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "SUCCESS", 701L);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "   ", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void clarificationAckSkipsReplyNotificationWithoutRequester() {
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setAgentId(3L);
+        conv.setChannel(WorkitemClarificationConversationService.CHANNEL);
+        conv.setBizRefType(WorkitemClarificationConversationService.BIZ_REF_TYPE);
+        conv.setBizRefId(10L);
+        conv.setExecutorId(9L);
+        stubAckSettlement(conv, "SUCCESS", null);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "reply-md", null);
+
+        verifyNoInteractions(publisher);
+    }
+
+    private void stubAckSettlement(AgentConversationDO conv, String status, Long submittedUserId) {
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setSubmittedUserId(submittedUserId);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, status, null)).thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+    }
+
+    @Test
     void acknowledgeTurnResolvesInTurnStoresSessionRefAndDeliversToSink() {
         AgentConversationDO conv = new AgentConversationDO();
         conv.setId(77L);
@@ -1108,49 +1837,6 @@ class AgentConversationServiceTest {
         verify(sinkRegistry).find("WORKITEM_CLARIFICATION");
         verify(turnDao).updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null);
         verify(turnDao).insert(any());
-    }
-
-    static java.util.stream.Stream<Arguments> restrictedChiefReplies() {
-        return java.util.stream.Stream.of(WorkitemChiefChannel.DISCUSSION, WorkitemChiefChannel.APPROVAL_CLASSIFICATION)
-                .flatMap(channel -> java.util.stream.Stream.of("SUCCESS", "FAILED", "CANCELED")
-                        .map(status -> Arguments.of(channel, status)));
-    }
-
-    @ParameterizedTest
-    @MethodSource("restrictedChiefReplies")
-    void restrictedChiefReplyPersistsItsExactInboundWithoutCreatingAnImDelivery(String channel, String status) {
-        AgentConversationDO conv = existingConversationWithSession();
-        conv.setChannel(channel);
-        when(convDao.findById(1L, 77L)).thenReturn(conv);
-        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
-        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, status, null)).thenReturn(1);
-
-        svc.acknowledgeTurn(1L, 9L, 77L, 55L, status, null, "current-request-only", null);
-        commitTransactionSynchronizations();
-
-        ArgumentCaptor<AgentConversationTurnDO> captor = ArgumentCaptor.forClass(AgentConversationTurnDO.class);
-        verify(turnDao).insert(captor.capture());
-        AgentConversationTurnDO reply = captor.getValue();
-        assertEquals("OUT", reply.getDirection());
-        assertEquals(status, reply.getStatus());
-        assertEquals(55L, reply.getSourceInboundTurnId());
-        assertNull(reply.getDeliveryStatus());
-        assertNull(reply.getDeliveryAttempt());
-        assertEquals(77L, reply.getConversationId());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {WorkitemChiefChannel.DISCUSSION, WorkitemChiefChannel.APPROVAL_CLASSIFICATION})
-    void aForeignExecutorCannotCreateASourcedChiefReply(String channel) {
-        AgentConversationDO conv = existingConversationWithSession();
-        conv.setChannel(channel);
-        when(convDao.findById(1L, 77L)).thenReturn(conv);
-        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
-
-        svc.acknowledgeTurn(1L, 8L, 77L, 55L, "SUCCESS", null, "foreign", null);
-        commitTransactionSynchronizations();
-
-        verify(turnDao, never()).insert(any());
     }
 
     @Test
@@ -1312,6 +1998,31 @@ class AgentConversationServiceTest {
         verify(sinkRegistry, never()).find(any());
     }
 
+    /** 其他渠道现状回归：FAILED/CANCELED/空成功 ACK 一律不进群、不进队列。 */
+    @ParameterizedTest @ValueSource(strings = {"FAILED", "CANCELED", "SUCCESS"})
+    void dingTalkTerminalAckStillSkipsGroupDelivery(String status) {
+        ImReplyDeliveryService queue = mock(ImReplyDeliveryService.class);
+        svc.setReplyDeliveryService(queue);
+        AgentConversationDO conv = new AgentConversationDO();
+        conv.setId(77L);
+        conv.setTenantId(1L);
+        conv.setChannel("DINGTALK");
+        conv.setExecutorId(9L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO inTurn = processingInboundTurn(77L);
+        inTurn.setExternalMsgId("msg-55");
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(inTurn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, status, "boom"))
+                .thenReturn(1);
+        when(turnDao.insert(any())).thenReturn(1);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, status, "boom", null, null);
+        commitTransactionSynchronizations();
+
+        verify(sinkRegistry, never()).find(any());
+        verifyNoInteractions(queue);
+    }
+
     @Test
     void acknowledgeDispatchesNextQueuedTurnAfterDelivery() {
         AgentConversationDO conv = existingConversationWithSession();
@@ -1343,6 +2054,29 @@ class AgentConversationServiceTest {
         InOrder inOrder = inOrder(turnDao, transport);
         inOrder.verify(turnDao).updateStatusIfCurrent(1L, 56L, "QUEUED", "PROCESSING", null);
         inOrder.verify(transport).send(eq(conv), eq(56L), eq("next"), anyString(), any());
+    }
+
+    @Test
+    void queuedClarificationDispatchRefreshesAnEmptyOwnerSnapshot() {
+        AgentConversationDO conversation = existingConversationWithSession();
+        conversation.setChannel("WORKITEM_CLARIFICATION");
+        when(convDao.findById(1L, 77L)).thenReturn(conversation);
+        when(convDao.findClarificationOwnerForUpdate(1L, 77L)).thenReturn(42L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        AgentConversationTurnDO next = processingInboundTurn(77L);
+        next.setId(56L);
+        next.setStatus("QUEUED");
+        next.setContent("继续澄清");
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(next);
+        when(turnDao.updateStatusIfCurrent(1L, 56L, "QUEUED", "PROCESSING", null)).thenReturn(1);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null)).thenReturn(1);
+        when(executorSelector.select(3L, 9L)).thenReturn(9L);
+
+        svc.acknowledgeTurn(1L, 9L, 77L, 55L, "SUCCESS", null, "澄清回复", "sess-123");
+        commitTransactionSynchronizations();
+
+        verify(transport).send(argThat(value -> Long.valueOf(42L).equals(value.getOwnerUserId())),
+                eq(56L), eq("继续澄清"), anyString(), any());
     }
 
     @Test
@@ -1475,6 +2209,8 @@ class AgentConversationServiceTest {
     void browserQueuedCompatibilityKeepsExpectedStatusAndSourceOnlyAfterCommit() {
         AgentConversationDO conv = existingConversationWithSession();
         conv.setChannel("WORKITEM_CLARIFICATION");
+        conv.setBizRefType("WORKITEM");
+        conv.setBizRefId(72757L);
         when(convDao.findById(1L, 77L)).thenReturn(conv);
         AgentConversationTurnDO completed = processingInboundTurn(77L);
         AgentConversationTurnDO next = new AgentConversationTurnDO();
@@ -1487,7 +2223,7 @@ class AgentConversationServiceTest {
         when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "SUCCESS", null))
                 .thenReturn(1);
         when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(next);
-        when(executorRouter.select(1L, 3L, 50L, 9L)).thenThrow(
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenThrow(
                 new ExecutorProtocolCompatibilityException(
                         ExecutorProtocolFeatures.AGENT_ENVIRONMENT_VARIABLES_V1));
         when(turnDao.updateStatusAndContextIfCurrent(eq(1L), eq(56L), eq("QUEUED"), eq("FAILED"),
@@ -1623,6 +2359,119 @@ class AgentConversationServiceTest {
         verify(turnDao).releaseConversationLock("agent-conversation:1:77");
     }
 
+    /**
+     * 执行器仍在线时事件静默可能只是模型阻塞在答题卡上等用户选择：此时重投会取消卡片
+     * 并让用户已选的答案落空，应跳过本轮自动恢复，交给卡片 30 分钟兜底过期。
+     */
+    @Test
+    void recoverStaleTurnsForExecutorKeepsCardWhenQuestionStillPending() {
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conv = existingConversationWithSession();
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        ConversationRuntimePresence presence = mock(ConversationRuntimePresence.class);
+        when(presence.isExecutorOnline(9L)).thenReturn(true);
+        AgentConversationElicitationDao elicitations = mock(AgentConversationElicitationDao.class);
+        when(elicitations.listPendingByTurn(1L, 55L))
+                .thenReturn(java.util.List.of(pendingQuestion("{}")));
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        AgentConversationService target = serviceWithPresence(presence);
+        target.setElicitationDao(elicitations);
+        target.setConversationElicitationService(elicitationService);
+
+        target.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).claimStaleDispatchAttemptIfProcessing(anyLong(), anyLong(),
+                anyLong(), any());
+        verify(transport, never()).send(any(), any(), any(), any(), any());
+        verify(elicitationService, never()).settlePendingForTurn(anyLong(), anyLong(), anyLong());
+    }
+
+    /** 已重投 2 次的轮次在第 3 次投递中发起答题卡时，在线执行器仍应等待用户，而不是按耗尽收口。 */
+    @Test
+    void recoverStaleTurnKeepsPendingCardBeforeDeliveryAttemptsAreExhausted() {
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conv = existingConversationWithSession();
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setDispatchAttempt(3);
+        stale.setAutoRedeliveryCount(2);
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        ConversationRuntimePresence presence = mock(ConversationRuntimePresence.class);
+        when(presence.isExecutorOnline(9L)).thenReturn(true);
+        AgentConversationElicitationDao elicitations = mock(AgentConversationElicitationDao.class);
+        when(elicitations.listPendingByTurn(1L, 55L))
+                .thenReturn(java.util.List.of(pendingQuestion("{}")));
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        AgentConversationService target = serviceWithPresence(presence);
+        target.setElicitationDao(elicitations);
+        target.setConversationElicitationService(elicitationService);
+
+        target.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).claimStaleDispatchAttemptIfProcessing(anyLong(), anyLong(),
+                anyLong(), any());
+        verify(transport, never()).send(any(), any(), any(), any(), any());
+        verify(elicitationService, never()).settlePendingForTurn(anyLong(), anyLong(), anyLong());
+    }
+
+    /** 执行器已被替换/离线时卡片 requestId 已不存在，仍必须取消卡片并重投，避免答案进黑洞。 */
+    @Test
+    void recoverInactiveTurnsForReplacedExecutorStillCancelsPendingCard() {
+        ConversationRuntimePresence presence = mock(ConversationRuntimePresence.class);
+        when(presence.isExecutorOnline(9L)).thenReturn(false);
+        AgentConversationElicitationDao elicitations = mock(AgentConversationElicitationDao.class);
+        when(elicitations.listPendingByTurn(1L, 55L))
+                .thenReturn(java.util.List.of(pendingQuestion("{}")));
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        when(elicitationService.settlePendingForTurn(1L, 77L, 55L)).thenReturn(canceledCards());
+        AgentConversationService target = serviceWithPresence(presence);
+        target.setElicitationDao(elicitations);
+        target.setConversationElicitationService(elicitationService);
+        AgentConversationDO conv = existingConversationWithSession();
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setContent("orphaned by replaced runtime");
+        when(turnDao.listStaleProcessingInboundByExecutor(eq(1L), eq(9L), any(Date.class), eq(100)))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+
+        target.recoverInactiveTurnsForReplacedExecutor(1L, 9L, java.util.Set.of());
+        commitTransactionSynchronizations();
+
+        verify(elicitationService).settlePendingForTurn(1L, 77L, 55L);
+        verify(transport).send(eq(conv), eq(55L), eq("orphaned by replaced runtime"),
+                anyString(), any());
+    }
+
+    @Test
+    void recoveredClarificationDispatchRefreshesAnEmptyOwnerSnapshot() {
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conversation = existingConversationWithSession();
+        conversation.setChannel("WORKITEM_CLARIFICATION");
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setContent("恢复澄清");
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conversation);
+        when(convDao.findClarificationOwnerForUpdate(1L, 77L)).thenReturn(42L);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        when(executorSelector.select(3L, 9L)).thenReturn(9L);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(transport).send(argThat(value -> Long.valueOf(42L).equals(value.getOwnerUserId())),
+                eq(55L), eq("恢复澄清"), anyString(), any());
+    }
+
     @Test
     void recoverInactiveTurnsForReplacedExecutorDoesNotWaitForStaleCutoff() {
         AgentConversationDO conv = existingConversationWithSession();
@@ -1725,12 +2574,42 @@ class AgentConversationServiceTest {
         verify(transport, never()).send(any(), any(), any(), any(), any());
     }
 
+    /** 执行器兼容失败（无 ACK 失败路径）：不给渠道补失败 OUT 行。 */
+    @ParameterizedTest @ValueSource(strings = {"WECOM", "DINGTALK"})
+    void compatibilityFailureDoesNotEnqueueFailureReply(String channel) {
+        ImReplyDeliveryService queue = mock(ImReplyDeliveryService.class);
+        svc.setReplyDeliveryService(queue);
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel(channel);
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setExternalMsgId("msg-55");
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        when(executorRouter.select(1L, 3L, 50L, 9L)).thenThrow(
+                new ExecutorProtocolCompatibilityException(
+                        ExecutorProtocolFeatures.AGENT_ENVIRONMENT_VARIABLES_V1));
+        when(turnDao.updateInboundStatusIfProcessing(eq(1L), eq(77L), eq(55L), eq("FAILED"),
+                contains(ExecutorProtocolFeatures.AGENT_ENVIRONMENT_VARIABLES_V1))).thenReturn(1);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).insert(any());
+        verify(sinkRegistry, never()).find(channel);
+        verifyNoInteractions(queue);
+    }
+
+
     @Test
     void recoverStaleTurnsFailsAfterBoundedDeliveryAttempts() {
         Date cutoff = new Date(1_000L);
         AgentConversationDO conv = existingConversationWithSession();
         AgentConversationTurnDO stale = processingInboundTurn(77L);
         stale.setDispatchAttempt(3);
+        stale.setAutoRedeliveryCount(2);
         when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
                 .thenReturn(java.util.List.of(stale));
         when(convDao.findById(1L, 77L)).thenReturn(conv);
@@ -1746,6 +2625,302 @@ class AgentConversationServiceTest {
         verify(turnDao, never()).claimStaleDispatchAttemptIfProcessing(anyLong(), anyLong(),
                 anyLong(), any());
         verify(transport, never()).send(any(), any(), any(), any(), any());
+    }
+
+    /** 最近 60 秒内仍有事件：即使心跳报空活跃集合，也不能判定失联重投。 */
+    @Test
+    void recentTurnEventSuppressesStaleRedelivery() {
+        Date cutoff = new Date(1_000L);
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(existingConversationWithSession());
+        AgentConversationTurnEventDao eventDao = mock(AgentConversationTurnEventDao.class);
+        when(eventDao.findLatestEventTime(1L, 77L, 55L)).thenReturn(new Date());
+        svc.setTurnEventDao(eventDao);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).claimStaleDispatchAttemptIfProcessing(anyLong(), anyLong(),
+                anyLong(), any());
+        verify(transport, never()).send(any(), any(), any(), any(), any());
+    }
+
+    /** 事件还在 Redis 缓冲里没落库：活跃集合的最后写入时间同样视为轮次存活，不能重投。 */
+    @Test
+    void bufferedRecentWriteSuppressesStaleRedelivery() {
+        Date cutoff = new Date(1_000L);
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(existingConversationWithSession());
+        AgentConversationTurnEventDao eventDao = mock(AgentConversationTurnEventDao.class);
+        when(eventDao.findLatestEventTime(1L, 77L, 55L))
+                .thenReturn(new Date(System.currentTimeMillis() - 10 * 60_000L));
+        svc.setTurnEventDao(eventDao);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(queue.latestActiveWriteMillis(1L, 55L)).thenReturn(System.currentTimeMillis());
+        svc.setConversationTurnEventIngestQueue(queue);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).claimStaleDispatchAttemptIfProcessing(anyLong(), anyLong(),
+                anyLong(), any());
+        verify(transport, never()).send(any(), any(), any(), any(), any());
+    }
+
+    /** 换执行器后的首个心跳要留 60 秒宽限，避免原执行器的回执仍在路上时被重投。 */
+    @Test
+    void replacedExecutorRecoveryWaitsSixtySecondGrace() {
+        when(turnDao.listStaleProcessingInboundByExecutor(eq(1L), eq(9L), any(Date.class), eq(100)))
+                .thenReturn(java.util.List.of());
+        long before = System.currentTimeMillis();
+
+        svc.recoverInactiveTurnsForReplacedExecutor(1L, 9L, java.util.Set.of());
+
+        ArgumentCaptor<Date> cutoff = ArgumentCaptor.forClass(Date.class);
+        verify(turnDao).listStaleProcessingInboundByExecutor(eq(1L), eq(9L), cutoff.capture(),
+                eq(100));
+        assertTrue(before - cutoff.getValue().getTime() >= 59_000L);
+    }
+
+    /** 排队派发必须使用数据库递增后的真实代次，而不是固定 1。 */
+    @Test
+    void queuedDispatchUsesPersistedMonotonicAttempt() {
+        AgentConversationDO conv = existingConversationWithSession();
+        AgentConversationTurnDO queued = processingInboundTurn(77L);
+        queued.setStatus("QUEUED");
+        queued.setContent("waiting");
+        queued.setDispatchAttempt(3);
+        when(turnDao.listQueuedInboundAfter(0L, 100)).thenReturn(java.util.List.of(queued));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+        when(executorSelector.select(3L, 9L)).thenReturn(9L);
+        when(turnDao.updateStatusIfCurrent(1L, 55L, "QUEUED", "PROCESSING", null)).thenReturn(1);
+        AgentConversationTurnDO dispatched = processingInboundTurn(77L);
+        dispatched.setDispatchAttempt(4);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(dispatched);
+
+        svc.recoverQueuedTurns();
+        commitTransactionSynchronizations();
+
+        verify(transport).send(eq(conv), eq(55L), eq("waiting"), any(), eq(4));
+    }
+
+    /** 手动重试复用同一轮次并让代次继续递增：reset 保留 dispatch_attempt，派发使用数据库新值。 */
+    @Test
+    void manualRetryRedeliversSameTurnWithNextDispatchAttempt() {
+        AgentConversationDO conv = existingConversationWithSession();
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO failed = processingInboundTurn(77L);
+        failed.setStatus("FAILED");
+        failed.setContent("retry me");
+        failed.setDispatchAttempt(3);
+        AgentConversationTurnDO reloaded = processingInboundTurn(77L);
+        reloaded.setContent("retry me");
+        reloaded.setDispatchAttempt(4);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(failed, reloaded);
+        when(turnDao.findLatestInbound(1L, 77L)).thenReturn(failed);
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(null, reloaded);
+        when(turnDao.resetFailedInboundForRetry(1L, 77L, 55L)).thenReturn(1);
+        when(turnDao.updateStatusIfCurrent(1L, 55L, "QUEUED", "PROCESSING", null)).thenReturn(1);
+        when(executorSelector.select(3L, 9L)).thenReturn(9L);
+
+        svc.retryTurn(1L, 77L, 55L);
+        commitTransactionSynchronizations();
+
+        verify(turnDao).resetFailedInboundForRetry(1L, 77L, 55L);
+        verify(transport).send(eq(conv), eq(55L), eq("retry me"), anyString(), eq(4));
+    }
+
+    /** 重试耗尽（无 ACK 失败路径）：不给渠道补失败 OUT 行。 */
+    @ParameterizedTest @ValueSource(strings = {"WECOM", "DINGTALK"})
+    void staleAttemptExhaustionDoesNotEnqueueFailureReply(String channel) {
+        ImReplyDeliveryService queue = mock(ImReplyDeliveryService.class);
+        svc.setReplyDeliveryService(queue);
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel(channel);
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setDispatchAttempt(3);
+        stale.setAutoRedeliveryCount(2);
+        stale.setExternalMsgId("msg-55");
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        when(turnDao.updateInboundStatusIfProcessing(eq(1L), eq(77L), eq(55L),
+                eq("FAILED"), anyString())).thenReturn(1);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        verify(turnDao, never()).insert(any());
+        verify(sinkRegistry, never()).find(any());
+        verifyNoInteractions(queue);
+    }
+
+
+    @Test
+    void successfulDispatchDoesNotPublishConversationDispatchFailedEvent() {
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+        when(turnDao.findByExternalMsgId(1L, "msg-r")).thenReturn(null);
+        AgentConversationDO conv = existingConversationWithSession();
+        when(convDao.findByKey(1L, "DINGTALK", "conv-x", 3L)).thenReturn(conv);
+        when(executorSelector.select(eq(3L), eq(9L))).thenReturn(9L);
+        when(turnDao.insert(any())).thenAnswer(inv -> {
+            ((AgentConversationTurnDO) inv.getArgument(0)).setId(90L);
+            return 1;
+        });
+
+        svc.submitTurn(1L, 3L, "DINGTALK", "conv-x", "more", "msg-r");
+        commitTransactionSynchronizations();
+
+        verify(transport).send(any(), eq(90L), eq("more"), anyString(), any());
+        verifyNoInteractions(publisher);
+    }
+
+    /** 投递失败终态：发布 ConversationDispatchFailedEvent，携带 owner 与失败轮次提交人。 */
+    @Test
+    void dispatchFailurePublishesConversationDispatchFailedEvent() {
+        PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        svc.configureFailureTransactionManager(transactionManager);
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+        when(turnDao.findByExternalMsgId(1L, "msg-r")).thenReturn(null);
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setOwnerUserId(701L);
+        when(convDao.findByKey(1L, "DINGTALK", "conv-x", 3L)).thenReturn(conv);
+        when(executorSelector.select(eq(3L), eq(9L))).thenReturn(9L);
+        when(turnDao.insert(any())).thenAnswer(inv -> {
+            ((AgentConversationTurnDO) inv.getArgument(0)).setId(90L);
+            return 1;
+        });
+        when(turnDao.updateInboundStatusIfProcessing(eq(1L), eq(77L), eq(90L),
+                eq("FAILED"), anyString())).thenReturn(1);
+        AgentConversationTurnDO inbound = processingInboundTurn(77L);
+        inbound.setId(90L);
+        inbound.setExternalMsgId("msg-r");
+        inbound.setSubmittedUserId(702L);
+        when(turnDao.findByConversationTurn(1L, 77L, 90L)).thenReturn(inbound);
+        ConversationChannelSink sink = mock(ConversationChannelSink.class);
+        when(sinkRegistry.find("DINGTALK")).thenReturn(sink);
+        doThrow(new IllegalArgumentException("transport down"))
+                .when(transport).send(any(), eq(90L), anyString(), anyString(), any());
+
+        svc.submitTurn(1L, 3L, "DINGTALK", "conv-x", "more", "msg-r");
+        assertDoesNotThrow(this::commitTransactionSynchronizations);
+
+        ArgumentCaptor<Object> published = ArgumentCaptor.forClass(Object.class);
+        verify(publisher).publishEvent(published.capture());
+        var event = (AgentConversationService.ConversationDispatchFailedEvent) published.getValue();
+        assertEquals(1L, event.tenantId());
+        assertEquals(77L, event.conversationId());
+        assertEquals(701L, event.ownerUserId());
+        assertEquals(702L, event.submittedUserId());
+        assertTrue(event.error().contains("transport down"));
+    }
+
+    /** 排队超时失败：同样发布失败事件，收件人字段取会话 owner 与排队轮次提交人。 */
+    @Test
+    void queuedTurnBusyFailurePublishesConversationDispatchFailedEvent() {
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+        var conv = existingConversationWithSession();
+        conv.setChannel("WORKITEM_CLARIFICATION");
+        conv.setOwnerUserId(701L);
+        var queued = processingInboundTurn(77L);
+        queued.setStatus("QUEUED");
+        queued.setContent("waiting");
+        queued.setSubmittedUserId(702L);
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        svc.setAdmissionService(admission);
+        when(turnDao.listQueuedInboundAfter(0L, 100)).thenReturn(java.util.List.of(queued));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+        when(executorSelector.select(3L, 9L)).thenReturn(null);
+        when(admission.queueWaitExpired(55L)).thenReturn(true);
+        when(turnDao.updateStatusAndContextIfCurrent(eq(1L), eq(55L), eq("QUEUED"), eq("FAILED"),
+                contains("executor busy"), anyString())).thenReturn(1);
+
+        svc.recoverQueuedTurns();
+        commitTransactionSynchronizations();
+
+        ArgumentCaptor<Object> published = ArgumentCaptor.forClass(Object.class);
+        verify(publisher).publishEvent(published.capture());
+        var event = (AgentConversationService.ConversationDispatchFailedEvent) published.getValue();
+        assertEquals(77L, event.conversationId());
+        assertEquals(701L, event.ownerUserId());
+        assertEquals(702L, event.submittedUserId());
+        assertTrue(event.error().contains("executor busy"));
+    }
+
+    /** 执行器协议兼容失败：事务提交后才发布失败事件。 */
+    @Test
+    void compatibilityFailurePublishesConversationDispatchFailedEvent() {
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setOwnerUserId(701L);
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setSubmittedUserId(702L);
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        when(executorRouter.select(1L, 3L, 50L, 9L)).thenThrow(
+                new ExecutorProtocolCompatibilityException(
+                        ExecutorProtocolFeatures.AGENT_ENVIRONMENT_VARIABLES_V1));
+        when(turnDao.updateInboundStatusIfProcessing(eq(1L), eq(77L), eq(55L), eq("FAILED"),
+                contains(ExecutorProtocolFeatures.AGENT_ENVIRONMENT_VARIABLES_V1))).thenReturn(1);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        verify(publisher, never()).publishEvent(any());
+        commitTransactionSynchronizations();
+
+        ArgumentCaptor<Object> published = ArgumentCaptor.forClass(Object.class);
+        verify(publisher).publishEvent(published.capture());
+        var event = (AgentConversationService.ConversationDispatchFailedEvent) published.getValue();
+        assertEquals(77L, event.conversationId());
+        assertEquals(701L, event.ownerUserId());
+        assertEquals(702L, event.submittedUserId());
+        assertTrue(event.error().contains("compatibility failed"));
+    }
+
+    /** 重投次数耗尽：发布失败事件，error 带尝试次数。 */
+    @Test
+    void staleAttemptExhaustionPublishesConversationDispatchFailedEvent() {
+        var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+        svc.setEventPublisher(publisher);
+        Date cutoff = new Date(1_000L);
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setOwnerUserId(701L);
+        AgentConversationTurnDO stale = processingInboundTurn(77L);
+        stale.setDispatchAttempt(3);
+        stale.setAutoRedeliveryCount(2);
+        stale.setSubmittedUserId(702L);
+        when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
+                .thenReturn(java.util.List.of(stale));
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(stale);
+        when(turnDao.updateInboundStatusIfProcessing(eq(1L), eq(77L), eq(55L),
+                eq("FAILED"), anyString())).thenReturn(1);
+
+        svc.recoverStaleTurnsForExecutor(1L, 9L, java.util.Set.of(), true, cutoff, 100);
+        commitTransactionSynchronizations();
+
+        ArgumentCaptor<Object> published = ArgumentCaptor.forClass(Object.class);
+        verify(publisher).publishEvent(published.capture());
+        var event = (AgentConversationService.ConversationDispatchFailedEvent) published.getValue();
+        assertEquals(77L, event.conversationId());
+        assertEquals(701L, event.ownerUserId());
+        assertEquals(702L, event.submittedUserId());
+        assertTrue(event.error().contains("3 delivery attempts"));
     }
 
     /**
@@ -1800,6 +2975,94 @@ class AgentConversationServiceTest {
     }
 
     @Test
+    void groupReplyAnswersThePendingSingleQuestionWithoutStartingANewTurn() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        AgentConversationElicitationDO question = pendingQuestion(
+                "{\"type\":\"object\",\"properties\":{\"q0\":{\"type\":\"string\"}}}");
+        when(convDao.findByKey(1L, "WECOM", "conv-x", 3L))
+                .thenReturn(existingConversationWithSession());
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        when(elicitationService.listPending(1L, 77L)).thenReturn(java.util.List.of(question));
+
+        AgentConversationService.PendingQuestionReply reply = svc.tryAnswerPendingQuestion(
+                1L, 3L, "WECOM", "conv-x", "明天上线", "ext-1", "{}", false);
+
+        assertEquals(AgentConversationService.PendingQuestionOutcome.ANSWERED, reply.outcome());
+        verify(turnDao).insert(argThat(t -> "SUCCESS".equals(t.getStatus())
+                && "明天上线".equals(t.getContent()) && "ext-1".equals(t.getExternalMsgId())));
+        // 答案在事务提交后才投递。
+        verify(elicitationService, never()).reply(anyLong(), anyLong(), anyString(), anyString(),
+                anyString(), any());
+        commitTransactionSynchronizations();
+        verify(elicitationService).reply(1L, 77L, "q-1", "accept", "{\"q0\":\"明天上线\"}", null);
+    }
+
+    @Test
+    void ambiguousGroupReplyInterruptsThePendingQuestion() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        AgentConversationElicitationDO question = pendingQuestion(
+                "{\"type\":\"object\",\"properties\":{\"q0\":{\"type\":\"string\"},"
+                        + "\"q1\":{\"type\":\"string\"}}}");
+        when(convDao.findByKey(1L, "WECOM", "conv-x", 3L))
+                .thenReturn(existingConversationWithSession());
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        when(elicitationService.listPending(1L, 77L)).thenReturn(java.util.List.of(question));
+
+        AgentConversationService.PendingQuestionReply reply = svc.tryAnswerPendingQuestion(
+                1L, 3L, "WECOM", "conv-x", "先做别的", "ext-1", "{}", false);
+
+        assertEquals(AgentConversationService.PendingQuestionOutcome.INTERRUPT, reply.outcome());
+        assertEquals(Long.valueOf(55L), reply.turnId());
+        assertEquals("q-1", reply.requestId());
+        verify(turnDao, never()).insert(any());
+        verify(elicitationService, never()).reply(anyLong(), anyLong(), anyString(), anyString(),
+                anyString(), any());
+    }
+
+    @Test
+    void attachmentMessageNeverConsumesThePendingQuestion() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        AgentConversationElicitationDO question = pendingQuestion(
+                "{\"type\":\"object\",\"properties\":{\"q0\":{\"type\":\"string\"}}}");
+        when(convDao.findByKey(1L, "WECOM", "conv-x", 3L))
+                .thenReturn(existingConversationWithSession());
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        when(elicitationService.listPending(1L, 77L)).thenReturn(java.util.List.of(question));
+
+        AgentConversationService.PendingQuestionReply reply = svc.tryAnswerPendingQuestion(
+                1L, 3L, "WECOM", "conv-x", "明天上线", "ext-1", "{}", true);
+
+        assertEquals(AgentConversationService.PendingQuestionOutcome.INTERRUPT, reply.outcome());
+        verify(turnDao, never()).insert(any());
+    }
+
+    /** 工具等待窗口已过的平台提问卡不能再消费群文本，否则答案会被吞掉。 */
+    @Test
+    void timedOutToolQuestionLetsGroupReplyStartANewTurn() {
+        ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
+        svc.setConversationElicitationService(elicitationService);
+        AgentConversationElicitationDO question = pendingQuestion(
+                "{\"type\":\"object\",\"properties\":{\"q0\":{\"type\":\"string\"}}}");
+        question.setRequestId("mcpq-timed-out");
+        when(convDao.findByKey(1L, "WECOM", "conv-x", 3L))
+                .thenReturn(existingConversationWithSession());
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        when(elicitationService.listPending(1L, 77L)).thenReturn(java.util.List.of(question));
+        when(elicitationService.isAnswerWindowOpen(question)).thenReturn(false);
+
+        AgentConversationService.PendingQuestionReply reply = svc.tryAnswerPendingQuestion(
+                1L, 3L, "WECOM", "conv-x", "明天上线", "ext-1", "{}", false);
+
+        assertEquals(AgentConversationService.PendingQuestionOutcome.NONE, reply.outcome());
+        verify(turnDao, never()).insert(any());
+        verify(elicitationService, never()).reply(anyLong(), anyLong(), anyString(), anyString(),
+                anyString(), any());
+    }
+
+    @Test
     void recoverStaleTurnCancelsPendingCardsWhenDeliveryAttemptsAreExhausted() {
         ConversationElicitationService elicitationService = mock(ConversationElicitationService.class);
         svc.setConversationElicitationService(elicitationService);
@@ -1809,6 +3072,7 @@ class AgentConversationServiceTest {
         AgentConversationDO conv = existingConversationWithSession();
         AgentConversationTurnDO stale = processingInboundTurn(77L);
         stale.setDispatchAttempt(3);
+        stale.setAutoRedeliveryCount(2);
         when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
                 .thenReturn(java.util.List.of(stale));
         when(convDao.findById(1L, 77L)).thenReturn(conv);
@@ -1835,6 +3099,7 @@ class AgentConversationServiceTest {
         AgentConversationDO conv = existingConversationWithSession();
         AgentConversationTurnDO stale = processingInboundTurn(77L);
         stale.setDispatchAttempt(3);
+        stale.setAutoRedeliveryCount(2);
         when(turnDao.listStaleProcessingInboundByExecutor(1L, 9L, cutoff, 100))
                 .thenReturn(java.util.List.of(stale));
         when(convDao.findById(1L, 77L)).thenReturn(conv);
@@ -2062,6 +3327,39 @@ class AgentConversationServiceTest {
                 && "响应已终止".equals(t.getContent())));
         verify(transport, never()).sendCancel(any(), anyLong());
     }
+
+    /** 主动取消终态：OUT 取消行落库但不进投递队列，也不走 sink。 */
+    @ParameterizedTest @ValueSource(strings = {"WECOM", "DINGTALK"})
+    void queuedTurnCancelEnqueuesNoChannelDelivery(String channel) {
+        ImReplyDeliveryService queue = mock(ImReplyDeliveryService.class);
+        AgentConversationService cancelSvc = serviceWithPresence(mock(ConversationRuntimePresence.class));
+        cancelSvc.setReplyDeliveryService(queue);
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel(channel);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentConversationTurnDO queued = processingInboundTurn(77L);
+        queued.setStatus("QUEUED");
+        queued.setExternalMsgId("msg-55");
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(queued);
+        when(turnDao.updateStatusIfCurrent(1L, 55L, "QUEUED", "CANCELED", null)).thenReturn(1);
+        ConversationChannelSink sink = mock(ConversationChannelSink.class);
+        when(sinkRegistry.find(channel)).thenReturn(sink);
+        when(turnDao.insert(any())).thenAnswer(inv -> {
+            ((AgentConversationTurnDO) inv.getArgument(0)).setId(88L);
+            return 1;
+        });
+
+        cancelSvc.requestTurnCancel(1L, 77L, 55L);
+        commitTransactionSynchronizations();
+
+        verify(turnDao).insert(argThat(t -> "OUT".equals(t.getDirection())
+                && "CANCELED".equals(t.getStatus())
+                && "响应已终止".equals(t.getContent())
+                && t.getDeliveryStatus() == null));
+        verify(sinkRegistry, never()).find(any());
+        verifyNoInteractions(queue);
+    }
+
 
     @Test
     void acknowledgeCanceledTurnPersistsPartialOutputAndPublishesCanceledEvent() {
@@ -2780,6 +4078,17 @@ class AgentConversationServiceTest {
         return turn;
     }
 
+    private AgentConversationElicitationDO pendingQuestion(String schemaJson) {
+        AgentConversationElicitationDO question = new AgentConversationElicitationDO();
+        question.setTenantId(1L);
+        question.setConversationId(77L);
+        question.setTurnId(55L);
+        question.setRequestId("q-1");
+        question.setStatus("PENDING");
+        question.setSchemaJson(schemaJson);
+        return question;
+    }
+
     private boolean isLogicalConversationLock(String lockName) {
         return lockName != null
                 && lockName.startsWith("agent-conv-key:")
@@ -2858,6 +4167,7 @@ class AgentConversationServiceTest {
         AgentConversationTurnDO in = processingInboundTurn(77L);
         in.setExternalMsgId("owned-msg");
         in.setDispatchAttempt(3);
+        in.setAutoRedeliveryCount(2);
         when(convDao.findById(1L, 77L)).thenReturn(conv);
         when(convDao.findByKey(1L, "PLATFORM_ASSISTANT", "conv-x", 3L)).thenReturn(conv);
         when(ownedDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(in);
@@ -2892,6 +4202,7 @@ class AgentConversationServiceTest {
                     .thenReturn(java.util.List.of(in));
             if ("compatibility".equals(branch)) {
                 in.setDispatchAttempt(1);
+                in.setAutoRedeliveryCount(0);
                 var failure = new ExecutorProtocolCompatibilityException(
                         ExecutorProtocolFeatures.AGENT_ENVIRONMENT_VARIABLES_V1);
                 detail = failure.getMessage();
@@ -3064,6 +4375,69 @@ class AgentConversationServiceTest {
                 .getJSONObject("conversationDisplay").getJSONObject("content").getString("code"));
         verify(turnDao).updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null);
         target.handleCancelAckTimeout(conv, 55L); verify(turnDao, times(1)).insert(any());
+    }
+
+    @Test
+    void cancelAckTimeoutFlushesPendingTurnEventsBeforeFinalizing() {
+        ConversationRuntimePresence presence = mock(ConversationRuntimePresence.class);
+        when(presence.isExecutorOnline(9L)).thenReturn(true);
+        when(presence.supportsProtocolFeature(eq(9L), anyString())).thenReturn(true);
+        AgentConversationService target = serviceWithPresence(presence);
+        target.setCancelAckTimeoutSeconds(3600);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(true);
+        target.setConversationTurnEventIngestQueue(queue);
+        AgentConversationDO conv = existingConversationWithSession();
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        target.requestTurnCancel(1L, 77L, 55L);
+        commitTransactionSynchronizations();
+        target.handleCancelAckTimeout(conv, 55L);
+        // 顺序本身即需求：flush 必须先于轮次终结，否则批次会随轮次终结被丢弃。
+        InOrder order = inOrder(queue, turnDao);
+        order.verify(queue).flushAndWait(1L, 55L);
+        order.verify(turnDao).updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null);
+    }
+
+    @Test
+    void cancelAckTimeoutDefersFinalizationWhenFlushFails() {
+        ConversationRuntimePresence presence = mock(ConversationRuntimePresence.class);
+        when(presence.isExecutorOnline(9L)).thenReturn(true);
+        when(presence.supportsProtocolFeature(eq(9L), anyString())).thenReturn(true);
+        AgentConversationService target = serviceWithPresence(presence);
+        target.setCancelAckTimeoutSeconds(3600);
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(false);
+        target.setConversationTurnEventIngestQueue(queue);
+        AgentConversationDO conv = existingConversationWithSession();
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(processingInboundTurn(77L));
+        target.requestTurnCancel(1L, 77L, 55L);
+        commitTransactionSynchronizations();
+        target.handleCancelAckTimeout(conv, 55L);
+        // 未确认落库时不得终结：轮次保持 PROCESSING，等待执行器重投与后续扫描重试。
+        verify(turnDao, never()).updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null);
+    }
+
+    @Test
+    void questionExpiryTimeoutFlushesPendingTurnEventsBeforeLockingTurn() {
+        AgentConversationService target = serviceWithPresence(mock(ConversationRuntimePresence.class));
+        ConversationTurnEventIngestQueue queue = mock(ConversationTurnEventIngestQueue.class);
+        when(queue.flushAndWait(1L, 55L)).thenReturn(true);
+        target.setConversationTurnEventIngestQueue(queue);
+        AgentConversationDO conv = existingConversationWithSession();
+        AgentConversationTurnDO turn = processingInboundTurn(77L);
+        turn.setDispatchAttempt(2);
+        turn.setSourceContext("{\"questionExpiryStop\":{\"attempt\":2,\"executorId\":9,\"requestedAt\":1}}");
+        when(turnDao.findByConversationTurnForUpdate(1L, 77L, 55L)).thenReturn(turn);
+        when(turnDao.updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null)).thenReturn(1);
+        target.handleQuestionExpiryTimeout(conv, 55L, 2);
+        // flush 必须先于取锁读行：若移回 finalizeTurnCancelLocked，持锁事务内同步 drain 会自锁。
+        InOrder order = inOrder(queue, turnDao);
+        order.verify(queue).flushAndWait(1L, 55L);
+        order.verify(turnDao).findByConversationTurnForUpdate(1L, 77L, 55L);
+        order.verify(turnDao).updateInboundStatusIfProcessing(1L, 77L, 55L, "CANCELED", null);
     }
 
     @Test

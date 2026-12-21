@@ -31,6 +31,7 @@ import { NoticeTip } from '@/shared/ui/NoticeTip';
 import { ResizeHandle } from '@/shared/ui/ResizeHandle';
 import { DeliveryStartRecords, useRecoveryState } from './RecoveryControls';
 import type { RestartRound } from './RecoveryControls';
+import { useIsMobile } from '@/shared/ui/useIsMobile';
 
 const { Text } = Typography;
 
@@ -51,6 +52,8 @@ interface DeliveryProgressProps {
   renderRecovery?: (dispatchId: number) => ReactNode;
   steps?: DeliveryStep[];
   progress?: DeliveryProgressModel | null;
+  progressError?: boolean;
+  onRetryProgress?: () => void;
   artifacts?: Artifact[];
   artifactsLoading?: boolean;
   loading?: boolean;
@@ -685,6 +688,18 @@ function AuthoritativeExecutionProcessGraph({ processGraph, entries, onOpenTrace
     <span>{runtimeEdgeLabel(selected.edge, selected.source.status)}</span>
     <span>{t('delivery.lineage', { sourceName: graphAgentName(selected.source), targetName: graphAgentName(selected.target), source: selected.edge.sourceDispatchId ?? '-', target: selected.edge.targetDispatchId ?? '-' })}</span>
   </Space>);
+  const beginDrag = (event: { button: number; clientX: number; clientY: number }) => {
+    if (event.button !== 0) return;
+    const start = point(event.clientX, event.clientY);
+    dragState.current = { startX: start.x, startY: start.y, panX: pan.x, panY: pan.y };
+  };
+  const moveDrag = (event: { clientX: number; clientY: number }) => {
+    const drag = dragState.current;
+    if (!drag) return;
+    const next = point(event.clientX, event.clientY);
+    setPan({ x: drag.panX + next.x - drag.startX, y: drag.panY + next.y - drag.startY });
+  };
+  const endDrag = () => { dragState.current = null; };
   return <div data-testid={fullscreen ? 'execution-graph-fullscreen' : undefined} className={fullscreen ? 'execution-graph-fullscreen' : undefined}>
     <section data-testid="delivery-graph-card" className="execution-graph-section">
       <div className="execution-graph-heading"><Text strong>{t('delivery.graph')}</Text><span className="execution-graph-sub">{t('delivery.graphTransitions', { count: edges.length })}</span></div>
@@ -696,11 +711,12 @@ function AuthoritativeExecutionProcessGraph({ processGraph, entries, onOpenTrace
           <Tooltip title={fullscreen ? t('delivery.exitFullscreen') : t('delivery.fullscreen')}><Button size="small" aria-label={fullscreen ? t('delivery.exitFullscreen') : t('delivery.fullscreen')} icon={fullscreen ? <CompressOutlined aria-hidden="true" /> : <AwStrokeIcon name="fullscreen" />} onClick={() => setFullscreen(value => !value)} /></Tooltip>
           <Tooltip title={t('delivery.fitWidth')}><Button size="small" className="execution-graph-fit" aria-label={t('delivery.fitWidth')} onClick={() => fit(true)}>{t('delivery.fitWidth')}</Button></Tooltip>
         </div>
-        <div ref={viewport} data-testid="execution-graph-viewport" data-zoom={zoom.toFixed(2)} data-pan={`${Math.round(pan.x)},${Math.round(pan.y)}`} className="execution-graph-viewport"
+        <div ref={viewport} data-testid="execution-graph-viewport" data-zoom={zoom.toFixed(2)} data-pan={`${Math.round(pan.x)},${Math.round(pan.y)}`} className="execution-graph-viewport" style={{ touchAction: 'none' }}
           onWheel={event => { event.preventDefault(); zoomBy(event.deltaY > 0 ? -0.08 : 0.08); }}
-          onMouseDown={event => { if (event.button !== 0) return; const start = point(event.clientX, event.clientY); dragState.current = { startX: start.x, startY: start.y, panX: pan.x, panY: pan.y }; }}
-          onMouseMove={event => { const drag = dragState.current; if (!drag) return; const next = point(event.clientX, event.clientY); setPan({ x: drag.panX + next.x - drag.startX, y: drag.panY + next.y - drag.startY }); }}
-          onMouseUp={() => { dragState.current = null; }} onMouseLeave={() => { dragState.current = null; }}>
+          onPointerDown={beginDrag} onMouseDown={beginDrag}
+          onPointerMove={moveDrag} onMouseMove={moveDrag}
+          onPointerUp={endDrag} onMouseUp={endDrag} onPointerCancel={endDrag}
+          onPointerLeave={endDrag} onMouseLeave={endDrag}>
           <svg ref={svg} width="100%" height="100%" viewBox={`0 0 ${size.width} ${size.height}`} role="img" aria-label={t('delivery.graphAria')}>
             <g ref={content} transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
               {lanes.map((lane, index) => <g key={lane} data-testid="execution-graph-lane">
@@ -1380,7 +1396,8 @@ function DeliveryWorkbench({ agents, progress, artifacts, artifactsLoading, onEx
   const [pinnedDispatch, setPinnedDispatch] = useState<number | null>(null);
   const [pinnedAgent, setPinnedAgent] = useState<number | null>(null);
   const [selectedStepId, setSelectedStepId] = useState<number | null>(null);
-  const [railVisible, setRailVisible] = useState(() => window.innerWidth >= 760);
+  const isMobile = useIsMobile();
+  const [railVisible, setRailVisible] = useState(() => !isMobile);
   const [railWidth, setRailWidth] = useState(RAIL_DEFAULT_WIDTH);
   const [groupBy, setGroupBy] = useState<'agent' | 'time'>('agent');
   const [showAllExecutions, setShowAllExecutions] = useState(false);
@@ -1659,7 +1676,7 @@ export function DeliveryProgress(props: DeliveryProgressProps) {
   </RestartRoundScope>;
 }
 
-function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, artifacts = [], artifactsLoading, loading, terminalStatus, onContinue, onPause, onExecutionAction, pendingExecutionAction, renderRecovery, renderControlTimeline, restarts = [] }: DeliveryProgressProps & { restarts?: RestartRound[] }) {
+function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, progressError, onRetryProgress, artifacts = [], artifactsLoading, loading, terminalStatus, onContinue, onPause, onExecutionAction, pendingExecutionAction, renderRecovery, renderControlTimeline, restarts = [] }: DeliveryProgressProps & { restarts?: RestartRound[] }) {
   const { t } = useTranslation('workitem');
   const [workbenchEntry, setWorkbenchEntry] = useState<WorkbenchEntryRequest | null>(null);
   const openWorkbench = (tab: string, pinnedAgent?: number | null, pinnedDispatch?: number | null, pinnedStepId?: number | null) => {
@@ -1741,6 +1758,7 @@ function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, a
   }
 
   const displaySteps = agents.length > 0 ? [] : convergeStepsForTerminalStatus(progress?.steps ?? steps, terminalStatus);
+  const showLoadError = Boolean(progressError && !progress);
   const stepActionAttempt = agents.length === 0
     ? displaySteps.flatMap(step => step.attempts ?? []).find(attempt => attempt.canContinue || attempt.canPause) ?? null
     : null;
@@ -1757,7 +1775,7 @@ function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, a
     </div>
   );
 
-  if (agents.length > 0) {
+  if (agents.length > 0 && !showLoadError) {
     return (
       <Space direction="vertical" style={{ width: '100%' }} size={12}>
         {showWorkflowPlan && progress?.workflowPlan && <WorkflowPlanSummary plan={progress.workflowPlan} />}
@@ -1781,17 +1799,24 @@ function DeliveryProgressView({ showWorkflowPlan = true, steps = [], progress, a
       {showWorkflowPlan && progress?.workflowPlan && <WorkflowPlanSummary plan={progress.workflowPlan} />}
       {progress?.closed && <NoticeTip kind="warning" title={t('recovery.deliveryClosed')} detail={t('recovery.closeHint')} />}
       <Card size="small" title={cardTitle} data-testid="delivery-progress-card" styles={{ body: { padding: '6px 8px' } }}>
-        {stepActionAttempt && (
-          <div style={{ marginBottom: 6 }}>
-            <ExecutionActionBar
-              attempt={stepActionAttempt}
-              pending={pendingExecutionAction}
-              onAction={(action) => handleExecutionAction(stepActionAttempt, action)}
-            />
-          </div>
+        {showLoadError ? (
+          <Alert type="warning" showIcon message={t('delivery.loadFailed')}
+            action={<Button size="small" onClick={onRetryProgress}>{t('delivery.retryLoad')}</Button>} />
+        ) : (
+          <>
+            {stepActionAttempt && (
+              <div style={{ marginBottom: 6 }}>
+                <ExecutionActionBar
+                  attempt={stepActionAttempt}
+                  pending={pendingExecutionAction}
+                  onAction={(action) => handleExecutionAction(stepActionAttempt, action)}
+                />
+              </div>
+            )}
+            {displaySteps.length === 0 ? <EmptyState description={t('delivery.empty')} /> : <StepList steps={displaySteps} renderControlTimeline={renderControlTimeline} />}
+            <DeliveryStartRecords rounds={unattributedRounds} variant="unattributed" />
+          </>
         )}
-        {displaySteps.length === 0 ? <EmptyState description={t('delivery.empty')} /> : <StepList steps={displaySteps} renderControlTimeline={renderControlTimeline} />}
-        <DeliveryStartRecords rounds={unattributedRounds} variant="unattributed" />
       </Card>
     </Space>
   );

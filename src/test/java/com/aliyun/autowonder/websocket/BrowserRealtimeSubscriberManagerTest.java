@@ -8,13 +8,20 @@ import com.aliyun.autowonder.auth.session.SessionService;
 import com.aliyun.autowonder.email.EmailVerificationPolicyService;
 import com.aliyun.autowonder.user.UserDO;
 import com.aliyun.autowonder.user.UserDao;
-
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import javax.websocket.CloseReason;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.SocketTimeoutException;
@@ -229,6 +236,80 @@ class BrowserRealtimeSubscriberManagerTest {
         assertEquals(List.of("direct"), frames);
         completions.get(0).onResult(new SendResult());
         assertEquals(List.of("direct", "subscribed"), frames);
+    }
+
+    @Test
+    void queueOverflowWarningKeepsLegacySignatureAndAddsQueueFields() throws Exception {
+        Session slow = subscriber("7c48", new ArrayList<>(), new ArrayList<>());
+        Session healthy = subscriber("healthy", new ArrayList<>(), new ArrayList<>());
+        manager.removeSubscription(healthy, "conversation:10");
+        manager.addSubscription(healthy, "conversation:20");
+        manager.recordPrincipal(slow, 100L, 42L);
+        String payload = "x".repeat(1000);
+        List<LogEvent> events = captureWarn(() -> {
+            for (int i = 0; i < 65; i++) {
+                manager.deliverToChannel("conversation:10", payload);
+            }
+        });
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "browser realtime disconnected sessionId=7c48 reason=send queue full "
+                                + "queuedFrames=64 queuedBytes=64000 frameBytes=1000 channel=conversation:10")));
+        assertFalse(manager.getChannelSubscribers("conversation:10").contains(slow));
+        assertNull(manager.getPrincipal(slow));
+        verify(slow, timeout(2000)).setMaxIdleTimeout(1L);
+        verify(slow, timeout(2000)).close(argThat(reason ->
+                reason.getCloseCode().getCode() == 1013 && "send queue full".equals(reason.getReasonPhrase())));
+        assertTrue(manager.getChannelSubscribers("conversation:20").contains(healthy));
+        verify(healthy, never()).setMaxIdleTimeout(anyLong());
+        verify(healthy, never()).close(any(CloseReason.class));
+    }
+
+    @Test
+    void oversizedSingleFrameWarningRecordsZeroQueuedAndSentinelFrameBytes() throws Exception {
+        Session slow = subscriber("7c48", new ArrayList<>(), new ArrayList<>());
+        String payload = "a".repeat(512 * 1024 + 1);
+        List<LogEvent> events = captureWarn(() -> manager.deliverToChannel("conversation:10", payload));
+
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains(
+                        "browser realtime disconnected sessionId=7c48 reason=send queue full "
+                                + "queuedFrames=0 queuedBytes=0 frameBytes=524289 channel=conversation:10")));
+        assertFalse(manager.getChannelSubscribers("conversation:10").contains(slow));
+        verify(slow, timeout(2000)).setMaxIdleTimeout(1L);
+        verify(slow, timeout(2000)).close(argThat(reason ->
+                reason.getCloseCode().getCode() == 1013 && "TRY_AGAIN_LATER".equals(reason.getCloseCode().toString())));
+    }
+
+    private static List<LogEvent> captureWarn(Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(BrowserRealtimeSubscriberManager.class);
+        Level previous = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.WARN);
+        try {
+            action.run();
+            return new ArrayList<>(appender.events);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("browser-realtime-manager-test", null, PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
     }
 
     @Test

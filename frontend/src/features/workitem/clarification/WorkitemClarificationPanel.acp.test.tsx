@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { useEffect, useRef } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { message } from 'antd';
 import { typeComposer } from './composerTestUtils';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
@@ -168,6 +169,11 @@ function emit(eventSeq: number, eventType: string, payload: unknown, turnId = 3)
   });
 }
 
+// 可编辑面板的默认夹具：真实登录态下工作空间有写权限；只读用例在用例内覆盖。
+beforeEach(() => {
+  useAuthStore.setState({ accessLevel: 'READ_WRITE', readOnlyDomains: [] });
+});
+
 describe('WorkitemClarificationPanel ACP 交互接线', () => {
   beforeEach(() => {
     detailCalls = 0;
@@ -306,6 +312,39 @@ describe('WorkitemClarificationPanel ACP 交互接线', () => {
     await waitFor(() => expect(detailCalls).toBeGreaterThan(callsBeforeReply));
   });
 
+  // 线上重复提交：提交成功但卡片要等 resolved 回声才撤下，期间按钮若恢复可点，
+  // 用户会以为没提交成功再点一次，产生第二个相同 POST。
+  it('提交成功后立即撤下卡片，不再等 resolved 回声', async () => {
+    let replyCalls = 0;
+    await renderPanel({
+      acpInteractionSupported: true,
+      processingStatus: 'PROCESSING',
+      processingTurnId: 3,
+      pendingElicitations: [{
+        requestId: 'req-1', turnId: 3, mode: 'form', message: '选一个',
+        requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '',
+      }],
+      turns: [{ id: 3, direction: 'INBOUND', content: '请给方案', status: 'PROCESSING' }],
+    });
+    server.use(
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply',
+        () => {
+          replyCalls += 1;
+          return ok(null);
+        },
+      ),
+    );
+
+    await screen.findByTestId('elicitation-wizard-req-1');
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-req-1'));
+
+    await waitFor(() => expect(replyCalls).toBe(1));
+    // 详情接口仍返回旧的 pending 数据（回声未到），但服务端已结算，卡片必须立即撤下
+    await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-req-1')).toBeNull());
+  });
+
   // F14：跳过 = decline，Qoder 收到后 end_turn 正常收尾。
   it('declines the card when the user skips it', async () => {
     let replyBody: unknown = null;
@@ -332,6 +371,65 @@ describe('WorkitemClarificationPanel ACP 交互接线', () => {
     fireEvent.click(await screen.findByTestId('elicitation-skip-req-1'));
 
     await waitFor(() => expect(replyBody).toEqual({ action: 'decline', content: null }));
+  });
+
+  // 验收 6：跳过只结算答题卡；卡片关闭后输入行恢复，Agent 仍处理时可继续发送并排队。
+  // 详情回声可能仍带旧 pending 卡片，已结算的 requestId 不得重新出卡。
+  it('跳过后输入行恢复，处理中可发送排队消息且不重复出卡', async () => {
+    const card = {
+      requestId: 'req-1', turnId: 3, mode: 'form', message: '选一个',
+      requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '',
+    };
+    const processingTurns = [{ id: 3, direction: 'INBOUND', content: '请给方案', status: 'PROCESSING' }];
+    let submitted: { content?: string } | null = null;
+    await renderPanel({
+      acpInteractionSupported: true,
+      processingStatus: 'PROCESSING',
+      processingTurnId: 3,
+      pendingElicitations: [card],
+      turns: processingTurns,
+    });
+    server.use(
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply',
+        () => ok(null),
+      ),
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+        async ({ request }) => {
+          submitted = await request.json() as { content?: string } | null;
+          return ok(null);
+        },
+      ),
+      http.get(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId',
+        () => ok(payloadOf({
+          acpInteractionSupported: true,
+          processingStatus: 'PROCESSING',
+          processingTurnId: 3,
+          // 回声延迟：详情仍带回旧 pending 卡片，但本端已结算，不能再出卡。
+          pendingElicitations: [card],
+          turns: [
+            ...processingTurns,
+            { id: 8, direction: 'IN', content: '跳过后继续', status: 'QUEUED' },
+          ],
+        })),
+      ),
+    );
+
+    fireEvent.click(await screen.findByTestId('elicitation-skip-req-1'));
+
+    // 卡片关闭后输入行恢复，处理中仍可发送。
+    await screen.findByPlaceholderText('输入消息...');
+    await typeComposer('跳过后继续');
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+
+    await waitFor(() => expect(submitted).toMatchObject({ content: '跳过后继续' }));
+    await waitFor(() => expect(screen.getByTestId('clarification-queued-count'))
+      .toHaveTextContent('1 条排队中'));
+    expect(screen.getByText('排队中')).toBeInTheDocument();
+    expect(screen.queryByTestId('elicitation-wizard-req-1')).toBeNull();
+    expect(screen.queryByTestId('elicitation-skip-req-1')).toBeNull();
   });
 
   it('reports a transient reply failure and leaves the card answerable', async () => {
@@ -390,6 +488,38 @@ describe('WorkitemClarificationPanel ACP 交互接线', () => {
     expect(screen.getByTestId('elicitation-wizard-req-1')).toBeInTheDocument();
   });
 
+  // 业务失败（如回答权限被拒）必须原样展示后端文案，不能被通用文案吞掉。
+  it('shows the backend message for a business reply failure', async () => {
+    await renderPanel({
+      acpInteractionSupported: true,
+      processingStatus: 'PROCESSING',
+      processingTurnId: 3,
+      pendingElicitations: [{
+        requestId: 'req-1', turnId: 3, mode: 'form', message: '选一个',
+        requestedSchema: SELECT_SCHEMA, status: 'PENDING', gmtCreate: '',
+      }],
+      turns: [{ id: 3, direction: 'INBOUND', content: '请给方案', status: 'PROCESSING' }],
+    });
+    server.use(
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply',
+        () => HttpResponse.json(
+          {
+            success: false, code: '10403',
+            message: '只有原消息发送者或当前工单负责人可以回答这个问题。',
+            traceId: null, data: null,
+          },
+          { status: 403 },
+        ),
+      ),
+    );
+
+    fireEvent.click(await screen.findByTestId('elicitation-skip-req-1'));
+
+    expect(await screen.findByText('只有原消息发送者或当前工单负责人可以回答这个问题。')).toBeInTheDocument();
+    expect(screen.getByTestId('elicitation-skip-req-1')).toBeEnabled();
+  });
+
   // 线上 bug：轮次取消把卡片结算成 CANCELED，但该 resolved 事件不落库，前端时间线仍当作 pending，
   // 提交/跳过都吃 409「already settled」，卡片关不掉、对话卡死。修复：CONFLICT 即撤下卡片。
   it('对已结算（409 CONFLICT）的问题：撤下卡片并提示已失效，解除卡死', async () => {
@@ -421,6 +551,7 @@ describe('WorkitemClarificationPanel ACP 交互接线', () => {
     expect(await screen.findByPlaceholderText('输入消息...')).toBeInTheDocument();
   });
 
+  // 复现线上真实路径：卡片来自流式时间线节点（非 restored），且走提交（accept）路径吃 409。
   // 复现线上真实路径：卡片来自流式时间线节点（非 restored），且走提交（accept）路径吃 409。
   it('流式卡片提交 409 后撤下，继续回答按实际发送内容清理答案', async () => {
     useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Test', description: '' }, 'ADMIN');
@@ -498,6 +629,46 @@ describe('WorkitemClarificationPanel ACP 交互接线', () => {
     fireEvent.click(continueButton);
     await waitFor(() => expect(input.value).toContain('继续回答此前的问题'));
     expect(input.value).not.toContain('此前填写但未提交的回答：');
+  });
+
+  it('流式时间线里的 pending 卡片提交 409 后改发文本并撤下卡片', async () => {
+    let sends = 0;
+    await renderPanel({
+      acpInteractionSupported: true,
+      processingStatus: 'PROCESSING',
+      processingTurnId: 3,
+      turns: [{ id: 3, direction: 'INBOUND', content: '请给方案', status: 'PROCESSING' }],
+    });
+    await screen.findByText('请给方案');
+    emit(1, 'acp_elicitation', {
+      type: 'acp_elicitation',
+      data: { requestId: 'req-s', mode: 'form', message: '选一个', requestedSchema: JSON.parse(SELECT_SCHEMA) },
+    });
+    await screen.findByTestId('elicitation-wizard-req-s');
+    server.use(
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply',
+        () => HttpResponse.json(
+          { success: false, code: '10409', message: 'elicitation turn is no longer processing', traceId: null, data: null },
+          { status: 409 },
+        ),
+      ),
+      http.post(
+        '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+        () => { sends++; return ok(null); },
+      ),
+    );
+
+    // 上一个用例的 antd 全局提示不随组件卸载消失，先清掉再断言本次没有新的失效提示。
+    message.destroy();
+    await waitFor(() => expect(screen.queryByText('该问题已失效，已为你关闭')).not.toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-req-s'));
+
+    // 结构化提交已被拒：同一份选择改走普通消息，不再显示「该问题已失效」。
+    await waitFor(() => expect(sends).toBe(1));
+    expect(screen.queryByText('该问题已失效，已为你关闭')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-req-s')).toBeNull());
   });
 
   it('falls back to a JSON textarea when the restored schema is not valid JSON', async () => {
@@ -1033,13 +1204,13 @@ describe('WorkitemClarificationPanel 卡片异常结束与输入恢复（工单 
     emit(2, 'text', { type: 'text', content: '既然问题卡片被取消，我用文字汇总' });
     emit(3, 'status', { type: 'status', status: 'completed' });
 
-    // 卡片撤下、回复指示隐藏；正常同步静默进行，详情未结算时仍禁用输入。
+    // 卡片撤下、回复指示隐藏；正常同步静默进行，详情未结算时输入仍可继续追加。
     await waitFor(() =>
       expect(screen.queryByTestId('elicitation-wizard-req-canceled')).toBeNull());
     await waitFor(() =>
       expect(screen.queryByTestId('clarification-replying-indicator')).toBeNull());
     expect(screen.queryByTestId('clarification-settling-notice')).toBeNull();
-    expect(screen.getByPlaceholderText('输入消息...')).toBeDisabled();
+    expect(screen.getByPlaceholderText('输入消息...')).toBeEnabled();
 
     // 后端结算：提示消失、输入可用（无需退出澄清再进入）
     mockPanel({
@@ -1179,10 +1350,16 @@ describe('durable clarification history', () => {
     await renderPanel(conv);
     for (const card of cards) expect(await screen.findAllByText(JSON.parse(card.answerJson).q0)).toHaveLength(1);
   });
-  it('links uncertain delivery to its preserved answer and restores expired context only into the draft', async () => {
-    let sends = 0; let replies = 0;
-    server.use(http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/turns', () => { sends++; return ok(null); }),
-      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply', () => { replies++; return ok(null); }));
+  it('links uncertain delivery to its preserved answer and opens the expired question in the composer editor', async () => {
+    let sends = 0; let replies = 0; let sentContent = '';
+    server.use(
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/turns', async ({ request }) => {
+        sends++;
+        sentContent = (await request.json() as { content: string }).content;
+        return ok(null);
+      }),
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply', () => { replies++; return ok(null); }),
+    );
     const uncertain = { ...rows(1, 3)[0], deliveryStatus: 'UNKNOWN' };
     const expired = { ...rows(1, 5)[0], status: 'EXPIRED', deliveryStatus: null, answerJson: null };
     await renderPanel({ acpInteractionSupported: true, questionHistory: [uncertain, expired],
@@ -1195,16 +1372,67 @@ describe('durable clarification history', () => {
     expect(history).toHaveTextContent('回答的处理状态无法确认，已保留答案，请查看本轮结果');
     await typeComposer('Keep my draft');
     fireEvent.click(screen.getByRole('button', { name: '继续回答' }));
-    fireEvent.click(screen.getByRole('button', { name: '继续回答' }));
-    const input = screen.getByPlaceholderText('输入消息...') as HTMLTextAreaElement;
-    expect(input.value).toContain('Keep my draft');
-    expect(input.value).toContain('Original request for fresh session');
-    expect(input.value).toContain('Question 5/0');
-    expect(input.value).toContain('首选技术栈');
-    expect(input.value.match(/Original request for fresh session/g)).toHaveLength(1);
+    // 「继续回答」不再往草稿里拼上下文：在输入框位置打开可编辑卡片，历史卡片保留 EXPIRED 标记。
+    expect(screen.queryByPlaceholderText('输入消息...')).toBeNull();
+    expect(screen.getByTestId('elicitation-wizard-q-5-0')).toBeInTheDocument();
+    expect(screen.getByTestId('question-history-5-q-5-0')).toHaveTextContent('因长时间未回答而结束');
     expect(sends).toBe(0); expect(replies).toBe(0);
-    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-q-5-0'));
     await waitFor(() => expect(sends).toBe(1));
+    expect(sentContent).toBe('Q1 首选技术栈：Next.js 全栈');
+    expect(replies).toBe(0);
+    expect((screen.getByPlaceholderText('输入消息...') as HTMLTextAreaElement).value).toBe('Keep my draft');
+  });
+  it('opens a system-canceled question in the composer editor and replies as text', async () => {
+    let sends = 0; let replies = 0; let sentContent = '';
+    server.use(
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/turns', async ({ request }) => {
+        sends++;
+        sentContent = (await request.json() as { content: string }).content;
+        return ok(null);
+      }),
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply', () => { replies++; return ok(null); }),
+    );
+    const canceled = { ...rows(1, 7)[0], status: 'CANCELED', deliveryStatus: null, answerJson: null };
+    await renderPanel({ acpInteractionSupported: true, questionHistory: [canceled],
+      turns: [{ id: 7, direction: 'IN', content: 'Original request', status: 'SUCCESS' }] });
+    const history = await screen.findByTestId('question-history-7-q-7-0');
+    expect(history).toHaveTextContent('已取消');
+
+    fireEvent.click(await screen.findByRole('button', { name: '继续回答' }));
+    expect(screen.getByTestId('elicitation-wizard-q-7-0')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-q-7-0'));
+    await waitFor(() => expect(sends).toBe(1));
+    expect(sentContent).toBe('Q1 首选技术栈：Next.js 全栈');
+    expect(replies).toBe(0);
+  });
+  it('opens a user-declined question in the composer editor and replies as text', async () => {
+    let sends = 0; let replies = 0; let sentContent = '';
+    server.use(
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/turns', async ({ request }) => {
+        sends++;
+        sentContent = (await request.json() as { content: string }).content;
+        return ok(null);
+      }),
+      http.post('/api/workitems/:workitemId/clarification-conversations/:conversationId/elicitations/:requestId/reply', () => { replies++; return ok(null); }),
+    );
+    const declined = { ...rows(1, 8)[0], status: 'DECLINED', deliveryStatus: null, answerJson: null };
+    await renderPanel({ acpInteractionSupported: true, questionHistory: [declined],
+      turns: [{ id: 8, direction: 'IN', content: 'Original request', status: 'SUCCESS' }] });
+    const history = await screen.findByTestId('question-history-8-q-8-0');
+    expect(history).toHaveTextContent('已跳过');
+
+    fireEvent.click(await screen.findByRole('button', { name: '继续回答' }));
+    expect(screen.getByTestId('elicitation-wizard-q-8-0')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-q-8-0'));
+    await waitFor(() => expect(sends).toBe(1));
+    expect(sentContent).toBe('Q1 首选技术栈：Next.js 全栈');
     expect(replies).toBe(0);
   });
 });
@@ -1387,5 +1615,131 @@ describe('interrupted clarification turns', () => {
     await screen.findByRole('button', { name: '从这里继续' });
     act(() => useAuthStore.getState().setAccessLevel('READ_ONLY'));
     expect(screen.queryByRole('button', { name: '从这里继续' })).toBeNull();
+  });
+});
+
+describe('超时答题卡的保留与文本回复', () => {
+  beforeEach(() => useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Test', description: '' }, 'ADMIN'));
+  afterEach(() => {
+    clearClarificationPrefill('100');
+    realtime.callback = null;
+    vi.restoreAllMocks();
+    useAuthStore.getState().clear();
+  });
+
+  it('超时后卡片保留可改选，提交时把已选项作为普通消息发送', async () => {
+    let sentContent = '';
+    await renderPanel({ acpInteractionSupported: true });
+    await screen.findByPlaceholderText('输入消息...');
+    emit(1, 'acp_elicitation', {
+      type: 'acp_elicitation',
+      data: { requestId: 'req-late', mode: 'form', message: '选一个', requestedSchema: JSON.parse(SELECT_SCHEMA) },
+    });
+    await screen.findByTestId('elicitation-wizard-req-late');
+    server.use(http.post(
+      '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+      async ({ request }) => {
+        sentContent = (await request.json() as { content: string }).content;
+        return ok(null);
+      },
+    ));
+
+    emit(2, 'acp_elicitation_resolved', {
+      type: 'acp_elicitation_resolved',
+      data: { requestId: 'req-late', action: 'cancel', status: 'EXPIRED' },
+    });
+
+    // 超时结算不淡出、不卸载，也不出现「已超时」标记；输入框继续由卡片占位。
+    expect(screen.getByTestId('elicitation-wizard-req-late')).not.toHaveClass('is-dismissing');
+    expect(screen.queryByText('因长时间未回答而结束')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('输入消息...')).toBeNull();
+    expect(screen.queryByTestId('question-history-3-req-late')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-1'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-req-late'));
+    await waitFor(() => expect(sentContent).toBe('Q1 首选技术栈：Vite + Spring'));
+    await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-req-late')).toBeNull());
+    expect(await screen.findByPlaceholderText('输入消息...')).toBeInTheDocument();
+  });
+
+  it('超时后跳过：只关闭卡片，不发送消息', async () => {
+    let sends = 0;
+    await renderPanel({ acpInteractionSupported: true });
+    await screen.findByPlaceholderText('输入消息...');
+    emit(1, 'acp_elicitation', {
+      type: 'acp_elicitation',
+      data: { requestId: 'req-skip', mode: 'form', message: '选一个', requestedSchema: JSON.parse(SELECT_SCHEMA) },
+    });
+    await screen.findByTestId('elicitation-wizard-req-skip');
+    server.use(http.post(
+      '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+      () => { sends++; return ok(null); },
+    ));
+
+    emit(2, 'acp_elicitation_resolved', {
+      type: 'acp_elicitation_resolved',
+      data: { requestId: 'req-skip', action: 'cancel', status: 'EXPIRED' },
+    });
+    fireEvent.click(screen.getByTestId('elicitation-skip-req-skip'));
+
+    await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-req-skip')).toBeNull());
+    expect(sends).toBe(0);
+  });
+
+  it('文本发送失败时保留超时卡片与已选项，并提示重试', async () => {
+    await renderPanel({ acpInteractionSupported: true });
+    await screen.findByPlaceholderText('输入消息...');
+    emit(1, 'acp_elicitation', {
+      type: 'acp_elicitation',
+      data: { requestId: 'req-fail', mode: 'form', message: '选一个', requestedSchema: JSON.parse(SELECT_SCHEMA) },
+    });
+    await screen.findByTestId('elicitation-wizard-req-fail');
+    server.use(http.post(
+      '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+      () => HttpResponse.json(
+        { success: false, code: '10000', message: '服务暂时不可用', traceId: null, data: null },
+        { status: 500 },
+      ),
+    ));
+
+    emit(2, 'acp_elicitation_resolved', {
+      type: 'acp_elicitation_resolved',
+      data: { requestId: 'req-fail', action: 'cancel', status: 'EXPIRED' },
+    });
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-1'));
+    fireEvent.click(screen.getByTestId('elicitation-submit-req-fail'));
+
+    expect(await screen.findByText('消息发送失败，请重试')).toBeInTheDocument();
+    expect(screen.getByTestId('elicitation-wizard-req-fail')).toBeInTheDocument();
+    expect(screen.getByTestId('elicitation-option-q0-1')).toBeChecked();
+    expect(screen.getByTestId('elicitation-submit-req-fail')).toBeEnabled();
+  });
+
+  it('只读用户不能提交超时卡片：按钮禁用、展示只读提示且不发消息', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Test', description: '' }, 'READ_ONLY');
+    let sends = 0;
+    await renderPanel({ acpInteractionSupported: true });
+    await screen.findByPlaceholderText('输入消息...');
+    emit(1, 'acp_elicitation', {
+      type: 'acp_elicitation',
+      data: { requestId: 'req-readonly', mode: 'form', message: '选一个', requestedSchema: JSON.parse(SELECT_SCHEMA) },
+    });
+    await screen.findByTestId('elicitation-wizard-req-readonly');
+    server.use(http.post(
+      '/api/workitems/:workitemId/clarification-conversations/:conversationId/turns',
+      () => { sends++; return ok(null); },
+    ));
+
+    emit(2, 'acp_elicitation_resolved', {
+      type: 'acp_elicitation_resolved',
+      data: { requestId: 'req-readonly', action: 'cancel', status: 'EXPIRED' },
+    });
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-1'));
+    expect(screen.getByTestId('elicitation-submit-req-readonly')).toBeDisabled();
+    expect(screen.getByTestId('elicitation-readonly-req-readonly'))
+      .toHaveTextContent('有工作空间写权限的成员可以回答。');
+    fireEvent.click(screen.getByTestId('elicitation-submit-req-readonly'));
+    expect(sends).toBe(0);
+    expect(screen.getByTestId('elicitation-wizard-req-readonly')).toBeInTheDocument();
   });
 });

@@ -452,6 +452,51 @@ html .aw-cl-field .ant-select { width: 100%; }
   padding: 20px 24px;
 }
 
+/* 手机窄屏澄清：头部两行纵向堆叠且行内允许换行，标题不再强制单行省略，避免窄屏下横向溢出与挤压。 */
+@media (max-width: 767.98px) {
+  .aw-clarification-panel.is-fullscreen .aw-cl-head-inner {
+    flex-wrap: wrap;
+  }
+
+  /* 用 :first-child/+ 与 333/334 行同级的特异性覆盖其 flex 值；同特异性下本文档后定义生效。 */
+  .aw-clarification-panel.is-fullscreen .aw-cl-head-inner > .aw-cl-head-row:first-child,
+  .aw-clarification-panel.is-fullscreen .aw-cl-head-inner > .aw-cl-head-row + .aw-cl-head-row {
+    flex: 1 1 100%;
+  }
+
+  .aw-cl-head-row {
+    flex-wrap: wrap;
+  }
+
+  .aw-clarify-workitem-title {
+    max-width: 100% !important;
+    white-space: normal !important;
+  }
+
+  /* 输入操作行两行布局：外层不换行，左组（> div:first-child）内换行；首行「附件 + 模板选择」，
+     次行「发送方式」占满左组一行。次行缩进 32.5px = 附件按钮实测 28.5px + 组内 gap 4px，
+     使次行左边界与模板选择对齐；发送按钮在右组内由外层 align-items:center 垂直居中。 */
+  .aw-cl-input-row {
+    flex-wrap: nowrap;
+  }
+
+  .aw-cl-input-row > div:first-child {
+    flex-wrap: wrap;
+  }
+
+  .aw-cl-input-row [data-testid='clarification-template-select'] {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto !important;
+  }
+
+  .aw-cl-input-row [data-testid='clarification-send-mode-select'] {
+    flex: 0 0 calc(100% - 32.5px);
+    width: auto !important;
+    margin-left: 32.5px;
+  }
+}
+
 @media (max-width: 640px) {
   .aw-clarify-artifact-browser:not(.is-maximized) {
     top: 0;

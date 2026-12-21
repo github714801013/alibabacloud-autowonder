@@ -204,6 +204,69 @@ class DispatchRuntimeTelemetryEventTest {
     }
 
     @Test
+    void nonNumericStepIdFallsBackToStepKeyWithoutFailing() {
+        DispatchDO dispatch = dispatch(46L);
+        when(dispatchDao.findById(46L)).thenReturn(dispatch);
+        JSONObject root = new JSONObject().fluentPut("runtimeEvent", new JSONObject()
+                .fluentPut("eventId", "46:1")
+                .fluentPut("seq", 1L)
+                .fluentPut("eventType", "step.step.started")
+                .fluentPut("stepId", "root"));
+        JSONObject numeric = new JSONObject().fluentPut("runtimeEvent", new JSONObject()
+                .fluentPut("eventId", "46:2")
+                .fluentPut("seq", 2L)
+                .fluentPut("eventType", "step.step.started")
+                .fluentPut("stepId", 42));
+
+        service.onProgress(1L, 46L, root);
+        service.onProgress(1L, 46L, numeric);
+
+        ArgumentCaptor<DispatchRuntimeEventDO> captor = ArgumentCaptor.forClass(DispatchRuntimeEventDO.class);
+        verify(runtimeEventDao, times(2)).insert(captor.capture());
+        var events = captor.getAllValues();
+        org.junit.jupiter.api.Assertions.assertNull(events.get(0).getStepId());
+        org.junit.jupiter.api.Assertions.assertEquals("root", events.get(0).getStepKey());
+        org.junit.jupiter.api.Assertions.assertEquals(42L, events.get(1).getStepId());
+        org.junit.jupiter.api.Assertions.assertNull(events.get(1).getStepKey());
+    }
+
+    @Test
+    void nonNumericOptionalNumbersAreIgnored() {
+        DispatchDO dispatch = dispatch(47L);
+        when(dispatchDao.findById(47L)).thenReturn(dispatch);
+        JSONObject frame = new JSONObject().fluentPut("runtimeEvent", new JSONObject()
+                .fluentPut("eventId", "47:1")
+                .fluentPut("seq", "not-a-number")
+                .fluentPut("eventType", "step.started")
+                .fluentPut("stepOrder", "first"));
+
+        service.onProgress(1L, 47L, frame);
+
+        ArgumentCaptor<DispatchRuntimeEventDO> captor = ArgumentCaptor.forClass(DispatchRuntimeEventDO.class);
+        verify(runtimeEventDao).insert(captor.capture());
+        org.junit.jupiter.api.Assertions.assertNull(captor.getValue().getSeq());
+        org.junit.jupiter.api.Assertions.assertNull(captor.getValue().getStepOrder());
+    }
+
+    @Test
+    void progressIsOfferedToBatcherInsteadOfDirectInsertWhenConfigured() {
+        DispatchDO dispatch = dispatch(48L);
+        when(dispatchDao.findById(48L)).thenReturn(dispatch);
+        DispatchProgressEventBatcher batcher = mock(DispatchProgressEventBatcher.class);
+        service.setProgressEventBatcher(batcher);
+        JSONObject frame = new JSONObject().fluentPut("runtimeEvent", new JSONObject()
+                .fluentPut("eventId", "48:1")
+                .fluentPut("seq", 1L)
+                .fluentPut("eventType", "step.started"));
+
+        service.onProgress(1L, 48L, frame);
+
+        verify(runtimeEventDao, never()).insert(any());
+        verify(batcher).offer(eq(dispatch), argThat(event -> "48:1".equals(event.getEventId())
+                && Long.valueOf(1L).equals(event.getSeq())), any());
+    }
+
+    @Test
     void canonicalRuntimeEventDoesNotInheritOuterProgressName() {
         DispatchDO dispatch = new DispatchDO();
         dispatch.setId(45L);
@@ -225,5 +288,15 @@ class DispatchRuntimeTelemetryEventTest {
         ArgumentCaptor<DispatchRuntimeEventDO> captor = ArgumentCaptor.forClass(DispatchRuntimeEventDO.class);
         verify(runtimeEventDao).insert(captor.capture());
         org.junit.jupiter.api.Assertions.assertFalse(captor.getValue().getDetailJson().contains("performance"));
+    }
+
+    private static DispatchDO dispatch(long id) {
+        DispatchDO dispatch = new DispatchDO();
+        dispatch.setId(id);
+        dispatch.setTenantId(1L);
+        dispatch.setWorkitemId(10L);
+        dispatch.setAgentId(7L);
+        dispatch.setStatus(DispatchStatus.RUNNING);
+        return dispatch;
     }
 }

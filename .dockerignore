@@ -7,6 +7,12 @@ logs
 frontend/node_modules
 frontend/dist
 frontend/tsconfig.tsbuildinfo
+.env
+.env.*
+!.env.example
+/deploy/dist
+/deploy/logs
+/deploy/minio-data
 docs/community/.env
 docs/community/.env.local-s3*
 docs/community/backups

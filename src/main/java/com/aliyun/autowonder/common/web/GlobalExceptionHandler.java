@@ -23,7 +23,9 @@ import com.aliyun.autowonder.workspace.WorkspaceCreationDeniedException;
 import com.aliyun.autowonder.workspace.WorkspaceService;
 import com.aliyun.autowonder.workspace.dto.WorkspaceVO;
 import com.fasterxml.jackson.databind.exc.InvalidFormatException;
+import org.apache.catalina.connector.ClientAbortException;
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -35,14 +37,21 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -236,6 +245,18 @@ public class GlobalExceptionHandler {
                 .body(Result.fail(errorCode));
     }
 
+    @ExceptionHandler(ServletRequestBindingException.class)
+    public ResponseEntity<Result<Void>> handleRequestBinding(ServletRequestBindingException ex) {
+        LOGGER.warn("request binding failed: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Result.fail(ErrorCode.PARAM_INVALID));
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<Result<Void>> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        LOGGER.warn("request parameter type mismatch: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Result.fail(ErrorCode.PARAM_INVALID));
+    }
+
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<Result<Void>> handleValidation(MethodArgumentNotValidException ex) {
         FieldError fieldError = ex.getBindingResult().getFieldError();
@@ -290,11 +311,61 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Throwable.class)
     public Result<Void> handleThrowable(Throwable ex) {
+        if (isClientDisconnect(ex)) {
+            LOGGER.debug("client disconnected: {}", ex == null ? null : ex.toString());
+            return null;
+        }
         if (ex instanceof AlreadyLoggedException) {
             return Result.fail(ErrorCode.SYSTEM_ERROR);
         }
         LOGGER.error("unexpected exception", ex);
         return Result.fail(ErrorCode.SYSTEM_ERROR);
+    }
+
+    /** 客户端断连不属于服务端未预期异常，沿 cause 链识别以避免误报。 */
+    private boolean isClientDisconnect(Throwable ex) {
+        boolean committed = isCommittedResponse();
+        Throwable current = ex;
+        while (current != null) {
+            if (current instanceof ClientAbortException) {
+                return true;
+            }
+            // 已提交响应无法再写错误体，断连消息只在响应已提交时归为客户端断连，真实 IO 故障仍走 ERROR。
+            if (committed && current instanceof IOException
+                    && isClientDisconnectMessage(current.getMessage())) {
+                return true;
+            }
+            Throwable cause = current.getCause();
+            if (cause == current) {
+                break;
+            }
+            current = cause;
+        }
+        return false;
+    }
+
+    /** 仅响应已提交时才按连接断开处理客户端的 IOException。 */
+    private boolean isCommittedResponse() {
+        try {
+            RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
+            if (!(attributes instanceof ServletRequestAttributes servletAttributes)) {
+                return false;
+            }
+            HttpServletResponse response = servletAttributes.getResponse();
+            return response != null && response.isCommitted();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private boolean isClientDisconnectMessage(String message) {
+        if (message == null) {
+            return false;
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        return lower.contains("broken pipe")
+                || lower.contains("connection reset")
+                || lower.contains("connection aborted");
     }
 
     private Throwable rootCause(Throwable throwable) {

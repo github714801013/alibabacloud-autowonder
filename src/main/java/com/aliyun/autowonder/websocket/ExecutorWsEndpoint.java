@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.websocket.*;
 import javax.websocket.server.ServerEndpoint;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -175,7 +176,7 @@ public class ExecutorWsEndpoint {
     }
 
     @OnClose
-    public void onClose(Session session) {
+    public void onClose(Session session, CloseReason reason) {
         if (executorSession == null) {
             return;
         }
@@ -190,13 +191,27 @@ public class ExecutorWsEndpoint {
             }
         }
 
-        log.info("executor disconnected executorId={}", executorSession.getExecutorId());
+        // 正常关闭保留 INFO；其余关闭码输出单行 WARN 便于区分外部断连与服务端主动关闭。
+        int closeCode = reason == null || reason.getCloseCode() == null
+                ? -1 : reason.getCloseCode().getCode();
+        String closeReason = reason == null || reason.getReasonPhrase() == null
+                ? "" : reason.getReasonPhrase();
+        if (closeCode == CloseReason.CloseCodes.NORMAL_CLOSURE.getCode()) {
+            log.info("executor disconnected executorId={} sessionId={} closeCode={} closeReason={}",
+                    executorSession.getExecutorId(), session.getId(), closeCode, closeReason);
+        } else {
+            log.warn("executor disconnected abnormally executorId={} sessionId={} closeCode={} closeReason={}",
+                    executorSession.getExecutorId(), session.getId(), closeCode, closeReason);
+        }
     }
 
     @OnError
     public void onError(Session session, Throwable error) {
         long exId = executorSession != null ? executorSession.getExecutorId() : -1;
-        log.warn("WS error executorId={}", exId, error);
+        // 保留 WS error 前缀与堆栈末位参数，补充会话/类型/时间上下文便于关联断连。
+        log.warn("WS error executorId={} sessionId={} errorType={} at={}",
+                exId, session == null ? null : session.getId(),
+                error == null ? null : error.getClass().getName(), Instant.now(), error);
     }
 
     private static String firstParam(Map<String, List<String>> params, String key) {

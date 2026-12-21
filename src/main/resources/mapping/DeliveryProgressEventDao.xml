@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.aliyun.autowonder.dispatch.DeliveryProgressEventDao">
+    <resultMap id="runtimeEventMap" type="com.aliyun.autowonder.dispatch.DispatchRuntimeEventDO">
+        <id column="id" property="id"/>
+        <result column="tenant_id" property="tenantId"/>
+        <result column="workitem_id" property="workitemId"/>
+        <result column="dispatch_id" property="dispatchId"/>
+        <result column="agent_id" property="agentId"/>
+        <result column="event_id" property="eventId"/>
+        <result column="seq" property="seq"/>
+        <result column="event_type" property="eventType"/>
+        <result column="step_id" property="stepId"/>
+        <result column="step_key" property="stepKey"/>
+        <result column="step_order" property="stepOrder"/>
+        <result column="step_name" property="stepName"/>
+        <result column="message" property="message"/>
+        <result column="error" property="error"/>
+        <result column="detail_json" property="detailJson"/>
+        <result column="event_time" property="eventTime"/>
+        <result column="gmt_create" property="gmtCreate"/>
+    </resultMap>
+
+    <!-- 二次开发：按 dispatch 列表走 idx_dispatch_event_type 的索引区间，NOT IN 被优化器转成区间段，
+         直接跳过高频 agent.message；按工单 JOIN 会让优化器退化为运行事件全表扫描。
+         时间线事件在此预过滤，最新事件与最新消息由 DeliveryProgressQueryCustomization 批量补齐。 -->
+    <select id="streamForProgress" resultSetType="FORWARD_ONLY" useCache="false" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch_runtime_event e
+        WHERE e.tenant_id = #{tenantId}
+          AND e.dispatch_id IN
+          <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+          AND e.event_type NOT IN ('operation.timing', 'agent.message')
+          AND (
+            e.step_id IS NOT NULL
+            OR e.step_order IS NOT NULL
+            OR e.step_key IS NOT NULL
+            OR e.step_name IS NOT NULL
+            OR e.event_type IN (
+              'step.started', 'dispatch.executor_failover',
+              'step.completed', 'step.failed', 'step.reused', 'step.stale', 'step.skipped', 'step.cancelled', 'step.blocked',
+              'dispatch.failed', 'dispatch.cancelled', 'dispatch.completed',
+              'session.interrupted', 'session.failed', 'session.cancelled', 'dispatch.paused',
+              'session.resumed', 'dispatch.resumed', 'dispatch.recovered'
+            )
+          )
+        ORDER BY e.id ASC
+    </select>
+
+    <!-- 每个 dispatch 最新一条可参与 latestEvents 汇总的非消息事件。 -->
+    <select id="selectLatestProgressEvents" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch_runtime_event e
+        JOIN (
+            SELECT dispatch_id, MAX(id) AS max_id
+            FROM dispatch_runtime_event
+            WHERE tenant_id = #{tenantId}
+              AND dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND event_type NOT IN ('operation.timing', 'step.timing', 'agent.message')
+            GROUP BY dispatch_id
+        ) latest_progress ON latest_progress.max_id = e.id
+        WHERE e.tenant_id = #{tenantId}
+          AND e.dispatch_id IN
+          <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+        ORDER BY e.id ASC
+    </select>
+
+    <!-- 每个 dispatch 最新一条 agent.message，替代逐 dispatch 的 N+1 查询。 -->
+    <select id="selectLatestAgentMessages" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch_runtime_event e
+        JOIN (
+            SELECT dispatch_id, MAX(id) AS max_id
+            FROM dispatch_runtime_event
+            WHERE tenant_id = #{tenantId}
+              AND dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND event_type = 'agent.message'
+            GROUP BY dispatch_id
+        ) latest_message ON latest_message.max_id = e.id
+        WHERE e.tenant_id = #{tenantId}
+          AND e.dispatch_id IN
+          <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+        ORDER BY e.id ASC
+    </select>
+
+    <!-- 跨 dispatch 取最新计划事件，保留 detail_json 供上游解析步骤计划。 -->
+    <select id="selectLatestPlanEvent" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch_runtime_event e
+        WHERE e.tenant_id = #{tenantId}
+          AND e.dispatch_id IN
+          <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+          AND e.event_type = 'workflow.plan_applied'
+        ORDER BY e.id DESC LIMIT 1
+    </select>
+
+    <!-- agent.progress 候选，由适配层筛掉空白与乱码后再取每个数字人最后一条。 -->
+    <select id="selectAgentProgressForActivity" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch_runtime_event e
+        WHERE e.tenant_id = #{tenantId}
+          AND e.dispatch_id IN
+          <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+          AND e.event_type = 'agent.progress'
+          AND e.message IS NOT NULL
+        ORDER BY e.id ASC
+    </select>
+
+    <!-- 按 dispatch 与数字人取活动时间最大值并回连原始事件行，保留并列最大时间的行。 -->
+    <select id="selectMaxActivityEventsByAgent" resultMap="runtimeEventMap">
+        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+            CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
+            e.event_time, e.gmt_create
+        FROM dispatch_runtime_event e
+        JOIN (
+            SELECT dispatch_id, agent_id, MAX(COALESCE(event_time, gmt_create)) AS max_time
+            FROM dispatch_runtime_event
+            WHERE tenant_id = #{tenantId}
+              AND dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND event_type IN
+              <foreach collection="activityEventTypes" item="eventType" open="(" separator="," close=")">#{eventType}</foreach>
+            GROUP BY dispatch_id, agent_id
+        ) max_activity ON max_activity.dispatch_id = e.dispatch_id
+            AND (max_activity.agent_id = e.agent_id OR (max_activity.agent_id IS NULL AND e.agent_id IS NULL))
+            AND COALESCE(e.event_time, e.gmt_create) = max_activity.max_time
+        WHERE e.tenant_id = #{tenantId}
+          AND e.dispatch_id IN
+          <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+          AND e.event_type IN
+          <foreach collection="activityEventTypes" item="eventType" open="(" separator="," close=")">#{eventType}</foreach>
+        ORDER BY e.id ASC
+    </select>
+</mapper>

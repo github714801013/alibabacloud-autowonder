@@ -13,8 +13,12 @@ public class ImNotificationFormatter {
     private static final String OUTCOME_APPROVED = "APPROVED";
 
     public String format(ImNotificationMessageContext context, ImNotificationTask task) {
-        String normalizedBaseUrl = trimTrailingSlash(context.baseUrl());
         Locale locale = task.deliveryLocale();
+        if (task.isPreRendered()) {
+            // 测试通知与通用平台通知在入队时已按接收者语言快照渲染，格式化阶段只取回原内容。
+            return safeText(task.commentContentMd());
+        }
+        String normalizedBaseUrl = trimTrailingSlash(context.baseUrl());
         String workspace = safeText(context.workspaceName());
         String actor = safeText(AssignmentActor.recipientDisplayName(task.actorDisplayName(), task.actorNameKind(), locale));
         String title = task.isScheduledTaskRun()
@@ -23,9 +27,10 @@ public class ImNotificationFormatter {
                         new Object[]{String.valueOf(task.workitemId())}, task.workitemTitle(), locale)
                 : safeText(task.workitemTitle());
         if (ImNotificationTask.TYPE_APPROVAL_REQUIRED.equals(task.notificationType())
-                || ImNotificationTask.TYPE_INPUT_REQUIRED.equals(task.notificationType())) {
+                || ImNotificationTask.TYPE_INPUT_REQUIRED.equals(task.notificationType())
+                || ImNotificationTask.TYPE_CLARIFICATION_REPLY.equals(task.notificationType())) {
             return render("human_input", locale, title, workspace, safeText(task.commentContentMd()),
-                    workitemUrl(normalizedBaseUrl, task.workitemId(), context.tenantId()));
+                    workitemLink(normalizedBaseUrl, task, context.tenantId()));
         }
         if (ImNotificationTask.TYPE_COMMENT_MENTION.equals(task.notificationType())) {
             boolean run = task.isScheduledTaskRun();
@@ -179,6 +184,13 @@ public class ImNotificationFormatter {
 
     private static String workitemUrl(String baseUrl, long workitemId, long tenantId) {
         return baseUrl + "/workitems/" + workitemId + "?workspaceId=" + tenantId;
+    }
+
+    /** 通知自带相对深链时优先使用，缺失时回退工单首页链接。 */
+    private static String workitemLink(String baseUrl, ImNotificationTask task, long tenantId) {
+        List<NotificationLink> links = task.relatedLinks();
+        String link = links == null || links.isEmpty() ? null : links.get(0).url();
+        return link == null || link.isBlank() ? workitemUrl(baseUrl, task.workitemId(), tenantId) : baseUrl + link;
     }
 
     /**
