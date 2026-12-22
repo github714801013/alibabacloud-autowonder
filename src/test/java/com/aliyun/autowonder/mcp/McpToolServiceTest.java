@@ -7952,6 +7952,39 @@ class McpToolServiceTest {
     }
 
     @Test
+    void createExecutorAcceptsClaudeAndCodexAndForwardsLaunchValues() {
+        McpAccessTokenService.Principal admin = principal(WorkspaceAccessLevel.ADMIN);
+        for (String[] pair : new String[][]{{"CLAUDE_CODE", "claude"}, {"CODEX_CLI", "codex"}}) {
+            String clientKind = pair[0];
+            String name = pair[1] + "-executor";
+            when(executorService.create(eq(5L), any(CreateExecutorRequest.class), eq(WORKSPACE_ID), eq(USER_ID)))
+                    .thenReturn(issued(9L, 5L, name, "awexec_plain", clientKind,
+                            "provider-local", null, null, null));
+
+            CreatedExecutorVO created = (CreatedExecutorVO) call(admin, "autowonder.create_executor",
+                    Map.of("agentId", 5L, "name", name, "clientKind", clientKind,
+                            "memoryMode", "provider-local", "maxConcurrentDispatches", 7,
+                            "extraArgs", "--debug", "prefixCommand", "SHELL=/bin/bash"));
+
+            assertEquals(clientKind, created.getClientKind());
+            assertEquals("provider-local", created.getMemoryMode());
+            ArgumentCaptor<CreateExecutorRequest> captor = ArgumentCaptor.forClass(CreateExecutorRequest.class);
+            verify(executorService).create(eq(5L), captor.capture(), eq(WORKSPACE_ID), eq(USER_ID));
+            assertEquals(name, captor.getValue().getName());
+            assertEquals(clientKind, captor.getValue().getClientKind());
+            assertEquals("provider-local", captor.getValue().getMemoryMode());
+            assertEquals(7, captor.getValue().getMaxConcurrentDispatches());
+            assertEquals("--debug", captor.getValue().getExtraArgs());
+            assertEquals("SHELL=/bin/bash", captor.getValue().getPrefixCommand());
+            // claude/codex 不是 Qoder 家族，不传模型三字段，转发时也必须为空
+            assertNull(captor.getValue().getModel());
+            assertNull(captor.getValue().getReasoningEffort());
+            assertNull(captor.getValue().getContextWindow());
+            clearInvocations(executorService);
+        }
+    }
+
+    @Test
     void createExecutorPassesThePrefixCommandToTheService() {
         McpAccessTokenService.Principal admin = principal(WorkspaceAccessLevel.ADMIN);
         when(executorService.create(eq(5L), any(CreateExecutorRequest.class), eq(WORKSPACE_ID), eq(USER_ID)))

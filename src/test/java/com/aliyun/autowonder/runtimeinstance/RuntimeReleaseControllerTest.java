@@ -80,12 +80,27 @@ class RuntimeReleaseControllerTest {
     }
 
     @Test
+    void springEnvironmentBindsPrereleaseRecommendationFromApplicationYml() {
+        // 通过真实 Spring 环境验证 application.yml 占位符绑定到目标属性，而非仅靠反射设值
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withInitializer(new org.springframework.boot.test.context.ConfigDataApplicationContextInitializer())
+                .withUserConfiguration(RuntimeReleaseController.class)
+                .withBean(NpmRuntimeReleaseReader.class, () -> new NpmRuntimeReleaseReader("", "", ""))
+                .withPropertyValues("spring.config.location=file:src/main/resources/application.yml",
+                        "AUTOWONDER_NEW_RUNTIME_RECOMMENDED_VERSION=0.4.15-1")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    assertEquals("0.4.15-1", context.getBean(RuntimeReleaseController.class).recommendedVersion());
+                });
+    }
+
+    @Test
     void injectedPrereleaseRecommendationUses04151WithoutChangingTheDefault() throws Exception {
         var root = Files.createTempDirectory("p2-prerelease-catalog-");
         try {
             Files.write(root.resolve("key.pk8"), HexFormat.of().parseHex(
                     "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"));
-            var candidate = new RuntimeReleaseController.UnsignedManifest(1, "0.4.15-1", "linux", "arm64",
+            var candidate = new RuntimeReleaseController.UnsignedManifest(1, "0.4.15-1", "linux", "amd64",
                     "http://127.0.0.1/d", "d".repeat(64), "runtime", 1, "test",
                     List.of(new RuntimeReleaseController.ComponentDigest("runtime", "b".repeat(64))));
             var file = root.resolve("catalog.json");
@@ -95,7 +110,8 @@ class RuntimeReleaseControllerTest {
             assertNotEquals("0.4.15-1", releases.recommendedVersion());
             org.springframework.test.util.ReflectionTestUtils.setField(releases, "managedRecommendedVersion", "0.4.15-1");
             assertEquals("0.4.15-1", releases.recommendedVersion());
-            assertEquals("0.4.15-1", releases.recommended("linux", "arm64").releaseKey());
+            assertEquals("0.4.15-1", releases.recommended("linux", "amd64").releaseKey());
+            assertEquals("0.4.15-1", releases.byRelease("0.4.15-1", "linux", "amd64").releaseKey());
         } finally {
             try (var files = Files.list(root)) { for (var file : files.toList()) Files.delete(file); }
             Files.delete(root);
