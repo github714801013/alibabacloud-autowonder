@@ -75,6 +75,8 @@ describe('RuntimeExecutionAgentForm', () => {
       expect(screen.getByText('Qoder（本地）', { selector })).toBeVisible();
       expect(screen.getByText('Qoder CN（本地）', { selector })).toBeVisible();
     });
+    expect(screen.getByText('Claude Code（本地）', { selector })).toBeVisible();
+    expect(screen.getByText('Codex CLI（本地）', { selector })).toBeVisible();
     expect(screen.getByText(cloudLabel, { selector })).toBeVisible();
     expect(screen.queryByLabelText(patLabel)).not.toBeInTheDocument();
     await user.click(screen.getByText(cloudLabel, { selector }));
@@ -674,6 +676,62 @@ describe('RuntimeExecutionAgentForm', () => {
     expect(JSON.stringify([client.getMutationCache().getAll().map(m => m.state), client.getQueryCache().getAll().map(q => [q.queryKey, q.state])])).not.toContain('test-old-cloud-pat');
     expect(await screen.findByText('local snapshot failure')).toBeInTheDocument();
   });
+  it.each([
+    ['Claude Code（本地）', 'CLAUDE_CODE'],
+    ['Codex CLI（本地）', 'CODEX_CLI'],
+  ])('submits %s without Qoder catalog lookup or model fields and retries with the same request ID', async (label, clientKind) => {
+    const catalogs: string[] = [];
+    const calls: { requestId: string; agentId: number; executor: Record<string, unknown> }[] = [];
+    server.use(
+      http.get('/api/executor-model-catalogs/:provider', ({ params }) => {
+        catalogs.push(String(params.provider));
+        return ok({ provider: params.provider, models: [{ id: 'auto', name: 'Auto' }] });
+      }),
+      http.post('/api/runtime-instances/9/bindings', async ({ request }) => {
+        calls.push(await request.json() as { requestId: string; agentId: number; executor: Record<string, unknown> });
+        return calls.length === 1
+          ? HttpResponse.json({ success: false, code: '10000', message: 'retry binding' })
+          : ok({ executorId: '50' });
+      }),
+    );
+    const user = setupUser(); const { client } = show(); await openDraft(user);
+    await waitFor(() => expect(catalogs).toEqual(['qoder']));
+    await select(user, '客户端类型', label);
+    expect(screen.queryByLabelText('Qoder 模型')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('推理强度')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('上下文窗口')).not.toBeInTheDocument();
+    const submit = screen.getByRole('button', { name: '创建并启动' });
+    await user.click(submit);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    const executor = { name: 'Build worker', clientKind, memoryMode: 'platform', maxConcurrentDispatches: 10 };
+    expect(calls[0]).toEqual({ requestId: expect.any(String), agentId: 2, executor });
+    expect(calls[0].executor).not.toHaveProperty('model');
+    expect(calls[0].executor).not.toHaveProperty('reasoningEffort');
+    expect(calls[0].executor).not.toHaveProperty('contextWindow');
+    expect(client.getMutationCache().getAll()[0].state.variables).toEqual({ type: 'local', values: { agentId: 2, ...executor } });
+    expect(catalogs).toEqual(['qoder']);
+
+    await screen.findByText('retry binding');
+    await waitFor(() => expect(submit).not.toHaveClass('ant-btn-loading'));
+    await user.click(submit);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toEqual(calls[0]);
+    expect(catalogs).toEqual(['qoder']);
+  });
+
+  it('localizes Claude Code and Codex CLI provider labels in English and Chinese', async () => {
+    const user = setupUser(); show(); await openDraft(user);
+    try {
+      await act(async () => { await i18n.changeLanguage('en-US'); });
+      await select(user, 'Client type', 'Claude Code (local)');
+      expect(screen.getByText('Claude Code (local)', { selector: '.ant-select-selection-item' })).toBeVisible();
+      await select(user, 'Client type', 'Codex CLI (local)');
+      expect(screen.getByText('Codex CLI (local)', { selector: '.ant-select-selection-item' })).toBeVisible();
+      await act(async () => { await i18n.changeLanguage('zh-CN'); });
+      expect(screen.getByText('Codex CLI（本地）', { selector: '.ant-select-selection-item' })).toBeVisible();
+    } finally { await act(async () => { await i18n.changeLanguage('zh-CN'); }); }
+  });
+
   it('keeps local fields editable while a submission is paused', async () => {
     const user = setupUser(); const { client, unmount } = show(); await openDraft(user);
     onlineManager.setOnline(false);

@@ -71,8 +71,9 @@ export function isClientKindMissing(kind?: string | null): boolean {
   return !kind || !kind.trim();
 }
 
-// 新建执行器仅开放 Qoder 系执行器，其余类型在列表中仍正常展示
-export const CREATABLE_CLIENT_KINDS = CLIENT_KINDS.filter((k) => isQoderClientKind(k.value));
+// 新建执行器开放 Qoder 系、Claude Code 与 Codex CLI，Cursor 在列表中仍正常展示
+const CREATABLE_CLIENT_KIND_VALUES = new Set(['QODER_CLI', 'QODER_CN_CLI', 'CLAUDE_CODE', 'CODEX_CLI']);
+export const CREATABLE_CLIENT_KINDS = CLIENT_KINDS.filter((k) => CREATABLE_CLIENT_KIND_VALUES.has(k.value));
 
 const EXECUTORS_VIEW_STORAGE_KEY = 'autowonder.executors.view';
 const EXECUTORS_VIEW_OPTIONS = ['agent', 'squad'] as const;
@@ -807,7 +808,10 @@ export function ExecutorListPage() {
     // 启动配置随执行器一并落库，响应回显的就是数据库保存下来的值
     mutationFn: ({ agentId, name, clientKind: kind, memoryMode, maxConcurrentDispatches, model, reasoningEffort, contextWindow, extraArgs, prefixCommand }:
       CreateExecutorFormValues) =>
-      createExecutor(agentId, { name, clientKind: kind, memoryMode, maxConcurrentDispatches, model, reasoningEffort, contextWindow, extraArgs, prefixCommand }),
+      createExecutor(agentId, {
+        name, clientKind: kind, memoryMode, maxConcurrentDispatches, extraArgs, prefixCommand,
+        ...(isQoderClientKind(kind) ? { model, reasoningEffort, contextWindow } : {}),
+      }),
     onSuccess: (data) => {
       setTokenResult(data);
       setCreateModalOpen(false);
@@ -832,7 +836,7 @@ export function ExecutorListPage() {
       } catch {
         return;
       }
-      if (!isQoderClientKind(values.clientKind)) return;
+      if (!CREATABLE_CLIENT_KINDS.some((kind) => kind.value === values.clientKind)) return;
       createMut.mutate(values);
     }, 'EXECUTOR');
   };

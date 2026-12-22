@@ -370,18 +370,51 @@ class ExecutorServiceTest {
 
     @Test
     void create_non_creatable_client_kind_is_rejected_like_the_mcp_entry() {
-        // 工单要求 REST 与 MCP 创建入口校验一致：非 Qoder 系类型不再允许经 REST 落库。
-        // 旧行为是创建成功且启动配置只存记忆模式，与 MCP 入口不一致，本次修复消除。
-        CreateExecutorRequest req = new CreateExecutorRequest();
-        req.setName("legacy-cli");
-        req.setClientKind("CLAUDE_CODE");
-        req.setMemoryMode("provider-local");
+        // REST 与 MCP 创建入口校验一致：可创建集合外类型不允许经 REST 落库。
+        for (String kind : List.of("CURSOR_CLI", "QODER_CLOUD_AGENT")) {
+            CreateExecutorRequest req = new CreateExecutorRequest();
+            req.setName("legacy-cli");
+            req.setClientKind(kind);
+            req.setMemoryMode("provider-local");
 
-        BizException ex = assertThrows(BizException.class, () -> service.create(5L, req, 100L, 7L));
+            BizException ex = assertThrows(BizException.class, () -> service.create(5L, req, 100L, 7L));
 
-        assertEquals("17009", ex.getCode());
+            assertEquals("17009", ex.getCode(), kind);
+            assertEquals("clientKind 仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE/CODEX_CLI", ex.getMessage());
+        }
         verify(executorDao, never()).insert(any());
         verify(tokenService, never()).issue(anyLong());
+    }
+
+    @Test
+    void create_supports_claude_and_codex_without_model_configuration() {
+        for (String[] pair : new String[][]{{" claude_code ", "CLAUDE_CODE"}, {"CODEX_CLI", "CODEX_CLI"}}) {
+            doAnswer(inv -> { ((ExecutorDO) inv.getArgument(0)).setId(1L); return null; })
+                    .when(executorDao).insert(any());
+            when(tokenService.issue(1L))
+                    .thenReturn(new TokenService.IssuedToken("plain-" + pair[1], "sha256:" + pair[1]));
+            CreateExecutorRequest req = new CreateExecutorRequest();
+            req.setName("local-cli");
+            req.setClientKind(pair[0]);
+            req.setMemoryMode("provider-local");
+            req.setMaxConcurrentDispatches(7);
+            req.setModel("ignored-model");
+            req.setReasoningEffort("high");
+            req.setContextWindow("1000000");
+
+            IssuedExecutorVO vo = service.create(5L, req, 100L, 7L);
+
+            verify(executorDao).insert(argThat((ExecutorDO e) ->
+                    pair[1].equals(e.getClientKind())
+                            && "{\"memoryMode\":\"provider-local\",\"maxConcurrentDispatches\":7}".equals(e.getLaunchConfig())));
+            assertEquals(pair[1], vo.getClientKind());
+            assertEquals("provider-local", vo.getMemoryMode());
+            assertEquals(7, vo.getMaxConcurrentDispatches());
+            assertNull(vo.getModel());
+            assertNull(vo.getReasoningEffort());
+            assertNull(vo.getContextWindow());
+            reset(executorDao, tokenService);
+        }
     }
 
     @Test

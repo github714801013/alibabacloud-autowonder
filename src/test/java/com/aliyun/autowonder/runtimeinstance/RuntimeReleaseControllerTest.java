@@ -80,6 +80,29 @@ class RuntimeReleaseControllerTest {
     }
 
     @Test
+    void injectedPrereleaseRecommendationUses04151WithoutChangingTheDefault() throws Exception {
+        var root = Files.createTempDirectory("p2-prerelease-catalog-");
+        try {
+            Files.write(root.resolve("key.pk8"), HexFormat.of().parseHex(
+                    "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"));
+            var candidate = new RuntimeReleaseController.UnsignedManifest(1, "0.4.15-1", "linux", "arm64",
+                    "http://127.0.0.1/d", "d".repeat(64), "runtime", 1, "test",
+                    List.of(new RuntimeReleaseController.ComponentDigest("runtime", "b".repeat(64))));
+            var file = root.resolve("catalog.json");
+            Files.writeString(file, new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(List.of(candidate)));
+            var releases = new RuntimeReleaseController(file.toString(), root.resolve("key.pk8").toString(),
+                    new NpmRuntimeReleaseReader("", "", "", uri -> { throw new AssertionError("explicit local catalog must not access npm"); }));
+            assertNotEquals("0.4.15-1", releases.recommendedVersion());
+            org.springframework.test.util.ReflectionTestUtils.setField(releases, "managedRecommendedVersion", "0.4.15-1");
+            assertEquals("0.4.15-1", releases.recommendedVersion());
+            assertEquals("0.4.15-1", releases.recommended("linux", "arm64").releaseKey());
+        } finally {
+            try (var files = Files.list(root)) { for (var file : files.toList()) Files.delete(file); }
+            Files.delete(root);
+        }
+    }
+
+    @Test
     void opaqueRecommendationExplicitUnknownAndAmbiguousCatalogTargets() throws Exception {
         var root = Files.createTempDirectory("p2-release-catalog-");
         try {

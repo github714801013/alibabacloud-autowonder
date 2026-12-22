@@ -2187,17 +2187,18 @@ public class McpToolService {
                         schema(required("id"),
                                 prop("id", "integer", "Required. Executor id."))),
                 tool(LIST_EXECUTOR_CLIENT_KINDS, "List the executor client kinds an operator may create. "
-                        + "Only the Qoder CLI family is offered, exactly like the executor page's create dialog; "
-                        + "legacy kinds such as CLAUDE_CODE still appear in autowonder.list_executors "
+                        + "Only QODER_CLI, QODER_CN_CLI, CLAUDE_CODE and CODEX_CLI are offered, exactly like the "
+                        + "executor page's create dialog; other kinds still appear in autowonder.list_executors "
                         + "but cannot be created.",
                         schema()),
                 tool(GET_EXECUTOR_LAUNCH_OPTIONS, "Get every selectable launch value the executor page offers for one "
                         + "client kind: models (from the live provider catalog, or the built-in list while no snapshot "
                         + "exists yet), reasoning efforts, context windows, memory modes, and the defaults each form "
-                        + "pre-fills. Values are assembled server-side, so never hardcode them.",
+                        + "pre-fills. Qoder kinds return model choices; claude and codex return empty model lists and "
+                        + "null model defaults. Values are assembled server-side, so never hardcode them.",
                         schema(required("clientKind"),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Required. Executor client kind; only the Qoder CLI family is supported."))),
+                                        "Required. Executor client kind; one of QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI."))),
                 tool(LIST_RUNTIMES, "Optional managed-runtime inventory. Requires the actor's live workspace ADMIN membership; "
                         + "returns at most 100 credential-free summaries after afterId. A closed managed-runtime gate "
                         + "remains unavailable and does not affect legacy executors or Chief conversations.",
@@ -2259,27 +2260,30 @@ public class McpToolService {
                         + "as the management page. Reuse requestId for an exact retry. Returns only executorId, never a token. "
                         + "For qca, sourceExecutorId is required: reuses an active QCA binding on this same runtime, without revealing its PAT. "
                         + "Omitted model, memory mode and concurrency inherit the source binding. QCA does not accept reasoningEffort or contextWindow. "
+                        + "For claude and codex, omit model, reasoningEffort and contextWindow. "
                         + "This does not qualify a native installation or migrate an existing executor. Legacy create_executor is unchanged.",
                         schema(required("runtimeInstanceId", "agentId", "requestId", "provider", "config"),
                                 prop("runtimeInstanceId", "string", "Required decimal runtime id from list_runtimes."),
                                 prop("agentId", "integer", "Required owning digital worker id in this workspace."),
                                 prop("requestId", "string", "Required stable idempotency key, 1-128 letters, digits, underscore or hyphen."),
-                                enumProp("provider", List.of("qoder", "qodercn", "qca"), "Required provider; QCA requires sourceExecutorId."),
+                                enumProp("provider", List.of("qoder", "qodercn", "qca", "claude", "codex"),
+                                        "Required provider; QCA requires sourceExecutorId; claude and codex reject model, reasoningEffort and contextWindow."),
                                 prop("sourceExecutorId", "integer", "Required for qca only: active QCA executor on the same runtime whose connection configuration is reused."),
                                 objectProp("config", schema(required("name"), prop("name", "string", "Required executor name."),
                                         prop("memoryMode", "string", "Optional launch memory mode."),
-                                        prop("model", "string", EXECUTOR_MODEL_DESCRIPTION),
-                                        prop("reasoningEffort", "string", "Optional launch reasoning effort."),
-                                        prop("contextWindow", "string", "Optional launch context window."),
+                                        prop("model", "string", "Optional Qoder launch model; must be omitted for claude and codex."),
+                                        prop("reasoningEffort", "string", "Optional Qoder launch reasoning effort; must be omitted for claude and codex."),
+                                        prop("contextWindow", "string", "Optional Qoder launch context window; must be omitted for claude and codex."),
                                         prop("maxConcurrentDispatches", "integer", "Optional concurrency from 1 to 9999; defaults to 10.")),
                                         "Executor launch configuration; omitted values use existing page defaults."))),
                 tool(CREATE_EXECUTOR, "Create an executor for a digital worker and persist its launch config. "
                         + "Administrators also receive the one-time plaintext token; other callers get token=null and "
                         + "ask an administrator to fetch it with autowonder.get_executor_token. Validation and "
                         + "defaults match the executor page's create "
-                        + "dialog: agentId and name are required, clientKind is limited to the Qoder CLI family, and "
-                        + "memoryMode, model, reasoningEffort and contextWindow are saved on the new row in the same "
-                        + "transaction. An omitted value takes the same default that dialog pre-fills; an id you pass "
+                        + "dialog: agentId and name are required, clientKind is limited to QODER_CLI, QODER_CN_CLI, "
+                        + "CLAUDE_CODE or CODEX_CLI, and memoryMode, model, reasoningEffort and contextWindow are saved "
+                        + "on the new row in the same transaction (claude and codex ignore the model fields). An omitted "
+                        + "value takes the same default that dialog pre-fills; an id you pass "
                         + "explicitly that the provider catalog no longer offers is rejected rather than silently "
                         + "replaced. The response echoes exactly what was persisted, and "
                         + "autowonder.build_executor_launch_command reads those values back from the database.",
@@ -2287,7 +2291,7 @@ public class McpToolService {
                                 prop("agentId", "integer", "Required. Owning digital worker id."),
                                 prop("name", "string", "Required. Executor name, e.g. dev-machine-01."),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Required. Executor client kind; only the Qoder CLI family can be created."),
+                                        "Required. Executor client kind; one of QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI."),
                                 prop("maxConcurrentDispatches", "integer", "Optional. Integer from 1 to 9999. Defaults to 10 on create; omitted updates preserve the current value. Use the new launch command to apply."),
                                 enumProp("memoryMode", ExecutorLaunchOptionsService.memoryModeValues(),
                                         "Optional. Memory mode to persist; defaults to platform, the value the page "
@@ -2328,7 +2332,7 @@ public class McpToolService {
                         + "explicitly instead of being substituted, and the response returns what the database now "
                         + "holds. Changing the config never restarts a running executor. Legacy executors created "
                         + "before client kinds were enforced have a missing kind: for those pass clientKind "
-                        + "(QODER_CLI or QODER_CN_CLI) so the kind and the config are persisted together; executors "
+                        + "(QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI) so the kind and the config are persisted together; executors "
                         + "that already have a kind refuse a different one.",
                         schema(required("id", "version"),
                                 prop("id", "integer", "Required. Executor id."),
@@ -2338,7 +2342,7 @@ public class McpToolService {
                                         + "autowonder.get_executor_launch_config; a stale version is a conflict."),
                                 prop("runtimeVersion", "string", "Optional. Pin a stable release version; pass an empty string to clear the pin and follow platform automatic upgrades. Omitted preserves the current version policy."),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Optional. QODER_CLI or QODER_CN_CLI, only for an executor whose client kind "
+                                        "Optional. QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI, only for an executor whose client kind "
                                         + "is missing (legacy rows created before client kinds were enforced); it is "
                                         + "persisted with the config in the same write. Required for such executors "
                                         + "and refused when it differs from the kind an executor already has."),
@@ -2466,7 +2470,7 @@ public class McpToolService {
                                 prop("version", "string", "Optional. Expected template version."),
                                 prop("sha256", "string", "Optional. Expected template digest."),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Required. QODER_CLI or QODER_CN_CLI; ask the customer, never infer it."),
+                                        "Required. QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI; ask the customer, never infer it."),
                                 objectProp("variableValues", Map.of("type", "object", "additionalProperties",
                                                 Map.of("type", "string")),
                                         "Required. Complete mapping of declared full variable tokens to final values. "
@@ -4739,6 +4743,8 @@ public class McpToolService {
             case "qoder" -> "QODER_CLI";
             case "qodercn" -> "QODER_CN_CLI";
             case "qca" -> "QODER_CLOUD_AGENT";
+            case "claude" -> "CLAUDE_CODE";
+            case "codex" -> "CODEX_CLI";
             default -> throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
         };
         if (!(args.get("config") instanceof Map<?, ?> raw)
@@ -4762,6 +4768,9 @@ public class McpToolService {
                     context.userId(),sourceId,new com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.CreateBinding(
                             requiredString(args,"requestId"),agentId,request));
         }
+        if(("claude".equals(provider)||"codex".equals(provider))
+                &&(raw.containsKey("model")||raw.containsKey("reasoningEffort")||raw.containsKey("contextWindow")))
+            throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
         if(args.containsKey("sourceExecutorId")) throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
         return requireExecutorDependency(runtimeManagement).createBinding(runtimeActor(context), runtimeId, context.userId(),
                 new com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.CreateBinding(
@@ -7263,7 +7272,7 @@ public class McpToolService {
                 prop("agentId", "integer", "Owning digital worker id."),
                 nullableProp("agentName", "string", "Owning digital worker name."),
                 prop("name", "string", "Executor name."),
-                nullableProp("clientKind", "string", "Client kind, for example QODER_CLI or QODER_CN_CLI; "
+                nullableProp("clientKind", "string", "Client kind, for example QODER_CLI, CLAUDE_CODE or CODEX_CLI; "
                         + "null for legacy executors created before the kind became mandatory."),
                 prop("status", "string", "Live status driven by heartbeats: ONLINE, BUSY or OFFLINE."),
                 prop("dispatchable", "boolean", "Whether a new dispatch can be accepted right now based on the "
@@ -7303,10 +7312,10 @@ public class McpToolService {
                         "memoryModes", "defaultModel", "defaultCreateModel", "defaultReasoningEffort",
                         "defaultContextWindow", "defaultMemoryMode"),
                 prop("clientKind", "string", "Canonical client kind these options belong to."),
-                prop("provider", "string", "Runtime provider passed as --provider, for example qoder or qodercn."),
+                prop("provider", "string", "Runtime provider passed as --provider, for example qoder, claude or codex."),
                 arrayProp("models", selectOptionSchema(),
                         "Selectable models: the live provider catalog when a snapshot exists, "
-                                + "otherwise the built-in list the page also falls back to."),
+                                + "otherwise the built-in list the page also falls back to; empty for claude and codex."),
                 arrayProp("reasoningEfforts", selectOptionSchema(), "Selectable reasoning efforts."),
                 arrayProp("contextWindows", selectOptionSchema(), "Selectable context windows."),
                 arrayProp("memoryModes", selectOptionSchema(), "Selectable memory modes."),

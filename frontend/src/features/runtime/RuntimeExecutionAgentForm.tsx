@@ -14,7 +14,7 @@ import { getExecutorModelCatalog, type CreateExecutorRequest } from '@/features/
 import { chooseQoderModel, qoderOptionsForModel, qoderProviderForClientKind, resolveQoderModelOptions, resolveQoderLaunchOptions } from '@/features/executor/qoderOptions';
 import { createRuntimeBinding, fetchQcaModels, fetchQcaEnvironments, isValidQcaEndpoint, runtimeReady, type QcaEndpointConfig, type QcaModelCatalog, type QcaEnvironmentCatalog, type RuntimeSummary } from './api';
 
-type Values = Omit<CreateExecutorRequest, 'model' | 'reasoningEffort' | 'contextWindow'> & Partial<QcaEndpointConfig> & { agentId: number; model: string; reasoningEffort: string; contextWindow: string; providerPat?: string; cloudModel?: string; providerEnvironmentId?: string; providerTunnelId?: string };
+type Values = Omit<CreateExecutorRequest, 'model' | 'reasoningEffort' | 'contextWindow'> & Partial<QcaEndpointConfig> & { agentId: number; model?: string; reasoningEffort?: string; contextWindow?: string; providerPat?: string; cloudModel?: string; providerEnvironmentId?: string; providerTunnelId?: string };
 type LiveCloudCatalog = QcaModelCatalog & { workspace: number | undefined; runtimeInstanceId: string; generation: number };
 type LiveEnvironmentCatalog = QcaEnvironmentCatalog & { workspace: number | undefined; runtimeInstanceId: string; generation: number };
 type CloudSubmissionIntent = { type: 'cloud'; workspace: number | undefined; runtimeInstanceId: string; clientKind: 'QODER_CLOUD_AGENT'; scope: number };
@@ -39,6 +39,8 @@ export function RuntimeExecutionAgentForm({ instance }: { instance: RuntimeSumma
     { value: 'QODER_CLI', label: t('providers.qoder') },
     { value: 'QODER_CN_CLI', label: t('providers.qodercn') },
     { value: 'QODER_CLOUD_AGENT', label: t('providers.qca') },
+    { value: 'CLAUDE_CODE', label: t('providers.claude') },
+    { value: 'CODEX_CLI', label: t('providers.codex') },
   ];
   const cloud = kind === 'QODER_CLOUD_AGENT';
   // Catalog requests send the PAT before creation uses Web Crypto.
@@ -322,9 +324,10 @@ export function RuntimeExecutionAgentForm({ instance }: { instance: RuntimeSumma
             else {
               // Only snapshot local launch fields. Cloud credentials must never enter the mutation cache.
               const { agentId, name, clientKind, model, reasoningEffort, contextWindow, memoryMode, maxConcurrentDispatches } = values;
-              mutation.mutate({ type: 'local', values: {
-                agentId, name, clientKind, model, reasoningEffort, contextWindow, memoryMode, maxConcurrentDispatches,
-              } });
+              const executor = qoderProviderForClientKind(clientKind)
+                ? { agentId, name, clientKind, model, reasoningEffort, contextWindow, memoryMode, maxConcurrentDispatches }
+                : { agentId, name, clientKind, memoryMode, maxConcurrentDispatches };
+              mutation.mutate({ type: 'local', values: executor });
             }
           });
         }}>
@@ -381,11 +384,11 @@ export function RuntimeExecutionAgentForm({ instance }: { instance: RuntimeSumma
             <Select disabled={!cloudInputsValid || mutation.isPending} loading={cloudCatalogLoading} placeholder={t('execution.cloudAutoModel')}
               options={[{ value: 'auto', label: t('execution.cloudAutoModel') }, ...cloudModels.filter(item => item.id !== 'auto').map(item => ({ value: item.id, label: item.name }))]} />
           </Form.Item>
-        </> : <>
+        </> : provider ? <>
           <Form.Item name="model" label={t('executor:qoderModel')} rules={[{ required: true, message: t('executor:selectModel') }]}><Select<string> options={modelOptions} onChange={v => form.setFieldsValue(resolveQoderLaunchOptions(v, form.getFieldsValue()))} /></Form.Item>
           <Form.Item name="reasoningEffort" label={t('executor:reasoning')} rules={[{ required: true, message: t('executor:required') }]}><Select options={options.reasoningEfforts} /></Form.Item>
           <Form.Item name="contextWindow" label={t('executor:context')} rules={[{ required: true, message: t('executor:required') }]}><Select options={options.contextWindows} /></Form.Item>
-        </>}
+        </> : null}
         <Form.Item name="memoryMode" label={t('executor:memoryMode')} rules={[{ required: true, message: t('executor:selectMemory') }]}><Select options={[{ value: 'platform', label: t('executor:platformMemory') }, ...(!cloud ? [{ value: 'provider-local', label: t('executor:localMemory') }] : []), { value: 'none', label: t('executor:noMemory') }]} /></Form.Item>
         <Form.Item name="maxConcurrentDispatches" label={t('executor:maxConcurrent')} rules={[{ required: true, type: 'integer', min: 1, max: 9999, message: t('executor:concurrentValidation') }]} extra={cloud ? t('execution.cloudConcurrencyHelp') : t('executor:concurrentHelp')}><InputNumber controls={false} min={1} max={9999} precision={0} style={{ width: '100%' }} /></Form.Item>
       </Form>

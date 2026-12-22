@@ -508,6 +508,54 @@ class McpToolServiceTest {
     }
 
     @Test
+    void managedCreationSupportsClaudeAndCodexWithoutModelConfiguration() {
+        var management = mock(com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.class);
+        ReflectionTestUtils.setField(service, "runtimeManagement", management);
+        var admin = principal(WorkspaceAccessLevel.ADMIN);
+        var actor = new com.aliyun.autowonder.runtimeinstance.RuntimeInstanceService.AuthenticatedPrincipal(WORKSPACE_ID, WORKSPACE_ID);
+        for (String[] pair : new String[][]{{"claude", "CLAUDE_CODE"}, {"codex", "CODEX_CLI"}}) {
+            when(management.createBinding(eq(actor), eq(91L), eq(USER_ID), any())).thenReturn(Map.of("executorId", "92"));
+            var args = Map.<String,Object>of("runtimeInstanceId", "91", "agentId", 5L, "requestId", "bind-" + pair[0],
+                    "provider", pair[0], "config", Map.of("name", "managed", "memoryMode", "provider-local",
+                            "maxConcurrentDispatches", 7));
+            assertEquals(Map.of("executorId", "92"), call(admin, "autowonder.create_managed_executor", args));
+            var capture = ArgumentCaptor.forClass(com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.CreateBinding.class);
+            verify(management).createBinding(eq(actor), eq(91L), eq(USER_ID), capture.capture());
+            assertEquals(pair[1], capture.getValue().executor().getClientKind());
+            assertEquals("managed", capture.getValue().executor().getName());
+            assertEquals("provider-local", capture.getValue().executor().getMemoryMode());
+            assertEquals(7, capture.getValue().executor().getMaxConcurrentDispatches());
+            assertNull(capture.getValue().executor().getModel());
+            assertNull(capture.getValue().executor().getReasoningEffort());
+            assertNull(capture.getValue().executor().getContextWindow());
+            org.mockito.Mockito.clearInvocations(management);
+        }
+        verifyNoInteractions(executorService);
+    }
+
+    @Test
+    void managedCreationRejectsModelFieldsForClaudeAndCodexBeforeServiceCalls() {
+        var management = mock(com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.class);
+        ReflectionTestUtils.setField(service, "runtimeManagement", management);
+        var admin = principal(WorkspaceAccessLevel.ADMIN);
+        for (String provider : List.of("claude", "codex")) {
+            for (String field : List.of("model", "reasoningEffort", "contextWindow")) {
+                var config = new HashMap<String,Object>();
+                config.put("name", "managed"); config.put(field, "value");
+                var args = Map.<String,Object>of("runtimeInstanceId", "91", "agentId", 5L, "requestId", "bind-bad",
+                        "provider", provider, "config", config);
+                BizException error = assertThrows(BizException.class,
+                        () -> call(admin, "autowonder.create_managed_executor", args), provider + "/" + field);
+                assertEquals(ErrorCode.MCP_TOOL_ARGUMENT_INVALID.getCode(), error.getCode(), provider + "/" + field);
+            }
+            var withSource = Map.<String,Object>of("runtimeInstanceId", "91", "agentId", 5L, "requestId", "bind-src",
+                    "provider", provider, "sourceExecutorId", 17L, "config", Map.of("name", "managed"));
+            assertThrows(BizException.class, () -> call(admin, "autowonder.create_managed_executor", withSource));
+        }
+        verifyNoInteractions(management);
+    }
+
+    @Test
     void managedRuntimeToolsRejectUnavailableProvidersAndPropagateClosedGate() {
         var management = mock(com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.class);
         ReflectionTestUtils.setField(service, "runtimeManagement", management);
@@ -7543,7 +7591,7 @@ class McpToolServiceTest {
         assertEquals(List.of("workspaceId", "agentId", "name", "clientKind"),
                 schemaFor("autowonder.create_executor").get("required"));
 
-        List<String> clientKinds = List.of("QODER_CLI", "QODER_CN_CLI");
+        List<String> clientKinds = List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE", "CODEX_CLI");
         assertEquals(clientKinds, enumValues("autowonder.create_executor", "clientKind"));
         assertEquals(clientKinds, enumValues("autowonder.get_executor_launch_options", "clientKind"));
         // 历史缺类型执行器的恢复入口与创建入口共用同一套可创建类型枚举
@@ -7799,14 +7847,16 @@ class McpToolServiceTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void listExecutorClientKindsOffersOnlyTheCreatableQoderFamily() {
+    void listExecutorClientKindsOffersTheFourCreatableKinds() {
         List<SelectOptionVO> kinds =
                 (List<SelectOptionVO>) call(principal, "autowonder.list_executor_client_kinds", Map.of());
 
-        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"),
+        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE", "CODEX_CLI"),
                 kinds.stream().map(SelectOptionVO::getValue).toList());
-        assertEquals(List.of("Qoder CLI", "Qoder CLI CN"),
+        assertEquals(List.of("Qoder CLI", "Qoder CLI CN", "Claude Code", "Codex CLI"),
                 kinds.stream().map(SelectOptionVO::getLabel).toList());
+        assertEquals(List.of("国际版 Qoder CLI 执行器", "国内版 Qoder CLI 执行器", "Claude Code 执行器", "Codex CLI 执行器"),
+                kinds.stream().map(SelectOptionVO::getDescription).toList());
         verifyNoInteractions(executorService);
     }
 
@@ -7837,12 +7887,35 @@ class McpToolServiceTest {
     }
 
     @Test
-    void getExecutorLaunchOptionsRejectsClientKindsThePageHides() {
-        BizException exception = assertThrows(BizException.class, () -> call(principal,
-                "autowonder.get_executor_launch_options", Map.of("clientKind", "CLAUDE_CODE")));
+    void getExecutorLaunchOptionsSupportsClaudeAndCodexWithoutCatalogLookup() {
+        for (String[] pair : new String[][]{{"CLAUDE_CODE", "claude"}, {"codex_cli", "codex"}}) {
+            ExecutorLaunchOptionsVO options = (ExecutorLaunchOptionsVO) call(principal,
+                    "autowonder.get_executor_launch_options", Map.of("clientKind", pair[0]));
 
-        assertEquals("27003", exception.getCode());
-        assertTrue(exception.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI"));
+            assertEquals(pair[0].toUpperCase(), options.getClientKind());
+            assertEquals(pair[1], options.getProvider());
+            assertEquals(List.of(), options.getModels());
+            assertEquals(List.of(), options.getReasoningEfforts());
+            assertEquals(List.of(), options.getContextWindows());
+            assertNull(options.getDefaultModel());
+            assertNull(options.getDefaultCreateModel());
+            assertNull(options.getDefaultReasoningEffort());
+            assertNull(options.getDefaultContextWindow());
+            assertEquals("platform", options.getDefaultMemoryMode());
+        }
+        verifyNoInteractions(providerModelCatalogService);
+    }
+
+    @Test
+    void getExecutorLaunchOptionsRejectsClientKindsThePageHides() {
+        for (String kind : List.of("CURSOR_CLI", "QODER_CLOUD_AGENT")) {
+            BizException exception = assertThrows(BizException.class, () -> call(principal,
+                    "autowonder.get_executor_launch_options", Map.of("clientKind", kind)), kind);
+
+            assertEquals("27003", exception.getCode(), kind);
+            assertTrue(exception.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE/CODEX_CLI"),
+                    exception.getMessage());
+        }
         verifyNoInteractions(providerModelCatalogService);
     }
 
@@ -7920,9 +7993,8 @@ class McpToolServiceTest {
     void createExecutorRejectsNonCreatableClientKinds() {
         McpAccessTokenService.Principal admin = principal(WorkspaceAccessLevel.ADMIN);
         List<Map<String, Object>> cases = List.of(
-                Map.of("agentId", 5L, "name", "n", "clientKind", "CLAUDE_CODE"),
-                Map.of("agentId", 5L, "name", "n", "clientKind", "CODEX_CLI"),
-                Map.of("agentId", 5L, "name", "n", "clientKind", "CURSOR_CLI"));
+                Map.of("agentId", 5L, "name", "n", "clientKind", "CURSOR_CLI"),
+                Map.of("agentId", 5L, "name", "n", "clientKind", "QODER_CLOUD_AGENT"));
 
         for (Map<String, Object> args : cases) {
             BizException exception = assertThrows(BizException.class,
@@ -8342,7 +8414,7 @@ class McpToolServiceTest {
 
         List<SelectOptionVO> kinds =
                 (List<SelectOptionVO>) call(admin, "autowonder.list_executor_client_kinds", Map.of());
-        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"),
+        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE", "CODEX_CLI"),
                 kinds.stream().map(SelectOptionVO::getValue).toList());
     }
 

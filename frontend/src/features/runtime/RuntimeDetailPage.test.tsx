@@ -186,6 +186,31 @@ describe('RuntimeDetailPage', () => {
     expect(bare).toHaveTextContent('6');
   });
 
+  it('renders Claude Code and Codex CLI bindings with provider and version but no edit action', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Space', description: '' }, 'ADMIN');
+    server.use(http.get('/api/runtime-instances/9', () => HttpResponse.json({ success: true, data: {
+      instance: { runtimeInstanceId: '9', displayName: 'Alpha', installationId: 'a', lifecycleState: 'READY', admissionState: 'OPEN', managerOnline: true },
+      bindings: [
+        { executorId: '50', agentId: '2', agentName: 'Claude Dev', name: 'Claude worker', model: null, maxConcurrentDispatches: 4, providerId: 'claude', desiredState: 'READY', online: true, configVersion: '1', observedConfigVersion: '1', workerVersion: '0.4.15-1' },
+        { executorId: '51', agentId: '3', agentName: 'Codex Dev', name: 'Codex worker', model: null, maxConcurrentDispatches: 5, providerId: 'codex', desiredState: 'READY', online: true, configVersion: '1', observedConfigVersion: '1', workerVersion: '0.4.15-1' },
+      ],
+      operations: [], qualification: {},
+    } })));
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter initialEntries={['/runtimes/9']}><Routes><Route path="/runtimes/:id" element={<RuntimeDetailPage />} /></Routes></MemoryRouter></QueryClientProvider>);
+    for (const [name, agent, provider] of [
+      ['Claude worker', 'Claude Dev', 'claude'],
+      ['Codex worker', 'Codex Dev', 'codex'],
+    ]) {
+      const row = (await screen.findByText(name)).closest('tr')!;
+      expect(row).toHaveTextContent(agent);
+      expect(row).toHaveTextContent(provider);
+      expect(row).toHaveTextContent('0.4.15-1');
+      expect(row).toHaveTextContent('尚未上报');
+      expect(within(row).queryByRole('button', { name: '编辑配置' })).not.toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: '删除执行智能体' })).toBeEnabled();
+    }
+  });
+
   describe('logical deletion', () => {
     afterEach(() => { vi.restoreAllMocks(); });
     const ok = (data: unknown) => HttpResponse.json({ success: true, data });

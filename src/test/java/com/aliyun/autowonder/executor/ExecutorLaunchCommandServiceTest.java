@@ -199,6 +199,23 @@ class ExecutorLaunchCommandServiceTest {
     }
 
     @Test
+    void codexClientKindDropsQoderOnlyFlagsAndModelValues() {
+        ExecutorLaunchCommandVO vo = build("awexec_plain", "CODEX_CLI", "provider-local", "qmodel_latest",
+                "medium", "260000", "posix", false, null);
+
+        assertEquals("codex", vo.getProvider());
+        assertEquals("NODE_USE_SYSTEM_CA=1 npx -y @alicloud/autowonder@" + RUNTIME_VERSION + " connect"
+                + " --ws-url " + WS_URL
+                + " --token awexec_plain"
+                + " --executor-id 9"
+                + " --provider codex"
+                + " --memory-mode provider-local --max-tasks 10", vo.getCommand());
+        assertNull(vo.getModel());
+        assertNull(vo.getReasoningEffort());
+        assertNull(vo.getContextWindow());
+    }
+
+    @Test
     void unknownClientKindFallsBackToTheClaudeProviderLikeThePage() {
         ExecutorLaunchCommandVO vo = build("awexec_plain", "MYSTERY_CLI", "platform", null,
                 null, null, "posix", false, null);

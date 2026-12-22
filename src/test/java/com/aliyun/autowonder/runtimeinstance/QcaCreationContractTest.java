@@ -18,7 +18,11 @@ class QcaCreationContractTest {
         assertDoesNotThrow(() -> ExecutorService.class.getMethod("createManaged", long.class,
                 CreateExecutorRequest.class, long.class, long.class));
         assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("QODER_CLOUD_AGENT"));
+        assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind("CLAUDE_CODE"));
+        assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind("CODEX_CLI"));
         assertEquals("qca", ExecutorLaunchOptionsService.resolveProvider("QODER_CLOUD_AGENT"));
+        assertEquals("claude", ExecutorLaunchOptionsService.resolveProvider("CLAUDE_CODE"));
+        assertEquals("codex", ExecutorLaunchOptionsService.resolveProvider("CODEX_CLI"));
     }
     @Test void authorizationHasPrivateProviderCredentialsWithoutChangingLegacyWire() {
         assertTrue(java.util.Arrays.stream(RuntimeInstanceService.NativeBindingAuthorization.class.getRecordComponents())

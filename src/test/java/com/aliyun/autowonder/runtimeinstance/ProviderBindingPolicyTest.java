@@ -150,7 +150,7 @@ class ProviderBindingPolicyTest {
         assertFalse(policy.eligible(20,false,Set.of("conversation")));
         assertFalse(policy.eligible(20,true,Set.of("conversation")));
         assertFalse(policy.eligible(20,false,Set.of("task","conversation")));
-        for(String provider:List.of("qoder","qodercn")) {
+        for(String provider:List.of("qoder","qodercn","claude","codex")) {
             row.setProviderId(provider);row.setProviderIdentity(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(config(provider)));
             assertTrue(policy.verified(config(provider)));
             assertTrue(policy.eligible(20,false,Set.of("task","conversation")));
@@ -212,6 +212,17 @@ class ProviderBindingPolicyTest {
         org.mockito.Mockito.when(executors.findById(20L)).thenReturn(binding);
         var policy=new ProviderBindingPolicy(executors,null,null,null,null);
         assertFalse(policy.usesFullDispatchCapacity(20));
+    }
+    @Test void localVerifiedCatalogIncludesClaudeAndCodexButRejectsUnknownProvidersAndNonLocalOrV2() {
+        var policy=new ProviderBindingPolicy(null,null,null,null,null);
+        for(String provider:List.of("qoder","qodercn","claude","codex"))
+            assertTrue(policy.verified(config(provider)),provider);
+        for(String provider:List.of("cursor","qca","unknown")) assertFalse(policy.verified(config(provider)),provider);
+        var remote=new ManagedProtocol.EnvironmentRef("remote","root-a",List.of());
+        for(String provider:List.of("claude","codex")) {
+            assertFalse(policy.verified(new ProviderBindingPolicy.ProviderConfig(provider,"account-a",remote,"v1")),provider);
+            assertFalse(policy.verified(new ProviderBindingPolicy.ProviderConfig(provider,"account-a",local,"v2")),provider);
+        }
     }
     @Test void unsupportedCapabilitiesRejectedBeforeDispatch() {
         var descriptor = new ProviderBindingPolicy.Descriptor("provider-a", "v1", Set.of("conversation"), true);

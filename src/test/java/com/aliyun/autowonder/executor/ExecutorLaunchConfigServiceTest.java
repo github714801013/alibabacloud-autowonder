@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -827,12 +828,42 @@ class ExecutorLaunchConfigServiceTest {
     }
 
     @Test
-    void updateConfig_rejects_a_recovery_kind_outside_the_creatable_set() {
-        when(executorDao.findById(9L)).thenReturn(executor(9L, null, null, 1));
+    void updateConfig_recovery_supports_claude_and_codex_without_storing_model_fields() {
+        for (String[] pair : new String[][]{{"claude_code", "CLAUDE_CODE"}, {"CODEX_CLI", "CODEX_CLI"}}) {
+            when(executorDao.findById(9L)).thenReturn(executor(9L, null, null, 1));
+            when(executorDao.updateLaunchConfigWithClientKind(eq(9L), eq(TENANT), anyString(), eq(pair[1]),
+                    eq(1), eq(USER))).thenReturn(1);
 
-        BizException ex = assertThrows(BizException.class, () -> service.updateConfig(9L, TENANT,
-                recoveryReq("CLAUDE_CODE", 1, "platform", "qmodel_38max", "medium", "260000"), USER));
-        assertEquals("17009", ex.getCode());
+            ExecutorLaunchConfigVO vo = service.updateConfig(9L, TENANT,
+                    recoveryReq(pair[0], 1, "provider-local", "qmodel_38max", "medium", "260000"), USER);
+
+            assertNull(vo.getModel());
+            assertNull(vo.getReasoningEffort());
+            assertNull(vo.getContextWindow());
+            assertEquals("provider-local", vo.getMemoryMode());
+            assertEquals(2, vo.getVersion());
+            ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
+            verify(executorDao).updateLaunchConfigWithClientKind(eq(9L), eq(TENANT), json.capture(), eq(pair[1]),
+                    eq(1), eq(USER));
+            assertFalse(json.getValue().contains("model"), json.getValue());
+            assertFalse(json.getValue().contains("reasoningEffort"), json.getValue());
+            assertFalse(json.getValue().contains("contextWindow"), json.getValue());
+            assertTrue(json.getValue().contains("\"memoryMode\":\"provider-local\""), json.getValue());
+            verify(executorDao, never()).updateLaunchConfig(anyLong(), anyLong(), anyString(), anyInt(), anyLong());
+            reset(executorDao);
+        }
+        verify(modelCatalogService, never()).read(anyLong(), anyString());
+    }
+
+    @Test
+    void updateConfig_rejects_a_recovery_kind_outside_the_creatable_set() {
+        for (String kind : List.of("CURSOR_CLI", "QODER_CLOUD_AGENT")) {
+            when(executorDao.findById(9L)).thenReturn(executor(9L, null, null, 1));
+
+            BizException ex = assertThrows(BizException.class, () -> service.updateConfig(9L, TENANT,
+                    recoveryReq(kind, 1, "platform", "qmodel_38max", "medium", "260000"), USER));
+            assertEquals("17009", ex.getCode(), kind);
+        }
         verify(executorDao, never()).updateLaunchConfig(anyLong(), anyLong(), anyString(), anyInt(), anyLong());
         verify(executorDao, never()).updateLaunchConfigWithClientKind(anyLong(), anyLong(), anyString(), anyString(),
                 anyInt(), anyLong());

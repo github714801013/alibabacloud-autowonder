@@ -395,7 +395,7 @@ public class RuntimeManagementService {
         request.executor().setClientKind(kind);
         String requestHash;
         try { requestHash=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(new ObjectMapper().writeValueAsBytes(request.executor()))); } catch(java.io.IOException | java.security.GeneralSecurityException e) { throw new IllegalArgumentException("invalid binding request",e); }
-        String provider=switch(kind) {case "QODER_CLI" -> "qoder";case "QODER_CN_CLI" -> "qodercn";default -> throw new IllegalArgumentException("verified local provider required");};
+        String provider=switch(kind) {case "QODER_CLI" -> "qoder";case "QODER_CN_CLI" -> "qodercn";case "CLAUDE_CODE" -> "claude";case "CODEX_CLI" -> "codex";default -> throw new IllegalArgumentException("verified local provider required");};
         var existing=jdbc.queryForList("SELECT id,agent_id,name,client_kind,runtime_binding_request_sha256 FROM executor WHERE tenant_id=? AND runtime_instance_id=? AND runtime_binding_request_id=?",actor.tenantId(),id,request.requestId());
         if(!existing.isEmpty()) {
             var old=existing.get(0);
