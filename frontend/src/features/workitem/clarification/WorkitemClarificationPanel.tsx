@@ -1019,6 +1019,10 @@ export function WorkitemClarificationPanel({
         content: text,
         clientMessageId: api.createClientMessageId(),
       });
+      if (drafts.answer.value?.requestId === requestId) {
+        drafts.answer.set();
+        if (questionScopeRef.current === questionScope) setAnswerDraft(undefined);
+      }
       setSettledElicitationIds((prev) => new Set(prev).add(requestId));
       return true;
     } catch {
@@ -1027,7 +1031,7 @@ export function WorkitemClarificationPanel({
     } finally {
       setReplyingRequestId(null);
     }
-  }, [conversationId, submitMutation]);
+  }, [conversationId, submitMutation, drafts, questionScope]);
 
   const handleReplyElicitation = useCallback(
     (requestId: string, reply: ElicitationReply) => {

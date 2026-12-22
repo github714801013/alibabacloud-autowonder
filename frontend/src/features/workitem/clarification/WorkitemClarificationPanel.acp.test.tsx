@@ -1677,9 +1677,12 @@ describe('超时答题卡的保留与文本回复', () => {
       ),
     );
     fireEvent.click(screen.getByTestId('elicitation-option-q0-1'));
+    await screen.findByTestId('elicitation-wizard-mcpq-late');
+    expect(screen.getByText('草稿尚未提交')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('elicitation-submit-mcpq-late'));
     await waitFor(() => expect(sentContent).toBe('Q1 首选技术栈：Vite + Spring'));
     await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-mcpq-late')).toBeNull());
+    expect(screen.queryByText('草稿尚未提交')).toBeNull();
   });
 
   it('刷新后从剩余的待答卡恢复最新一张超时平台提问', async () => {
