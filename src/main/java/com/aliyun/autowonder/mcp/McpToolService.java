@@ -4768,6 +4768,7 @@ public class McpToolService {
                     context.userId(),sourceId,new com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.CreateBinding(
                             requiredString(args,"requestId"),agentId,request));
         }
+        // claude/codex 使用目标机默认模型，调用方显式传入模型相关字段时直接拒绝，避免静默忽略。
         if(("claude".equals(provider)||"codex".equals(provider))
                 &&(raw.containsKey("model")||raw.containsKey("reasoningEffort")||raw.containsKey("contextWindow")))
             throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);

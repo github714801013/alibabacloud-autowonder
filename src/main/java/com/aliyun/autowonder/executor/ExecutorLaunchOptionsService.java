@@ -185,6 +185,7 @@ public class ExecutorLaunchOptionsService {
                 SystemMessages.render("executor.option.memory." + option.getValue().replace('-', '_') + ".label", null, option.getLabel()),
                 SystemMessages.render("executor.option.memory." + option.getValue().replace('-', '_') + ".description", null, option.getDescription()))).toList());
         vo.setDefaultMemoryMode(DEFAULT_MEMORY_MODE);
+        // 非 Qoder 客户端沿用目标机 CLI 默认模型，不返回模型、推理档位与上下文窗口选项。
         if (!isQoderFamily(provider)) {
             vo.setModels(List.of());
             vo.setReasoningEfforts(List.of());
