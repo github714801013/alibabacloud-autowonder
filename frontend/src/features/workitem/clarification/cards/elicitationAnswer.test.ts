@@ -17,6 +17,11 @@ describe('computeElicitationContent', () => {
     expect(computeElicitationContent(fields, { q0: 'A' }, {})).toEqual({ q0: 'A' });
   });
 
+  it('single-select: 选真实项时忽略保留的其他想法文本', () => {
+    const fields = [f({ control: 'select', options: [{ value: 'A', label: 'A' }] })];
+    expect(computeElicitationContent(fields, { q0: 'A' }, { q0: '自定义方案' })).toEqual({ q0: 'A' });
+  });
+
   it('multiselect: 自定义值原样追加到数组末尾，不添加会改变含义的前缀', () => {
     const fields = [f({ control: 'multiselect', options: [{ value: 'A', label: 'A' }] })];
     expect(computeElicitationContent(fields, { q0: ['A', OTHER_SENTINEL] }, { q0: 'cn-beijing' }))
@@ -26,6 +31,7 @@ describe('computeElicitationContent', () => {
   it('multiselect: 未勾其他想法则只回传已选', () => {
     const fields = [f({ control: 'multiselect', options: [{ value: 'A', label: 'A' }] })];
     expect(computeElicitationContent(fields, { q0: ['A'] }, {})).toEqual({ q0: ['A'] });
+    expect(computeElicitationContent(fields, { q0: ['A'] }, { q0: '其他' })).toEqual({ q0: ['A'] });
   });
 
   it('text: 原值逐字回传', () => {
@@ -68,6 +74,15 @@ describe('computeElicitationText', () => {
     ];
     expect(computeElicitationText(fields, { a: 'java', q2: '带 空格' }, {}))
       .toBe('Q1：Java\nQ2：带 空格');
+  });
+
+  it('未选「其他想法」时文本不含保留的其他想法内容', () => {
+    const fields = [
+      f({ name: 'a', label: '方案', control: 'select', options: [{ value: 'x', label: 'X' }] }),
+      f({ name: 'b', label: '范围', control: 'multiselect', options: [{ value: 'web', label: '前端' }] }),
+    ];
+    expect(computeElicitationText(fields, { a: 'x', b: ['web'] }, { a: '残留自定义', b: '残留多选' }))
+      .toBe('Q1 方案：X\nQ2 范围：前端');
   });
 
   it('单选「其他想法」用自填文本；多选勾其他但填字为空时只保留真实项', () => {

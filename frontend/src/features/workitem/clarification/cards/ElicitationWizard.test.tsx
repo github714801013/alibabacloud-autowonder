@@ -122,6 +122,37 @@ describe('ElicitationWizard', () => {
     });
   });
 
+  it('单选切到真实选项后保留「有其他想法」已输入内容', () => {
+    render(<ElicitationWizard requestId="r1" schema={schema} onReply={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-other'));
+    fireEvent.change(screen.getByTestId('elicitation-other-input-q0'), { target: { value: '自定义' } });
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    advance();
+    fireEvent.click(stepDot(0));
+    expect(screen.queryByTestId('elicitation-other-input-q0')).toBeNull();
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-other'));
+    expect(screen.getByTestId('elicitation-other-input-q0')).toHaveValue('自定义');
+  });
+
+  it('保留的其他想法内容在选中真实选项提交时不进入答案', () => {
+    const onReply = vi.fn();
+    render(<ElicitationWizard requestId="r1" schema={schema} onReply={onReply} />);
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-other'));
+    fireEvent.change(screen.getByTestId('elicitation-other-input-q0'), { target: { value: '自定义' } });
+    fireEvent.click(screen.getByTestId('elicitation-option-q0-0'));
+    advance();
+    fireEvent.click(screen.getByTestId('elicitation-option-q1-0'));
+    fireEvent.click(next());
+    settle();
+    clickSubmit();
+    fireEvent.click(screen.getByTestId('elicitation-confirm-submit-r1'));
+    expect(onReply).toHaveBeenCalledWith({
+      action: 'accept',
+      content: { q0: 'A', q1: ['C'] },
+      text: 'Q1 <b>技术栈</b>：A\nQ2 交付物：C',
+    });
+  });
+
   it('选「有其他想法」但空值，必填拦下并提示', () => {
     const onReply = vi.fn();
     render(<ElicitationWizard requestId="r1" schema={schema} onReply={onReply} />);

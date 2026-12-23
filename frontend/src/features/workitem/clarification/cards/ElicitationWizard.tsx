@@ -6,7 +6,6 @@ import { elicitationMessage, parseElicitationSchema } from './schemaForm';
 import { ElicitationField } from './ElicitationField';
 import type { ElicitationReply } from './ElicitationCard';
 import {
-  OTHER_SENTINEL,
   computeElicitationContent,
   computeElicitationText,
   isFieldAnswered,
@@ -147,13 +146,11 @@ export function ElicitationWizard({
     return next;
   });
 
-  const handleValueChange = (name: string, control: string, value: unknown) => {
+  const handleValueChange = (name: string, value: unknown) => {
     const next = { ...values, [name]: value };
     setValues(next);
-    // 单选改选真实项即与「有其他想法」互斥，清空补充文本。
-    const other = control === 'select' && value !== OTHER_SENTINEL ? { ...otherText, [name]: '' } : otherText;
-    setOtherText(other);
-    onDraftChange?.({ values: next, otherText: other });
+    // 单选切到真实选项时保留「有其他想法」已输入内容，重新选回无需再输。
+    onDraftChange?.({ values: next, otherText });
     clearError(name);
   };
 
@@ -317,7 +314,7 @@ export function ElicitationWizard({
               otherText={otherText[field.name] ?? ''}
               error={fieldErrors[field.name] ? validateElicitation([field], values, otherText).errors[field.name] : undefined}
               disabled={submitting}
-              onValueChange={(value) => handleValueChange(field.name, field.control, value)}
+              onValueChange={(value) => handleValueChange(field.name, value)}
               onOtherTextChange={(text) => handleOtherTextChange(field.name, text)}
               onPickOption={field.control === 'select' ? () => handlePickOption(stepIndex) : undefined}
             />
