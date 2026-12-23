@@ -119,14 +119,15 @@
         ORDER BY e.id ASC
     </select>
 
-    <!-- 按 dispatch 与数字人取活动时间最大值并回连原始事件行，保留并列最大时间的行。 -->
+    <!-- 按 dispatch 与数字人取活动时间最大值并回连原始事件行，保留并列最大时间的行。
+         dispatch IN × 活动事件类型 IN 的组合会让优化器默认全表扫描，必须显式使用 idx_dispatch_event_type。 -->
     <select id="selectMaxActivityEventsByAgent" resultMap="runtimeEventMap">
-        SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
+        SELECT /*+ INDEX(e idx_dispatch_event_type) */ e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
             CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
             e.event_time, e.gmt_create
         FROM dispatch_runtime_event e
         JOIN (
-            SELECT dispatch_id, agent_id, MAX(COALESCE(event_time, gmt_create)) AS max_time
+            SELECT /*+ INDEX(dispatch_runtime_event idx_dispatch_event_type) */ dispatch_id, agent_id, MAX(COALESCE(event_time, gmt_create)) AS max_time
             FROM dispatch_runtime_event
             WHERE tenant_id = #{tenantId}
               AND dispatch_id IN

@@ -132,6 +132,8 @@ class DeliveryProgressEventDaoContractTest {
         String maxActivity = normalize(config.getMappedStatement(
                 DeliveryProgressEventDao.class.getName() + ".selectMaxActivityEventsByAgent").getBoundSql(params).getSql());
         assertTrue(maxActivity.contains("MAX(COALESCE(event_time, gmt_create)) AS max_time"));
+        assertTrue(maxActivity.contains("/*+ INDEX(e idx_dispatch_event_type) */"));
+        assertTrue(maxActivity.contains("/*+ INDEX(dispatch_runtime_event idx_dispatch_event_type) */"));
         assertTrue(maxActivity.contains("GROUP BY dispatch_id, agent_id"));
         assertTrue(maxActivity.contains("COALESCE(e.event_time, e.gmt_create) = max_activity.max_time"));
         assertTrue(maxActivity.contains("ORDER BY e.id ASC"));
