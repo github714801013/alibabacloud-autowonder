@@ -436,7 +436,8 @@ class DiscussionChiefServiceTest {
         failed.setId(7L);
         failed.setStatus("FAILED");
         when(turns.findByExternalMsgId(eq(1L), anyString())).thenReturn(failed);
-        assertThrows(BizException.class, () -> service.ask(1L, 5L, "key-a", "SUMMARY"));
+        var failure = assertThrows(BizException.class, () -> service.ask(1L, 5L, "key-a", "SUMMARY"));
+        assertEquals("discussion.error.chief_failed", failure.getMessageKey());
 
         AgentConversationTurnDO inbound = new AgentConversationTurnDO();
         inbound.setId(7L);
@@ -455,6 +456,97 @@ class DiscussionChiefServiceTest {
                         null, null, "c", 1L, false));
 
         assertNotNull(service.ask(1L, 5L, "key-a", "SUMMARY").get("message"));
+    }
+
+    @Test
+    void turnThatOutlivesTheRequestIsPublishedInTheBackground() {
+        stubChiefReply("unused");
+        AgentConversationTurnDO inbound = new AgentConversationTurnDO();
+        inbound.setId(7L);
+        inbound.setStatus("PROCESSING");
+        when(turns.findByExternalMsgId(eq(1L), anyString())).thenReturn(inbound);
+        when(turns.listTurnsByConversation(1L, 100L)).thenReturn(List.of());
+        var fastService = fastService(60_000L);
+
+        Map<String, Object> pending = fastService.ask(1L, 5L, "key-a", "SUMMARY");
+
+        assertEquals(true, pending.get("pending"));
+        assertTrue(((String) pending.get("requestId")).startsWith("discussion-chief:100:"));
+        verify(discussions, never()).appendChiefMessage(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
+                anyLong(), anyString(), anyString());
+
+        AgentConversationTurnDO outbound = new AgentConversationTurnDO();
+        outbound.setDirection("OUT");
+        outbound.setStatus("SUCCESS");
+        outbound.setSourceInboundTurnId(7L);
+        outbound.setContent("迟到的结论");
+        when(turns.listTurnsByConversation(1L, 100L)).thenReturn(List.of(outbound));
+        var message = new DiscussionService.MessageView(55L, "CHIEF", 3L, "CHIEF_SUMMARY", "迟到的结论",
+                null, null, "chief-x", 1L, false);
+        when(discussions.appendChiefMessage(eq(1L), eq(100L), eq(3L), eq(DiscussionChiefService.KIND_SUMMARY),
+                eq("迟到的结论"), eq(1L), anyString(), anyString())).thenReturn(message);
+
+        fastService.completePendingReplies();
+        fastService.completePendingReplies();
+
+        verify(discussions, times(1)).appendChiefMessage(eq(1L), eq(100L), eq(3L),
+                eq(DiscussionChiefService.KIND_SUMMARY), eq("迟到的结论"), eq(1L), anyString(), anyString());
+    }
+
+    @Test
+    void failedPendingPublicationIsRetriedWithoutLosingTheReply() {
+        stubChiefReply("unused");
+        AgentConversationTurnDO inbound = new AgentConversationTurnDO();
+        inbound.setId(7L);
+        inbound.setStatus("PROCESSING");
+        when(turns.findByExternalMsgId(eq(1L), anyString())).thenReturn(inbound);
+        when(turns.listTurnsByConversation(1L, 100L)).thenReturn(List.of());
+        var fastService = fastService(60_000L);
+        assertEquals(true, fastService.ask(1L, 5L, "key-a", "SUMMARY").get("pending"));
+
+        AgentConversationTurnDO outbound = new AgentConversationTurnDO();
+        outbound.setDirection("OUT");
+        outbound.setStatus("SUCCESS");
+        outbound.setSourceInboundTurnId(7L);
+        outbound.setContent("迟到的结论");
+        when(turns.listTurnsByConversation(1L, 100L)).thenReturn(List.of(outbound));
+        var message = new DiscussionService.MessageView(55L, "CHIEF", 3L, "CHIEF_SUMMARY", "迟到的结论",
+                null, null, "chief-x", 1L, false);
+        when(discussions.appendChiefMessage(eq(1L), eq(100L), eq(3L), eq(DiscussionChiefService.KIND_SUMMARY),
+                eq("迟到的结论"), eq(1L), anyString(), anyString()))
+                .thenThrow(new IllegalStateException("transient")).thenReturn(message);
+
+        fastService.completePendingReplies();
+        fastService.completePendingReplies();
+
+        verify(discussions, times(2)).appendChiefMessage(eq(1L), eq(100L), eq(3L),
+                eq(DiscussionChiefService.KIND_SUMMARY), eq("迟到的结论"), eq(1L), anyString(), anyString());
+    }
+
+    @Test
+    void expiredPendingReplyIsDiscarded() throws InterruptedException {
+        stubChiefReply("迟到的结论");
+        when(turns.listTurnsByConversation(1L, 100L)).thenReturn(List.of());
+        var fastService = fastService(20L);
+        assertEquals(true, fastService.ask(1L, 5L, "key-a", "SUMMARY").get("pending"));
+
+        Thread.sleep(30L);
+        AgentConversationTurnDO outbound = new AgentConversationTurnDO();
+        outbound.setDirection("OUT");
+        outbound.setStatus("SUCCESS");
+        outbound.setSourceInboundTurnId(7L);
+        outbound.setContent("迟到的结论");
+        when(turns.listTurnsByConversation(1L, 100L)).thenReturn(List.of(outbound));
+        fastService.completePendingReplies();
+
+        verify(discussions, never()).appendChiefMessage(anyLong(), anyLong(), anyLong(), anyString(), anyString(),
+                anyLong(), anyString(), anyString());
+    }
+
+    private DiscussionChiefService fastService(long pendingReplyTimeoutMillis) {
+        return new DiscussionChiefService(discussions, workitems, readiness, agentDao, conversations, turns,
+                conversationService, executorRouter, domainGuard, transactions, branding,
+                new DiscussionSpec(clarifications, documents), files, 1L, 20L, pendingReplyTimeoutMillis);
     }
 
     @Test

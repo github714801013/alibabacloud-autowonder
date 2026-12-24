@@ -62,6 +62,16 @@ const chiefActions = [
   ['PROPOSE', 'chiefPropose'],
   ['SYNC_COMMENT', 'syncComment'],
 ] as const;
+const PENDING_REPLY_TIMEOUT_MS = 30 * 60_000;
+const CHIEF_MESSAGE_KIND: Record<ChiefAction | 'SYNC_COMMENT', string> = {
+  REPLY: 'CHIEF_REPLY',
+  SUMMARY: 'CHIEF_SUMMARY',
+  SCOPE: 'CHIEF_SCOPE',
+  PROPOSE: 'CHIEF_PROPOSAL',
+  SYNC_COMMENT: 'CHIEF_SUMMARY',
+};
+type ActiveAgent = AgentMention & { replyTo?: number; expiresAt?: number };
+type PendingChief = { action: ChiefAction | 'SYNC_COMMENT'; afterId: number; sourceMessageId?: number; requestId?: string; expiresAt: number };
 type ApprovalSubmitStage = 'classify' | 'freeze' | 'openRound' | 'refresh';
 
 const presenceIcons = {
@@ -218,7 +228,7 @@ export function DiscussionPage() {
   const focusAfterSend = useRef(false);
   const [agentMentions, setAgentMentions] = useState<AgentMention[]>([]);
   const [openMentions, setOpenMentions] = useState<{ key: string; value: string; label: string }[] | null>(null);
-  const [activeAgents, setActiveAgents] = useState<AgentMention[]>([]);
+  const [activeAgents, setActiveAgents] = useState<ActiveAgent[]>([]);
   const [memberMentions, setMemberMentions] = useState<MemberMention[]>([]);
   const [attachmentFiles, setAttachmentFiles] = useState<UploadFile[]>([]);
   const [keyword, setKeyword] = useState('');
@@ -238,9 +248,11 @@ export function DiscussionPage() {
   const [inviteeId, setInviteeId] = useState<number | null>(null);
   const [proposals, setProposals] = useState<DiscussionProposal[]>([]);
   const [activeChiefAction, setActiveChiefAction] = useState<ChiefAction | 'SYNC_COMMENT' | null>(null);
-  const chiefBusy = activeChiefAction !== null;
+  const [pendingChief, setPendingChief] = useState<PendingChief | null>(null);
+  const chiefBusy = activeChiefAction !== null || pendingChief !== null;
   const [syncResult, setSyncResult] = useState<'synced' | 'alreadySynced' | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
+  const [latestMessages, setLatestMessages] = useState<DiscussionMessage[]>([]);
   const linkedWorkspaceId = Number(searchParams.get('workspaceId') || 0);
   const workspaceReady = !!workspaceId && (!(linkedWorkspaceId > 0) || workspaceId === linkedWorkspaceId);
   const targetMessageId = Number(searchParams.get('message') || 0);
@@ -300,6 +312,7 @@ export function DiscussionPage() {
       if (loadedRef.current && (targetMessageRef.current || !nearBottom)
         && rows.some((row) => row.id > (messagesRef.current.at(-1)?.id ?? 0))) setNewMessages(true);
       if (!targetMessageRef.current) setMessages((previous) => mergeMessages(previous, rows));
+      else setLatestMessages(rows);
       setProposals(latestProposals);
       loadedRef.current = true;
       const approval = detail.workitem
@@ -342,6 +355,8 @@ export function DiscussionPage() {
     setActiveAgents([]);
     focusAfterSend.current = false;
     setActiveChiefAction(null);
+    setPendingChief(null);
+    setLatestMessages([]);
     setBusy(false);
     setAttachmentFiles([]);
     setNewMessages(false);
@@ -353,6 +368,48 @@ export function DiscussionPage() {
       if (refreshPendingRef.current?.scope === scope) refreshPendingRef.current = null;
     };
   }, [load, resetSearch]);
+
+  const pendingObservedMessages = targetMessageId ? latestMessages : messages;
+
+  useEffect(() => {
+    if (!pendingChief) return;
+    const arrived = pendingObservedMessages.some((message) => message.senderType === 'CHIEF'
+      && message.kind === CHIEF_MESSAGE_KIND[pendingChief.action]
+      && (pendingChief.requestId
+        ? message.requestId === pendingChief.requestId
+        : message.id > pendingChief.afterId
+          && (pendingChief.action !== 'REPLY' || message.replyToId === pendingChief.sourceMessageId)));
+    if (!arrived) return;
+    if (pendingChief.action === 'SYNC_COMMENT') setSyncResult('synced');
+    setPendingChief(null);
+  }, [pendingObservedMessages, pendingChief]);
+
+  useEffect(() => {
+    if (!activeAgents.some((agent) => agent.replyTo != null)) return;
+    setActiveAgents((current) => {
+      const remaining = current.filter((agent) => agent.replyTo == null || !pendingObservedMessages.some((message) =>
+        message.kind === 'AGENT_REPLY' && message.senderType === 'AGENT'
+        && message.replyToId === agent.replyTo && message.senderId === agent.id));
+      return remaining.length === current.length ? current : remaining;
+    });
+  }, [pendingObservedMessages, activeAgents]);
+
+  useEffect(() => {
+    const deadlines = [
+      ...(pendingChief ? [pendingChief.expiresAt] : []),
+      ...activeAgents.flatMap((agent) => agent.expiresAt != null ? [agent.expiresAt] : []),
+    ];
+    if (deadlines.length === 0) return;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setPendingChief((current) => current && current.expiresAt <= now ? null : current);
+      setActiveAgents((current) => {
+        const remaining = current.filter((agent) => agent.expiresAt == null || agent.expiresAt > now);
+        return remaining.length === current.length ? current : remaining;
+      });
+    }, Math.max(0, Math.min(...deadlines) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [pendingChief, activeAgents]);
 
   // Upgrade old address-bar links only after the server confirms the discussion's workspace.
   useEffect(() => {
@@ -529,20 +586,31 @@ export function DiscussionPage() {
   const runAgents = async (agents: AgentMention[], messageId: number) => {
     setActiveAgents((current) => [...current, ...agents]);
     await Promise.all(agents.map(async (agent) => {
+      let awaitingReply = false;
       try {
         const reply = await discussionApi.agentReply(key, messageId, agent.id);
-        if (currentScopeRef.current === scope) setMessages((current) => mergeMessages(current, [reply]));
+        if (currentScopeRef.current !== scope) return;
+        if (reply) {
+          setMessages((current) => mergeMessages(current, [reply]));
+        } else {
+          awaitingReply = true;
+          setActiveAgents((current) => current.map((item) => item === agent
+            ? { ...item, replyTo: messageId, expiresAt: Date.now() + PENDING_REPLY_TIMEOUT_MS } : item));
+        }
       } catch (failure) {
         if (currentScopeRef.current === scope) setError(failure instanceof ApiError
           ? failure.message : t('agentFailed', { name: agent.name }));
       } finally {
-        if (currentScopeRef.current === scope) setActiveAgents((current) => current.filter((item) => item !== agent));
+        if (!awaitingReply && currentScopeRef.current === scope) {
+          setActiveAgents((current) => current.filter((item) => item !== agent));
+        }
       }
     }));
   };
 
   const runChief = async (action: ChiefAction | 'SYNC_COMMENT', sourceMessageId?: number) => {
     if (!canUseChief || chiefBusy) return;
+    const baseline = messagesRef.current.at(-1)?.id ?? 0;
     setActiveChiefAction(action);
     setSyncResult(null);
     setError(null);
@@ -550,6 +618,11 @@ export function DiscussionPage() {
       const result = sourceMessageId ? await discussionApi.chief(key, action, sourceMessageId)
         : await discussionApi.chief(key, action);
       if (currentScopeRef.current !== scope) return;
+      if (result.pending) {
+        setPendingChief({ action, afterId: baseline, sourceMessageId,
+          requestId: result.requestId, expiresAt: Date.now() + PENDING_REPLY_TIMEOUT_MS });
+        return;
+      }
       if (action === 'SYNC_COMMENT') setSyncResult(result.alreadySynced ? 'alreadySynced' : 'synced');
       await load().catch(() => undefined);
     } catch (failure) {

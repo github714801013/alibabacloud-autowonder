@@ -1421,6 +1421,76 @@ describe('DiscussionPage', () => {
     await waitFor(() => expect(screen.queryByText('Chief 正在处理讨论…')).not.toBeInTheDocument());
   });
 
+  it('keeps waiting after a pending Chief response and shows the reply when it arrives', async () => {
+    vi.mocked(discussionApi.chief).mockResolvedValueOnce({ pending: true, requestId: 'discussion-chief:100:req1' });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: '总结讨论' }));
+    await waitFor(() => expect(discussionApi.chief).toHaveBeenCalledWith('key-a', 'SUMMARY'));
+    expect(await screen.findByText('Chief 正在处理讨论…')).toBeVisible();
+    expect(screen.queryByText('Chief 任务失败，请检查就绪状态')).not.toBeInTheDocument();
+
+    vi.mocked(discussionApi.messages).mockResolvedValue([
+      ...messages,
+      { ...messages[0], id: 29, senderType: 'CHIEF', kind: 'CHIEF_SUMMARY', content: '别人的总结',
+        requestId: 'discussion-chief:100:other' },
+    ]);
+    fireEvent(window, new Event('focus'));
+    expect(await screen.findByText('别人的总结')).toBeInTheDocument();
+    expect(screen.getByText('Chief 正在处理讨论…')).toBeVisible();
+
+    vi.mocked(discussionApi.messages).mockResolvedValue([
+      ...messages,
+      { ...messages[0], id: 30, senderType: 'CHIEF', kind: 'CHIEF_SUMMARY', content: '迟到的总结',
+        requestId: 'discussion-chief:100:req1' },
+    ]);
+    fireEvent(window, new Event('focus'));
+    expect(await screen.findByText('迟到的总结')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('Chief 正在处理讨论…')).not.toBeInTheDocument());
+  });
+
+  it('clears a pending Chief reply while viewing a linked message context', async () => {
+    vi.mocked(discussionApi.context).mockResolvedValue({
+      messages: [{ ...messages[1], id: 50, content: '目标消息' }],
+      beforeCursor: null, afterCursor: 50,
+    });
+    vi.mocked(discussionApi.chief).mockResolvedValueOnce({ pending: true, requestId: 'discussion-chief:100:context' });
+    renderPage('/discussions/key-a?message=50');
+    expect(await screen.findByText('目标消息')).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: '总结讨论' }));
+    await waitFor(() => expect(discussionApi.chief).toHaveBeenCalledWith('key-a', 'SUMMARY'));
+    expect(await screen.findByText('Chief 正在处理讨论…')).toBeVisible();
+
+    vi.mocked(discussionApi.messages).mockResolvedValue([
+      ...messages,
+      { ...messages[0], id: 51, senderType: 'CHIEF', kind: 'CHIEF_SUMMARY', content: '迟到总结',
+        requestId: 'discussion-chief:100:context' },
+    ]);
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(screen.queryByText('Chief 正在处理讨论…')).not.toBeInTheDocument());
+  });
+
+  it('keeps a worker pending after a null reply and clears the progress when the reply arrives', async () => {
+    vi.mocked(discussionApi.get).mockResolvedValue({ ...openView, agents: [{ id: 8, name: 'Review QA', versionId: 52 }] });
+    vi.mocked(discussionApi.post).mockResolvedValue({ ...messages[1], id: 10, content: '@Review QA status?' });
+    vi.mocked(discussionApi.agentReply).mockResolvedValueOnce(null);
+    renderPage();
+    const shortcut = await screen.findByRole('button', { name: '@Review QA' });
+    await waitFor(() => expect(shortcut).toBeEnabled());
+    fireEvent.click(shortcut);
+    const input = screen.getByPlaceholderText('输入消息，@成员或 @Chief');
+    fireEvent.change(input, { target: { value: '@Review QA status?' } });
+    fireEvent.click(screen.getByRole('button', { name: /发\s*送/ }));
+    await waitFor(() => expect(discussionApi.agentReply).toHaveBeenCalledWith('key-a', 10, 8));
+    expect(await screen.findByText('Review QA 正在回复…')).toBeVisible();
+    vi.mocked(discussionApi.messages).mockResolvedValue([
+      ...messages,
+      { ...messages[0], id: 31, senderId: 8, senderType: 'AGENT', kind: 'AGENT_REPLY', replyToId: 10, content: '迟到的回答' },
+    ]);
+    fireEvent(window, new Event('focus'));
+    expect(await screen.findByText('迟到的回答')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('Review QA 正在回复…')).not.toBeInTheDocument());
+  });
+
   it('links a Chief reply to the person and question it answered', async () => {
     vi.mocked(approvalApi.workspaceMembers).mockResolvedValue([{ userId: 8, nickname: 'Alice' }]);
     vi.mocked(discussionApi.messages).mockResolvedValue([
