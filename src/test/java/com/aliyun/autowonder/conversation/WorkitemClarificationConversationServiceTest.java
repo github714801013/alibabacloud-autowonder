@@ -367,6 +367,79 @@ class WorkitemClarificationConversationServiceTest {
         assertEquals("late question", vo.getPendingElicitations().get(0).getMessage());
     }
 
+    /** 超时轮次的平台提问卡在下一轮处理中仍要回显；当前轮次自己的待答卡也要保留。 */
+    @Test
+    void getConversationKeepsTimedOutPlatformQuestionWhileAnotherTurnProcesses() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentConversationTurnDO active = new AgentConversationTurnDO();
+        active.setId(56L);
+        active.setStatus("PROCESSING");
+        active.setDispatchAttempt(1);
+        when(turnDao.findActiveHistoryTurn(1L, 77L)).thenReturn(active);
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of());
+        AgentConversationElicitationDO timedOut = new AgentConversationElicitationDO();
+        timedOut.setRequestId("mcpq-late"); timedOut.setTurnId(55L); timedOut.setStatus("PENDING");
+        timedOut.setDispatchAttempt(1); timedOut.setMessage("late question");
+        AgentConversationElicitationDO activeCard = new AgentConversationElicitationDO();
+        activeCard.setRequestId("req-active"); activeCard.setTurnId(56L); activeCard.setStatus("PENDING");
+        activeCard.setDispatchAttempt(1); activeCard.setMessage("active question");
+        AgentConversationElicitationDO stale = new AgentConversationElicitationDO();
+        stale.setRequestId("req-stale"); stale.setTurnId(55L); stale.setStatus("PENDING");
+        when(elicitationService.listPending(1L, 77L))
+                .thenReturn(java.util.List.of(timedOut, activeCard, stale));
+
+        ClarificationConversationVO vo = service.getConversation(1L, 10011L, 77L);
+
+        assertEquals(java.util.List.of("mcpq-late", "req-active"),
+                vo.getPendingElicitations().stream().map(q -> q.getRequestId()).toList());
+    }
+
+    /** 系统等答超时结束的入站轮次要标出 QUESTION_EXPIRED，避免前端把它当作已撤回。 */
+    @Test
+    void projectsTimeoutDisplayForQuestionStoppedInboundTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentConversationTurnDO turn = new AgentConversationTurnDO();
+        turn.setId(55L); turn.setDirection("IN"); turn.setStatus("CANCELED"); turn.setDispatchAttempt(1);
+        turn.setContent("一致，按此推进");
+        turn.setSourceContext("{\"questionExpiryStop\":{\"attempt\":1,\"executorId\":9,\"requestedAt\":1}}");
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of(turn));
+
+        var vo = service.getConversation(1L, 10011L, 77L);
+
+        var display = vo.getTurns().get(0).getDisplay();
+        assertNotNull(display);
+        assertEquals("QUESTION_EXPIRED", display.content().code());
+        assertNull(display.error());
+    }
+
+    /** 存量超时轮次没有 stopped 标记时，按紧随的超时出站轮次补出展示标记；用户撤回不误判。 */
+    @Test
+    void projectsTimeoutDisplayForLegacyQuestionStoppedInboundTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentConversationTurnDO inbound = turn(36028L, "IN", "一致，按此推进");
+        inbound.setStatus("CANCELED");
+        AgentConversationTurnDO outbound = turn(36092L, "OUT", "等待回答的时间已结束。你可以发送新消息继续。");
+        outbound.setStatus("CANCELED");
+        outbound.setSourceContext("{\"conversationDisplay\":{\"content\":{\"code\":\"QUESTION_EXPIRED\",\"args\":{}}}}");
+        AgentConversationTurnDO canceledInbound = turn(36171L, "IN", "手动停止");
+        canceledInbound.setStatus("CANCELED");
+        AgentConversationTurnDO canceledOutbound = turn(36199L, "OUT", "响应已终止");
+        canceledOutbound.setStatus("CANCELED");
+        canceledOutbound.setSourceContext("{\"conversationDisplay\":{\"content\":{\"code\":\"CANCELED\",\"args\":{}}}}");
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of(
+                inbound, outbound, canceledInbound, canceledOutbound));
+
+        var vo = service.getConversation(1L, 10011L, 77L);
+
+        var timeoutDisplay = vo.getTurns().get(0).getDisplay();
+        assertNotNull(timeoutDisplay);
+        assertEquals("QUESTION_EXPIRED", timeoutDisplay.content().code());
+        assertNull(vo.getTurns().get(2).getDisplay());
+        var canceledDisplay = vo.getTurns().get(3).getDisplay();
+        assertNotNull(canceledDisplay);
+        assertEquals("CANCELED", canceledDisplay.content().code());
+    }
+
     /** 列表接口不该为每个会话都去查挂起卡片，那是详情页才需要的数据。 */
     @Test
     void listConversationsDoesNotLoadPendingElicitations() {

@@ -46,6 +46,11 @@ public interface AgentConversationTurnDao {
     AgentConversationTurnDO findNextQueuedInbound(@Param("tenantId") Long tenantId,
             @Param("conversationId") Long conversationId);
 
+    /** 合并追加消息：改写排队轮次正文，并用最新消息幂等键保持重试去重。 */
+    int appendQueuedInbound(@Param("tenantId") Long tenantId,
+            @Param("conversationId") Long conversationId, @Param("id") Long id,
+            @Param("content") String content, @Param("externalMsgId") String externalMsgId);
+
     AgentConversationTurnDO findLatestInbound(@Param("tenantId") Long tenantId,
             @Param("conversationId") Long conversationId);
 

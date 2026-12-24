@@ -126,6 +126,16 @@
         LIMIT 1
     </select>
 
+    <update id="appendQueuedInbound">
+        UPDATE agent_conversation_turn
+        SET content = #{content}, external_msg_id = #{externalMsgId}
+        WHERE tenant_id = #{tenantId}
+          AND conversation_id = #{conversationId}
+          AND id = #{id}
+          AND direction = 'IN'
+          AND status = 'QUEUED'
+    </update>
+
     <select id="findLatestInbound" resultMap="BaseResultMap">
         SELECT <include refid="Base_Column_List"/>
         FROM agent_conversation_turn

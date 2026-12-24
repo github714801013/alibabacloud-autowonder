@@ -17,8 +17,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -126,9 +128,13 @@ public class WorkitemClarificationConversationService {
         } else {
             Long active = processing.getId();
             Integer attempt = processing.getDispatchAttempt();
+            // 二次开发：平台提问卡超时后保持 PENDING，即使下一轮已开始处理也要继续回显供作答；
+            // 当前轮次出自己的卡时前端优先展示当前卡。上游同步时保留。
             vo.setPendingElicitations(vo.getPendingElicitations().stream()
-                    .filter(q -> active.equals(q.getTurnId()) && "PROCESSING".equals(vo.getProcessingStatus()))
-                    .filter(q -> attempt == null || q.getDispatchAttempt() == null || attempt.equals(q.getDispatchAttempt()))
+                    .filter(q -> ConversationQuestionToolService.isToolRequest(q.getRequestId())
+                            || (active.equals(q.getTurnId()) && "PROCESSING".equals(vo.getProcessingStatus())
+                                && (attempt == null || q.getDispatchAttempt() == null
+                                    || attempt.equals(q.getDispatchAttempt()))))
                     .toList());
         }
         vo.setTurnsHasMore(page.hasMore());
@@ -178,6 +184,7 @@ public class WorkitemClarificationConversationService {
                 .collect(Collectors.toList());
         Map<Long, List<ClarificationAttachmentVO>> attachmentsByTurn =
                 attachmentService.listByTurnIds(tenantId, conversationId, turnIds);
+        Set<Long> legacyTimeoutInboundIds = legacyTimeoutInboundIds(turns);
         return page.map(t -> ClarificationTurnVO.builder()
                         .id(t.getId())
                         .direction(t.getDirection())
@@ -185,10 +192,49 @@ public class WorkitemClarificationConversationService {
                         .contentHasMore(t.isContentHasMore())
                         .status(t.getStatus())
                         .error(t.getError())
-                        .display(ConversationTurnDisplay.project(CHANNEL, t.getSourceContext()))
+                        .display(turnDisplay(t, legacyTimeoutInboundIds.contains(t.getId())))
                         .attachments(attachmentsByTurn.getOrDefault(t.getId(), List.of()))
                         .gmtCreate(t.getGmtCreate())
                         .build());
+    }
+
+    /** 二次开发：系统等答超时结束的入站轮次不是用户撤回，向浏览器标注 QUESTION_EXPIRED；上游同步时保留。 */
+    private ConversationTurnDisplay turnDisplay(AgentConversationTurnDO turn, boolean legacyTimeoutInbound) {
+        ConversationTurnDisplay display = ConversationTurnDisplay.project(CHANNEL, turn.getSourceContext());
+        if (display == null && "IN".equals(turn.getDirection())
+                && "CANCELED".equalsIgnoreCase(turn.getStatus())
+                && (legacyTimeoutInbound || AgentConversationService.questionExpiryStop(turn) != null)) {
+            return new ConversationTurnDisplay(
+                    new ConversationTurnDisplay.Entry("QUESTION_EXPIRED", Map.of()), null);
+        }
+        return display;
+    }
+
+    /**
+     * 存量超时结束的入站轮次未持久化 stopped 标记，紧随其后的出站轮次已带 QUESTION_EXPIRED，
+     * 据此补出展示标记，避免历史记录仍显示为已撤回。
+     */
+    private Set<Long> legacyTimeoutInboundIds(List<AgentConversationTurnDO> turns) {
+        Set<Long> ids = new HashSet<>();
+        for (int i = 0; i + 1 < turns.size(); i++) {
+            AgentConversationTurnDO current = turns.get(i);
+            AgentConversationTurnDO next = turns.get(i + 1);
+            if (!"IN".equals(current.getDirection()) || !"CANCELED".equalsIgnoreCase(current.getStatus())
+                    || turnDisplay(current, false) != null || !"OUT".equals(next.getDirection())) {
+                continue;
+            }
+            ConversationTurnDisplay nextDisplay =
+                    ConversationTurnDisplay.project(CHANNEL, next.getSourceContext());
+            if (nextDisplay != null && (isQuestionExpired(nextDisplay.content())
+                    || isQuestionExpired(nextDisplay.error()))) {
+                ids.add(current.getId());
+            }
+        }
+        return ids;
+    }
+
+    private boolean isQuestionExpired(ConversationTurnDisplay.Entry entry) {
+        return entry != null && "QUESTION_EXPIRED".equals(entry.code());
     }
 
     /** 挂起卡片是辅助信息：失败降级为空列表，已有历史仍正常返回。 */

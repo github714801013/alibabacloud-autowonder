@@ -109,7 +109,7 @@ import { getMySetting, putMySetting } from '@/features/profile/userSettingApi';
 import type { UserSetting } from '@/features/profile/userSettingApi';
 import * as api from './api';
 import type { ClarifyContext } from '../clarifyView';
-import type { ClarificationConversation, ClarificationTurn } from './types';
+import type { ClarificationConversation, ClarificationElicitation, ClarificationTurn } from './types';
 import './clarification.css';
 
 export const CLARIFICATION_INPUT_MIN_HEIGHT = 32;
@@ -1114,35 +1114,40 @@ export function WorkitemClarificationPanel({
     const turnId = convData?.processingTurnId;
     if (!canWrite || convData?.id !== conversationId || convData?.status !== 'ACTIVE'
       || !convData.acpInteractionSupported) return null;
+    const resolved = new Set(timeline.filter(node => node.elicitation?.resolved)
+      .map(node => node.elicitation!.requestId));
+    const pendingTool = (convData.pendingElicitations ?? []).filter(card => card.status === 'PENDING'
+      && card.requestId.startsWith(PLATFORM_QUESTION_REQUEST_PREFIX)
+      && !settledElicitationIds.has(card.requestId) && !deliveredRequestIds.has(card.requestId)
+      && !resolved.has(card.requestId));
+    const toElicitation = (card: ClarificationElicitation) => ({
+      scope: questionScope, turnId: card.turnId, dispatchAttempt: card.dispatchAttempt,
+      requestId: card.requestId, message: card.message ?? undefined, schema: parseSchemaJson(card.requestedSchema),
+    });
     if (isProcessing && turnId != null && !streamedTurnTerminated) {
       const activeTurn = convData.turns?.find(turn => turn.id === turnId);
       if (activeTurn && (activeTurn.status !== 'PROCESSING' || isOutboundTurnDirection(activeTurn.direction))) return null;
-      const resolved = new Set(timeline.filter(node => node.turnId === turnId && node.elicitation?.resolved)
-        .map(node => node.elicitation!.requestId));
-      const pending = convData.pendingElicitations?.filter(card => card.turnId === turnId && card.status === 'PENDING'
+      const pending = (convData.pendingElicitations ?? []).filter(card => card.turnId === turnId && card.status === 'PENDING'
         && !settledElicitationIds.has(card.requestId) && !deliveredRequestIds.has(card.requestId)
         && !resolved.has(card.requestId));
-      const card = pending?.find(item => item.requestId === heldRequestId)
-        ?? pending?.find(item => item.requestId === drafts.answer.value?.requestId) ?? pending?.[0];
-      return card && {
-        scope: questionScope, turnId, dispatchAttempt: card.dispatchAttempt,
-        requestId: card.requestId, message: card.message ?? undefined, schema: parseSchemaJson(card.requestedSchema),
-      };
+      const card = pending.find(item => item.requestId === heldRequestId)
+        ?? pending.find(item => item.requestId === drafts.answer.value?.requestId) ?? pending[0];
+      // 超时卡仍有未提交草稿时优先保留，避免当前轮次的新卡覆盖用户正在修改的答案。
+      const draftTool = pendingTool.find(item => item.requestId === drafts.answer.value?.requestId);
+      if (draftTool && draftTool.turnId !== turnId) return toElicitation(draftTool);
+      if (card) return toElicitation(card);
+      // 二次开发：当前执行轮次尚未出题时，保留上一张超时平台提问卡继续作答；
+      // 当前轮次产生自己的卡片后优先展示当前卡。上游同步时保留。
+      const fallback = pendingTool.find(item => item.requestId === heldRequestId)
+        ?? pendingTool.find(item => item.requestId === drafts.answer.value?.requestId)
+        ?? pendingTool[pendingTool.length - 1];
+      return fallback ? toElicitation(fallback) : null;
     }
     // 二次开发：平台提问工具卡超时收口后仍为 PENDING，轮次结束后回显最新一张供继续作答，
     // 提交时由后端迟到作答冲突兜底转成普通消息；上游同步时保留。
     if (isReplying && !streamedTurnTerminated) return null;
-    const resolved = new Set(timeline.filter(node => node.elicitation?.resolved)
-      .map(node => node.elicitation!.requestId));
-    const pending = convData.pendingElicitations?.filter(card => card.status === 'PENDING'
-      && card.requestId.startsWith(PLATFORM_QUESTION_REQUEST_PREFIX)
-      && !settledElicitationIds.has(card.requestId) && !deliveredRequestIds.has(card.requestId)
-      && !resolved.has(card.requestId));
-    const card = pending?.[pending.length - 1];
-    return card && {
-      scope: questionScope, turnId: card.turnId, dispatchAttempt: card.dispatchAttempt,
-      requestId: card.requestId, message: card.message ?? undefined, schema: parseSchemaJson(card.requestedSchema),
-    };
+    const card = pendingTool[pendingTool.length - 1];
+    return card ? toElicitation(card) : null;
   }, [canWrite, conversationId, convData, isProcessing, streamedTurnTerminated, timeline, questionScope, drafts,
     settledElicitationIds, deliveredRequestIds, heldRequestId, isReplying]);
 
@@ -2560,13 +2565,15 @@ function TurnBubble({
   const hasContent = !!turn.content && turn.content.trim().length > 0;
 
   const canceled = (turn.status ?? '').toUpperCase() === 'CANCELED';
+  // 系统等答超时结束的轮次不是用户撤回，不显示「已撤回」。
+  const timeoutEnded = isUser && turn.display?.content?.code === 'QUESTION_EXPIRED';
   // 用户侧排队轮次带「排队中」徽标，开始执行后同一位置切换为「执行中」；
   // 撤回取消的用户轮次带「已撤回」，其余状态沿用既有映射。
   const statusTag = isUser && turn.status === 'QUEUED'
     ? <Tag>{t('clarification.queuedBadge')}</Tag>
     : isUser && turn.status === 'PROCESSING'
       ? <Tag>{t('clarification.processingBadge')}</Tag>
-      : canceled
+      : canceled && !timeoutEnded
         ? <Tag>{t(isUser ? 'clarification.withdrawn' : 'clarification.stopped')}</Tag>
         : null;
 

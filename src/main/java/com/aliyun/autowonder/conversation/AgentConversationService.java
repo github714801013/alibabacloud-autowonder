@@ -490,12 +490,24 @@ public class AgentConversationService {
                 }
                 bindClarificationOwner(existingConv, submittedUserId);
                 if (turnDao.findProcessingInbound(tenantId, existingConv.getId()) != null) {
+                    AgentConversationTurnDO queued = WorkitemClarificationConversationService.CHANNEL
+                            .equals(existingConv.getChannel())
+                            ? turnDao.findNextQueuedInbound(tenantId, existingConv.getId()) : null;
+                    if (mergeQueuedClarification(existingConv, queued, submittedUserId, content,
+                            externalMsgId, sourceContext)) {
+                        return null;
+                    }
                     insertInboundTurn(tenantId, existingConv.getId(), content, externalMsgId,
                             sourceContext, STATUS_QUEUED, submittedUserId);
                     recordQueueDepth(existingConv, 1L);
                     return null;
                 }
-                if (turnDao.findNextQueuedInbound(tenantId, existingConv.getId()) != null) {
+                AgentConversationTurnDO queued = turnDao.findNextQueuedInbound(tenantId, existingConv.getId());
+                if (queued != null) {
+                    if (mergeQueuedClarification(existingConv, queued, submittedUserId, content,
+                            externalMsgId, sourceContext)) {
+                        return nextQueuedDispatch(tenantId, existingConv);
+                    }
                     insertInboundTurn(tenantId, existingConv.getId(), content, externalMsgId,
                             sourceContext, STATUS_QUEUED, submittedUserId);
                     recordQueueDepth(existingConv, 1L);
@@ -507,6 +519,40 @@ public class AgentConversationService {
         }
         return createConversationAndFirstDispatch(tenantId, agentId, channel, channelConversationId,
                 content, externalMsgId, sourceContext, submittedUserId);
+    }
+
+    /**
+     * 澄清会话运行中追加的消息合并进已有排队轮次，执行器只看到一条排队消息。
+     * 只合并同一提交人、非续答恢复且无渠道上下文的排队轮次；其余场景仍按 FIFO 独立入队。
+     */
+    private boolean mergeQueuedClarification(AgentConversationDO conv, AgentConversationTurnDO queued,
+            Long submittedUserId, String content, String externalMsgId, String sourceContext) {
+        if (!WorkitemClarificationConversationService.CHANNEL.equals(conv.getChannel())
+                || submittedUserId == null || sourceContext != null || externalMsgId == null
+                || queued == null || !STATUS_QUEUED.equals(queued.getStatus())
+                || !DIRECTION_IN.equals(queued.getDirection())
+                || !submittedUserId.equals(queued.getSubmittedUserId())
+                || ClarificationRecovery.continuation(queued)) {
+            return false;
+        }
+        if (externalMsgId.equals(queued.getExternalMsgId())) {
+            return true; // 重放已合并的消息：幂等返回，不再追加一次正文。
+        }
+        String merged = mergeQueuedContent(queued.getContent(), content);
+        return turnDao.appendQueuedInbound(conv.getTenantId(), conv.getId(), queued.getId(),
+                merged, externalMsgId) == 1;
+    }
+
+    private String mergeQueuedContent(String existing, String appended) {
+        String base = existing == null ? "" : existing;
+        String addition = appended == null ? "" : appended;
+        if (base.isEmpty()) {
+            return addition;
+        }
+        if (addition.isEmpty()) {
+            return base;
+        }
+        return base + "\n" + addition;
     }
 
     private void bindClarificationOwner(AgentConversationDO conv, Long submittedUserId) {
@@ -915,6 +961,7 @@ public class AgentConversationService {
             if (questionExpiredAck) {
                 log.info("conversation ack treated as question timeout tenantId={} conversationId={} turnId={}",
                         tenantId, conversationId, turnId);
+                markQuestionExpiredDisplay(conv, turnId, locked != null ? locked : inboundTurn);
             }
             String finalStatus = questionExpiredAck ? STATUS_CANCELED : status;
             String finalError = questionExpiredAck ? null : error;
@@ -1079,6 +1126,30 @@ public class AgentConversationService {
         if (STATUS_PENDING.equals(latest.getStatus())) return true;
         return STATUS_EXPIRED.equals(latest.getStatus())
                 && (latest.getAnswerJson() == null || latest.getAnswerJson().isBlank());
+    }
+
+    /** 二次开发：ACK 命中等答超时时给入站轮次补 QUESTION_EXPIRED 展示标记，避免前端误显示为已撤回；上游同步时保留。 */
+    private void markQuestionExpiredDisplay(AgentConversationDO conv, Long turnId,
+            AgentConversationTurnDO turn) {
+        if (turn == null || !ConversationTurnDisplay.browser(conv.getChannel())) return;
+        String source = ConversationTurnDisplay.source(conv.getChannel(), "content", "QUESTION_EXPIRED", Map.of());
+        if (source == null) return;
+        String existing = turn.getSourceContext();
+        String merged = source;
+        if (existing != null && !existing.isBlank()) {
+            try {
+                JSONObject context = JSON.parseObject(existing);
+                JSONObject projection = JSON.parseObject(source);
+                if (context == null || projection == null) return;
+                context.put("conversationDisplay", projection.get("conversationDisplay"));
+                merged = context.toJSONString();
+            } catch (RuntimeException invalidContext) {
+                return;
+            }
+        }
+        if (!merged.equals(existing)) {
+            turnDao.updateProcessingSourceContext(turn.getTenantId(), turnId, existing, merged);
+        }
     }
 
     private void publishCanceledStatusEvent(Long tenantId, Long conversationId, Long turnId) {

@@ -564,6 +564,100 @@ class AgentConversationServiceTest {
     }
 
     @Test
+    void clarificationAppendMergesIntoExistingQueuedTurnWhileProcessing() {
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel("WORKITEM_CLARIFICATION");
+        conv.setOwnerUserId(42L);
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conv);
+        when(turnDao.findByExternalMsgId(1L, "append-1")).thenReturn(null);
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        AgentConversationTurnDO queued = processingInboundTurn(77L);
+        queued.setId(44L);
+        queued.setStatus("QUEUED");
+        queued.setSubmittedUserId(42L);
+        queued.setContent("older");
+        queued.setExternalMsgId("older-id");
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+        when(turnDao.appendQueuedInbound(1L, 77L, 44L, "older\nnewer", "append-1")).thenReturn(1);
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "newer", "append-1", null, 42L);
+
+        verify(turnDao).appendQueuedInbound(1L, 77L, 44L, "older\nnewer", "append-1");
+        verify(turnDao, never()).insert(any());
+        verifyNoInteractions(transport);
+    }
+
+    @Test
+    void clarificationAppendMergesBeforeRetryingQueuedDispatch() {
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel("WORKITEM_CLARIFICATION");
+        conv.setOwnerUserId(42L);
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conv);
+        when(turnDao.findByExternalMsgId(1L, "append-2")).thenReturn(null);
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(null);
+        AgentConversationTurnDO queued = processingInboundTurn(77L);
+        queued.setId(44L);
+        queued.setStatus("QUEUED");
+        queued.setSubmittedUserId(42L);
+        queued.setContent("older");
+        queued.setExternalMsgId("older-id");
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+        when(turnDao.appendQueuedInbound(1L, 77L, 44L, "older\nnewer", "append-2")).thenReturn(1);
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "newer", "append-2", null, 42L);
+
+        verify(turnDao).appendQueuedInbound(1L, 77L, 44L, "older\nnewer", "append-2");
+        verify(turnDao, never()).insert(any());
+        verify(turnDao, never()).recordDispatchAttemptIfProcessing(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    void clarificationAppendDoesNotMergeAnotherActorsQueuedTurn() {
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel("WORKITEM_CLARIFICATION");
+        conv.setOwnerUserId(42L);
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conv);
+        when(turnDao.findByExternalMsgId(1L, "append-3")).thenReturn(null);
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        AgentConversationTurnDO queued = processingInboundTurn(77L);
+        queued.setId(44L);
+        queued.setStatus("QUEUED");
+        queued.setSubmittedUserId(99L);
+        queued.setContent("other actor");
+        queued.setExternalMsgId("other-id");
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "newer", "append-3", null, 42L);
+
+        verify(turnDao, never()).appendQueuedInbound(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+        verify(turnDao).insert(argThat(t -> "newer".equals(t.getContent())
+                && "QUEUED".equals(t.getStatus()) && Long.valueOf(42L).equals(t.getSubmittedUserId())));
+    }
+
+    @Test
+    void clarificationReplayOfMergedMessageIsIdempotent() {
+        AgentConversationDO conv = existingConversationWithSession();
+        conv.setChannel("WORKITEM_CLARIFICATION");
+        conv.setOwnerUserId(42L);
+        when(convDao.findByKey(1L, "WORKITEM_CLARIFICATION", "conv-x", 3L)).thenReturn(conv);
+        when(turnDao.findByExternalMsgId(1L, "append-replay")).thenReturn(null);
+        when(turnDao.findProcessingInbound(1L, 77L)).thenReturn(processingInboundTurn(77L));
+        AgentConversationTurnDO queued = processingInboundTurn(77L);
+        queued.setId(44L);
+        queued.setStatus("QUEUED");
+        queued.setSubmittedUserId(42L);
+        queued.setContent("older\nnewer");
+        queued.setExternalMsgId("append-replay");
+        when(turnDao.findNextQueuedInbound(1L, 77L)).thenReturn(queued);
+
+        svc.submitTurn(1L, 3L, "WORKITEM_CLARIFICATION", "conv-x", "newer", "append-replay", null, 42L);
+
+        verify(turnDao, never()).appendQueuedInbound(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+        verify(turnDao, never()).insert(any());
+        verifyNoInteractions(transport);
+    }
+
+    @Test
     void oldAttemptCompletionCannotFinalizeCurrentAttempt() {
         var turn = processingInboundTurn(77L); turn.setDispatchAttempt(2);
         when(turnDao.findByConversationTurn(1L, 77L, 55L)).thenReturn(turn);
@@ -1331,6 +1425,11 @@ class AgentConversationServiceTest {
         var display = ConversationTurnDisplay.project(conv.getChannel(), out.getValue().getSourceContext());
         assertNotNull(display);
         assertEquals("QUESTION_EXPIRED", display.content().code());
+        var context = ArgumentCaptor.forClass(String.class);
+        verify(turnDao).updateProcessingSourceContext(eq(1L), eq(55L), isNull(), context.capture());
+        var inboundDisplay = ConversationTurnDisplay.project(conv.getChannel(), context.getValue());
+        assertNotNull(inboundDisplay);
+        assertEquals("QUESTION_EXPIRED", inboundDisplay.content().code());
     }
 
     /** 执行器结束轮次后卡片仍要保留：置 EXPIRED 并唤醒工具等待线程，不能标成已取消。 */
