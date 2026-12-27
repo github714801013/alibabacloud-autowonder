@@ -4183,6 +4183,7 @@ public class WorkitemService {
         if (agent != null) {
             vo.setName(agent.getName());
             vo.setStatus(agent.getStatus());
+            vo.setAgentKind(agent.getKind());
         }
         String executorStatus = resolveExecutorStatus(tenantId, agentId);
         vo.setExecutorStatus(executorStatus);

@@ -1,6 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { message } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactElement } from 'react';
 import { CommentInput } from './CommentInput';
 import { PartialDocumentUploadError } from '@/shared/lib/documentUpload';
 import type { Artifact } from '@/shared/types/workitem';
@@ -16,9 +18,14 @@ vi.mock('@/shared/auth/useAccessCommand', () => ({
   useAccessCommand: () => (_required: unknown, _action: string, command: () => unknown) => command(),
 }));
 
+function renderInput(ui: ReactElement) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return rtlRender(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
+}
+
 function setup() {
   const onTransition = vi.fn();
-  render(<CommentInput workitemId="43" mobile={{ onTransition }} participants={[
+  renderInput(<CommentInput workitemId="43" mobile={{ onTransition }} participants={[
     { userId: 7, name: '成员甲', role: 'DEV', roleName: '开发', isAgent: false, online: true },
     { userId: 9, name: '测试助手', role: 'QA', roleName: '测试', isAgent: true, online: true },
   ]} />);
@@ -97,7 +104,7 @@ describe('mobile activity composer', () => {
   });
 
   it('keeps the full composer and keyboard submission without mobile controls', () => {
-    render(<CommentInput workitemId="43" />);
+    renderInput(<CommentInput workitemId="43" />);
     expect(screen.getByText(/平台限制 100 MB/)).toBeVisible();
     expect(screen.queryByRole('button', { name: '流转状态' })).toBeNull();
     const field = screen.getByRole('textbox');

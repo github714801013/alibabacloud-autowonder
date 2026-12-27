@@ -7,6 +7,19 @@
   overscroll-behavior: contain;
 }
 .aw-wi-composer .aw-mm-foot { display: none; }
+.aw-wi-quick-mentions {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.aw-wi-quick-mentions .aw-cm-quick-mention.ant-btn {
+  flex: none;
+  white-space: nowrap;
+}
 .aw-wi-composer .aw-attachment-scroll { margin-bottom: 6px; }
 .aw-wi-composer .aw-attachment-scroll > div { flex: none; max-width: 100%; }
 .aw-wi-composer .aw-attachment-scroll > div > span {

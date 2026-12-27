@@ -4347,6 +4347,55 @@ class WorkitemServiceTest {
     }
 
     @Test
+    void mention_candidates_expose_standard_and_platform_agent_kinds_and_human_kind_null() {
+        WorkitemDO w = new WorkitemDO();
+        w.setId(100L);
+        w.setTenantId(7L);
+        w.setCreatorId(9L);
+        when(workitemDao.findById(100L)).thenReturn(w);
+        when(dispatchDao.listByWorkitem(7L, 100L)).thenReturn(List.of());
+        when(workspaceMemberDao.listByTenant(7L)).thenReturn(List.of());
+
+        UserDO creator = human(9L, "张三", "zhangsan");
+        creator.setStatus(0);
+        when(userDao.findByIdIncludingDeleted(9L)).thenReturn(creator);
+
+        AgentDO standardListed = agent(42L, "标准员工");
+        standardListed.setOnlineVersionId(401L);
+        AgentDO chiefListed = agent(44L, "Chief of Staff");
+        chiefListed.setOnlineVersionId(404L);
+        when(agentDao.listByTenant(7L)).thenReturn(List.of(standardListed, chiefListed));
+
+        AgentDO standardDetail = agent(42L, "标准员工");
+        standardDetail.setKind("STANDARD");
+        AgentDO chiefDetail = agent(44L, "Chief of Staff");
+        chiefDetail.setKind("PLATFORM");
+        when(agentDao.findById(42L)).thenReturn(standardDetail);
+        when(agentDao.findById(44L)).thenReturn(chiefDetail);
+
+        List<ParticipantVO> candidates = service.getMentionCandidates(100L, 7L);
+
+        assertEquals(List.of(9L, 42L, 44L), candidates.stream().map(ParticipantVO::getUserId).toList());
+        assertEquals(List.of("HUMAN", "AGENT", "AGENT"),
+                candidates.stream().map(ParticipantVO::getTargetType).toList());
+
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var humanJson = mapper.valueToTree(candidates.get(0));
+        assertTrue(humanJson.has("agentKind"));
+        assertTrue(humanJson.get("agentKind").isNull());
+        assertEquals("STANDARD", mapper.valueToTree(candidates.get(1)).path("agentKind").asText());
+        assertEquals("PLATFORM", mapper.valueToTree(candidates.get(2)).path("agentKind").asText());
+
+        List<ParticipantVO> filtered = service.getMentionCandidates(100L, 7L, "Chief", 100);
+        assertEquals(List.of(44L), filtered.stream().map(ParticipantVO::getUserId).toList());
+        assertEquals("PLATFORM", mapper.valueToTree(filtered.get(0)).path("agentKind").asText());
+
+        List<ParticipantVO> limited = service.getMentionCandidates(100L, 7L, null, 2);
+        assertEquals(List.of(9L, 42L), limited.stream().map(ParticipantVO::getUserId).toList());
+        assertEquals("STANDARD", mapper.valueToTree(limited.get(1)).path("agentKind").asText());
+    }
+
+    @Test
     void mention_candidates_put_current_delivery_squad_first_and_label_squad_names() {
         WorkitemDO w = new WorkitemDO();
         w.setId(100L);

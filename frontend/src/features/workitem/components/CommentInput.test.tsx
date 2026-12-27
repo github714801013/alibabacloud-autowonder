@@ -3,14 +3,18 @@ import { act, fireEvent, render as rtlRender, screen, within, waitFor } from '@t
 import { message } from 'antd';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ReactElement } from 'react';
 import { server } from '@/test/mocks/server';
 
-const { mutateMock, uploadMock, mentionCandidatesMock, mentionQueries } = vi.hoisted(() => ({
+const { mutateMock, uploadMock, mentionCandidatesMock, mentionQueries, mentionHookStateMock } = vi.hoisted(() => ({
   mutateMock: vi.fn(),
   uploadMock: vi.fn(),
   mentionCandidatesMock: vi.fn(),
   mentionQueries: [] as Array<string | null | undefined>,
+  mentionHookStateMock: vi.fn(),
 }));
 
 vi.mock('../hooks', () => ({
@@ -18,7 +22,7 @@ vi.mock('../hooks', () => ({
   useUploadRequirementDocuments: () => ({ mutateAsync: uploadMock, isPending: false }),
   useMentionCandidates: (_workitemId: unknown, query: string | null | undefined) => {
     mentionQueries.push(query);
-    return { data: mentionCandidatesMock(query) };
+    return mentionHookStateMock(query) ?? { data: mentionCandidatesMock(query) };
   },
 }));
 
@@ -851,5 +855,221 @@ describe('CommentInput 提示词模板', () => {
     await screen.findByText('占位模板', { selector: dropdownOption });
     fireEvent.click(screen.getByText('首次澄清', { selector: dropdownOption }));
     expect(composer().value).toBe('请通过平台 MCP 读取工单 #1，与我进行需求澄清。');
+  });
+});
+
+interface ShortcutCandidateInput {
+  userId: number;
+  name: string | null;
+  isAgent: boolean;
+  online?: unknown;
+  targetType?: string;
+  displayId?: string;
+  role?: string;
+  roleName?: string;
+  status?: string | null;
+  executorStatus?: string | null;
+  squadName?: string | null;
+  currentSquad?: boolean | null;
+  agentKind?: unknown;
+}
+
+function shortcutCandidate(input: ShortcutCandidateInput): Participant {
+  return {
+    targetType: input.isAgent ? 'AGENT' : 'HUMAN',
+    role: input.isAgent ? 'AGENT' : 'HUMAN',
+    roleName: input.isAgent ? '开发小队成员' : '真人',
+    ...input,
+  } as unknown as Participant;
+}
+
+function mixedShortcutCandidates(): Participant[] {
+  return [
+    shortcutCandidate({
+      userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD',
+      squadName: '标准自动化交付', currentSquad: true,
+    }),
+    shortcutCandidate({ userId: 10035, name: '离线标准员工', isAgent: true, online: false, agentKind: 'STANDARD' }),
+    shortcutCandidate({ userId: 10037, name: '在线未知标准员工', isAgent: true, online: null, agentKind: 'STANDARD' }),
+    shortcutCandidate({
+      userId: 10038, name: '代码评审工程师', isAgent: true, online: true, agentKind: 'STANDARD',
+      squadName: '其他小队', currentSquad: false,
+    }),
+    shortcutCandidate({ userId: 10032, name: 'Chief', isAgent: true, online: true, agentKind: 'PLATFORM' }),
+    shortcutCandidate({ userId: 10039, name: '缺类型员工', isAgent: true, online: true }),
+    shortcutCandidate({ userId: 10040, name: '未知类型员工', isAgent: true, online: true, agentKind: 'OTHER' }),
+    shortcutCandidate({ userId: 10041, name: '   ', isAgent: true, online: true, agentKind: 'STANDARD' }),
+    shortcutCandidate({ userId: 10042, name: '缺在线状态员工', isAgent: true, agentKind: 'STANDARD' }),
+    shortcutCandidate({ userId: 9, name: '张三', isAgent: false, online: true, agentKind: null }),
+  ];
+}
+
+describe('CommentInput quick mention shortcuts', () => {
+  beforeEach(() => {
+    mutateMock.mockReset();
+    uploadMock.mockReset();
+    mentionCandidatesMock.mockReset();
+    mentionHookStateMock.mockReset();
+    mentionQueries.length = 0;
+  });
+
+  afterEach(() => {
+    mentionHookStateMock.mockReset();
+  });
+
+  it('shows only online standard agents in API order on desktop and keeps the manual menu complete', () => {
+    mentionCandidatesMock.mockReturnValue(mixedShortcutCandidates());
+    const { container } = render(<CommentInput workitemId="1" />);
+
+    const quickButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+    expect(quickButtons.map((button) => button.textContent?.trim())).toEqual(['@项目经理', '@代码评审工程师']);
+    expect(quickButtons.every((button) => !button.disabled)).toBe(true);
+    for (const excluded of [
+      '@Chief', '@离线标准员工', '@在线未知标准员工', '@缺类型员工', '@未知类型员工', '@缺在线状态员工', '@张三', '@',
+    ]) {
+      expect(screen.queryByRole('button', { name: excluded })).toBeNull();
+    }
+
+    const menu = openMentionMenu();
+    const menuTexts = screen.getAllByRole('menuitem').map((item) => item.textContent ?? '');
+    expect(menuTexts).toHaveLength(9);
+    expect(menuTexts.some((text) => text.includes('Chief'))).toBe(true);
+    expect(menuTexts.some((text) => text.includes('张三'))).toBe(true);
+    expect(menuTexts.some((text) => text.includes('离线标准员工'))).toBe(true);
+    expect(within(menu).getByText(/项目经\s*理/)).toBeInTheDocument();
+  });
+
+  it('places desktop shortcut buttons after the attach action and before the hint', () => {
+    mentionCandidatesMock.mockReturnValue([
+      shortcutCandidate({ userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD' }),
+    ]);
+    const { container } = render(<CommentInput workitemId="1" />);
+
+    const row = container.querySelector('.aw-cm-input-row') as HTMLElement;
+    const attach = screen.getByRole('button', { name: /添加文件或图片/ });
+    const quick = container.querySelector('.aw-cm-quick-mention') as HTMLElement;
+    const hint = container.querySelector('.aw-cm-input-hint') as HTMLElement;
+    expect(row.contains(quick)).toBe(true);
+    expect(attach.compareDocumentPosition(quick) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(quick.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('hides shortcut buttons when candidates are empty, loading or failed', () => {
+    mentionCandidatesMock.mockReturnValue([]);
+    const empty = render(<CommentInput workitemId="1" />);
+    expect(empty.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    empty.unmount();
+
+    mentionHookStateMock.mockReturnValue({ data: undefined });
+    const missing = render(<CommentInput workitemId="1" />);
+    expect(missing.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    missing.unmount();
+
+    const standard = shortcutCandidate({
+      userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD',
+    });
+    mentionHookStateMock.mockReturnValue({ data: [standard], isLoading: true });
+    const loading = render(<CommentInput workitemId="1" />);
+    expect(loading.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    loading.unmount();
+
+    mentionHookStateMock.mockReturnValue({ data: [standard], isError: true });
+    const failed = render(<CommentInput workitemId="1" />);
+    expect(failed.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    failed.unmount();
+  });
+
+  it('hides shortcut buttons for legacy candidates without agentKind', () => {
+    mentionCandidatesMock.mockReturnValue(buildCandidates(3));
+    const { container } = render(<CommentInput workitemId="1" />);
+    expect(container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    expect(screen.getByTestId('workitem-comment-input')).toBeInTheDocument();
+  });
+
+  it('renders the mobile shortcut row before the manual menu and comment line with the shared class', () => {
+    mentionCandidatesMock.mockReturnValue(mixedShortcutCandidates());
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+
+    const row = container.querySelector('.aw-wi-quick-mentions') as HTMLElement;
+    expect(row).not.toBeNull();
+    const quickButtons = Array.from(row.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+    expect(quickButtons.map((button) => button.textContent?.trim())).toEqual(['@项目经理', '@代码评审工程师']);
+    const line = container.querySelector('.aw-wi-comment-line') as HTMLElement;
+    expect(row.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '提及成员' }));
+    const menu = screen.getByRole('menu');
+    expect(row.compareDocumentPosition(menu) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(menu.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('places the mobile shortcut row after attachments and upload progress and disables buttons while busy', async () => {
+    mentionCandidatesMock.mockReturnValue(mixedShortcutCandidates());
+    let finish!: (artifacts: Artifact[]) => void;
+    uploadMock.mockImplementationOnce(({ onProgress }: {
+      files: File[];
+      onProgress?: (progress: { uploadedCount: number; totalCount: number; batchIndex: number; totalBatches: number }) => void;
+    }) => {
+      onProgress?.({ uploadedCount: 1, totalCount: 2, batchIndex: 1, totalBatches: 2 });
+      return new Promise<Artifact[]>((resolve) => { finish = resolve; });
+    });
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+    const file = new File(['spec'], 'spec.md', { type: 'text/markdown' });
+    fireEvent.change(screen.getByTestId('comment-file-input'), { target: { files: [file] } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    expect(await screen.findByText('正在上传附件 第 1/2 批 · 已上传 1/2')).toBeInTheDocument();
+    const files = container.querySelector('.aw-attachment-scroll') as HTMLElement;
+    const progress = container.querySelector('.aw-cm-input-hint[role="status"]') as HTMLElement;
+    const row = container.querySelector('.aw-wi-quick-mentions') as HTMLElement;
+    const line = container.querySelector('.aw-wi-comment-line') as HTMLElement;
+    expect(files.compareDocumentPosition(progress) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(progress.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(row.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const quickButtons = Array.from(row.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+    expect(quickButtons.every((button) => button.disabled)).toBe(true);
+
+    await act(async () => finish([{
+      id: 10, name: 'requirements/spec.md', workitemId: 1, dispatchId: null,
+      type: 'REQUIREMENT_DOC', size: 4, gmtCreate: '2026-12-17T00:00:00Z',
+    }]));
+    await waitFor(() => expect(mutateMock).toHaveBeenCalledTimes(1));
+  });
+
+  it('hides the mobile shortcut row when there are no candidates while keeping the composer', () => {
+    mentionCandidatesMock.mockReturnValue([]);
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+    expect(container.querySelector('.aw-wi-quick-mentions')).toBeNull();
+    expect(container.querySelector('.aw-wi-comment-line')).not.toBeNull();
+    expect(screen.getByRole('button', { name: '添加文件或图片' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提及成员' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '流转状态' })).toBeInTheDocument();
+  });
+});
+
+describe('CommentInput quick mention styles', () => {
+  const componentDir = dirname(fileURLToPath(import.meta.url));
+  const detailCss = readFileSync(resolve(componentDir, '../workitemDetail.css'), 'utf8');
+  const mobileCss = readFileSync(resolve(componentDir, './mobileCommentInput.css'), 'utf8');
+
+  it('keeps desktop shortcut labels on one line without changing the input row wrap', () => {
+    const rule = detailCss.match(/\.aw-cm-quick-mention\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rule).toContain('white-space: nowrap');
+    expect(rule).toContain('flex: none');
+    expect(detailCss).toMatch(/\.aw-cm-input-row\s*\{[^}]*flex-wrap:\s*wrap/);
+  });
+
+  it('renders the mobile shortcut row as a single horizontally scrollable line with touch-sized buttons', () => {
+    const rowRule = mobileCss.match(/\.aw-wi-quick-mentions\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rowRule).toContain('display: flex');
+    expect(rowRule).toContain('flex-wrap: nowrap');
+    expect(rowRule).toContain('overflow-x: auto');
+    expect(rowRule).toContain('white-space: nowrap');
+    const buttonRule = mobileCss.match(/\.aw-wi-quick-mentions\s+\.aw-cm-quick-mention\.ant-btn\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(buttonRule).toContain('flex: none');
+    expect(buttonRule).toContain('white-space: nowrap');
+    expect(buttonRule).not.toMatch(/(?:^|;)\s*(?:height|min-height)\s*:/);
+    expect(`${rowRule}${buttonRule}`).not.toContain('outline');
+    expect(`${rowRule}${buttonRule}`).not.toContain('touch-action');
   });
 });
