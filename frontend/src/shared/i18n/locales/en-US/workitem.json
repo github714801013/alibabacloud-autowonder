@@ -566,6 +566,7 @@
   "comment": {
     "mobilePlaceholder": "Comment…",
     "mentionMember": "Mention a member",
+    "mentionShortcut": "@{{name}}",
     "agent": "Agent",
     "human": "Person",
     "offline": " (offline; will be delivered later)",

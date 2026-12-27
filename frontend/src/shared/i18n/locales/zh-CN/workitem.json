@@ -563,6 +563,7 @@
   "comment": {
     "mobilePlaceholder": "写评论…",
     "mentionMember": "提及成员",
+    "mentionShortcut": "@{{name}}",
     "agent": "数字员工",
     "human": "真人",
     "offline": "（离线，稍后送达）",

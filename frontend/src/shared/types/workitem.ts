@@ -207,6 +207,7 @@ export interface Participant {
   displayId?: string | null;
   role: string;
   roleName: string;
+  agentKind?: 'STANDARD' | 'PLATFORM' | string | null;
   isAgent: boolean;
   online: boolean;
   status?: string | null;

@@ -93,6 +93,12 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
   const textAreaRef = useRef<TextAreaRef>(null);
   const { mutate, isPending } = useAddComment();
   const { data: mentionCandidates, isFetching: candidatesFetching } = useMentionCandidates(workitemId, debouncedMentionQuery);
+  // 快捷 @ 独立读取无查询词候选；null 与 '' 共享同一缓存键，且不回退到 participants。
+  const {
+    data: quickMentionCandidatesData,
+    isLoading: quickMentionCandidatesLoading,
+    isError: quickMentionCandidatesError,
+  } = useMentionCandidates(workitemId, null);
   const accessCommand = useAccessCommand();
   const uploadMutation = useUploadRequirementDocuments(workitemId);
   const [attachments, setAttachments] = useState<CommentAttachmentDraft[]>([]);
@@ -190,6 +196,28 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     () => mentionCandidates ?? participants,
     [mentionCandidates, participants],
   );
+
+  const quickMentionCandidates = useMemo<Participant[]>(() => {
+    if (quickMentionCandidatesLoading || quickMentionCandidatesError) return [];
+    return (quickMentionCandidatesData ?? []).filter((candidate) => (
+      candidate.isAgent === true
+      && candidate.online === true
+      && candidate.agentKind === 'STANDARD'
+      && typeof candidate.name === 'string'
+      && candidate.name.trim().length > 0
+    ));
+  }, [quickMentionCandidatesData, quickMentionCandidatesError, quickMentionCandidatesLoading]);
+
+  const quickMentionButtons = quickMentionCandidates.map((candidate) => (
+    <Button
+      key={candidate.userId}
+      size="small"
+      className="aw-cm-quick-mention"
+      disabled={busy}
+    >
+      {t('comment.mentionShortcut', { name: candidate.name })}
+    </Button>
+  ));
 
   // 候选人请求按防抖合并；防抖窗口内 mentionOptions 继续用上一批候选人做本地过滤，菜单不会闪空。
   useEffect(() => {
@@ -559,6 +587,9 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     <>
       {files}
       {uploadProgressText && <div className="aw-cm-input-hint" role="status">{uploadProgressText}</div>}
+      {quickMentionCandidates.length > 0 && (
+        <div className="aw-wi-quick-mentions">{quickMentionButtons}</div>
+      )}
       {menu}
       <div className="aw-wi-comment-line">
         <div className="aw-wi-comment-field">
@@ -651,6 +682,7 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
                 onClick={openFiles}>
                 {t('comment.attachFiles')}
               </Button>
+              {quickMentionButtons}
               <span className="aw-cm-input-hint">
                 {uploadProgressText ?? t('comment.attachmentHint')}
               </span>

@@ -457,6 +457,7 @@ class WorkitemCommentTest {
         AgentDO agent = new AgentDO();
         agent.setId(12L);
         agent.setName("Coder-01");
+        agent.setKind("STANDARD");
         agent.setOnlineVersionId(99L);
         when(agentDao.listByTenant(100L)).thenReturn(List.of(agent));
         when(agentDao.findById(12L)).thenReturn(agent);
@@ -467,6 +468,12 @@ class WorkitemCommentTest {
                 candidates.stream().map(ParticipantVO::getName).toList());
         assertEquals(List.of("HUMAN", "AGENT", "HUMAN"),
                 candidates.stream().map(ParticipantVO::getTargetType).toList());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var humanJson = mapper.valueToTree(candidates.get(0));
+        assertTrue(humanJson.has("agentKind"));
+        assertTrue(humanJson.get("agentKind").isNull());
+        assertEquals("STANDARD", mapper.valueToTree(candidates.get(1)).path("agentKind").asText());
+        assertTrue(mapper.valueToTree(candidates.get(2)).get("agentKind").isNull());
     }
 
     @Test

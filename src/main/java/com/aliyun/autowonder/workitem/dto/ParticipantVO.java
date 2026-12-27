@@ -15,6 +15,7 @@ public class ParticipantVO {
     private String displayId;
     private String role;
     private String roleName;
+    private String agentKind;
     private boolean isAgent;
     private boolean online;
     private String status;
