@@ -64,6 +64,11 @@ function findActiveMentionQuery(value: string, caretIndex: number): string | nul
   return query;
 }
 
+function findMentionMatch(value: string, name: string): RegExpExecArray | null {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`@${escaped}(?![\\p{L}\\p{N}_#-])`, 'u').exec(value);
+}
+
 /** Fills pending drafts with uploaded artifacts in order; already-uploaded drafts stay untouched. */
 function mergeUploadedArtifacts(drafts: CommentAttachmentDraft[], uploaded: readonly Artifact[]): CommentAttachmentDraft[] {
   let index = 0;
@@ -208,17 +213,6 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     ));
   }, [quickMentionCandidatesData, quickMentionCandidatesError, quickMentionCandidatesLoading]);
 
-  const quickMentionButtons = quickMentionCandidates.map((candidate) => (
-    <Button
-      key={candidate.userId}
-      size="small"
-      className="aw-cm-quick-mention"
-      disabled={busy}
-    >
-      {t('comment.mentionShortcut', { name: candidate.name })}
-    </Button>
-  ));
-
   // 候选人请求按防抖合并；防抖窗口内 mentionOptions 继续用上一批候选人做本地过滤，菜单不会闪空。
   useEffect(() => {
     if (mentionQuery === null) {
@@ -358,6 +352,56 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
       return next.length === current.length ? current : next;
     });
   };
+
+  const insertQuickMention = (candidate: Participant) => {
+    if (busy) return;
+    const targetId = Number(candidate.userId);
+    const mentionText = `@${candidate.name}`;
+    const existing = findMentionMatch(content, candidate.name);
+    let nextValue = content;
+    let nextCaret: number;
+    if (existing) {
+      const matchEnd = existing.index + mentionText.length;
+      nextCaret = matchEnd + (/\s/.test(content.charAt(matchEnd)) ? 1 : 0);
+    } else {
+      const separator = content !== '' && !/\s$/.test(content) ? ' ' : '';
+      nextValue = `${content}${separator}${mentionText} `;
+      nextCaret = nextValue.length;
+    }
+
+    setContent(nextValue);
+    clearMentionQuery();
+    setActiveMentionIndex(0);
+    if (Number.isFinite(targetId)) {
+      setSelectedMentionNames((current) => {
+        const next = new Map(current);
+        next.set(`AGENT:${targetId}`, candidate.name);
+        return next;
+      });
+    }
+    syncSelectedMentions(nextValue);
+    if (Number.isFinite(targetId)) {
+      setTargetAgentIds((current) => current.includes(targetId) ? current : [...current, targetId]);
+    }
+
+    window.setTimeout(() => {
+      const textarea = textAreaRef.current?.resizableTextArea?.textArea;
+      textarea?.focus();
+      textarea?.setSelectionRange(nextCaret, nextCaret);
+    }, 0);
+  };
+
+  const quickMentionButtons = quickMentionCandidates.map((candidate) => (
+    <Button
+      key={candidate.userId}
+      size="small"
+      className="aw-cm-quick-mention"
+      disabled={busy}
+      onClick={() => insertQuickMention(candidate)}
+    >
+      {t('comment.mentionShortcut', { name: candidate.name })}
+    </Button>
+  ));
 
   const handleTemplateSelect = (templateId: string) => {
     const template = resolvedTemplates.templates.find((item) => item.id === templateId);

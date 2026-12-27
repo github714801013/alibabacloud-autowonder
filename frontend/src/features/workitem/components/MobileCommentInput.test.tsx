@@ -7,12 +7,16 @@ import { CommentInput } from './CommentInput';
 import { PartialDocumentUploadError } from '@/shared/lib/documentUpload';
 import type { Artifact } from '@/shared/types/workitem';
 
-const { mutate, upload } = vi.hoisted(() => ({ mutate: vi.fn(), upload: vi.fn() }));
+const { mutate, upload, mentionCandidates } = vi.hoisted(() => ({
+  mutate: vi.fn(),
+  upload: vi.fn(),
+  mentionCandidates: vi.fn(),
+}));
 
 vi.mock('../hooks', () => ({
   useAddComment: () => ({ mutate, isPending: false }),
   useUploadRequirementDocuments: () => ({ mutateAsync: upload, isPending: false }),
-  useMentionCandidates: () => ({ data: undefined }),
+  useMentionCandidates: () => ({ data: mentionCandidates() }),
 }));
 vi.mock('@/shared/auth/useAccessCommand', () => ({
   useAccessCommand: () => (_required: unknown, _action: string, command: () => unknown) => command(),
@@ -41,6 +45,7 @@ const artifact = (name: string, id = 11): Artifact => ({
 describe('mobile activity composer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mentionCandidates.mockReset();
     vi.spyOn(message, 'error').mockImplementation(() => undefined as never);
     vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
   });
@@ -176,5 +181,32 @@ describe('mobile activity composer', () => {
     expect(mutate.mock.calls[0][0].contentMd).toBe(
       'see attachments\n\n` requirements/a.md `\n\n` requirements/b.md `',
     );
+  });
+
+  it('inserts and registers a shortcut mention on mobile without auto-sending', async () => {
+    mentionCandidates.mockReturnValue([{
+      userId: 10036,
+      targetType: 'AGENT',
+      name: '项目经理',
+      role: 'AGENT',
+      roleName: '开发小队成员',
+      isAgent: true,
+      online: true,
+      agentKind: 'STANDARD',
+    }]);
+    const { field } = setup();
+
+    fireEvent.click(button('@项目经理'));
+
+    expect(field).toHaveValue('@项目经理 ');
+    expect(mutate).not.toHaveBeenCalled();
+    await waitFor(() => expect(field.selectionStart).toBe('@项目经理 '.length));
+
+    fireEvent.click(button('发送'));
+    expect(mutate.mock.calls[0][0]).toMatchObject({
+      workitemId: '43',
+      contentMd: '@项目经理',
+      targetAgentIds: [10036],
+    });
   });
 });

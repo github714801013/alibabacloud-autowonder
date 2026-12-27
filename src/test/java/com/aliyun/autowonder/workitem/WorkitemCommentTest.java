@@ -477,6 +477,37 @@ class WorkitemCommentTest {
     }
 
     @Test
+    void addCommentDoesNotPersistAgentTextMentionRelation() {
+        WorkitemDO w = new WorkitemDO();
+        w.setId(5L);
+        w.setTenantId(100L);
+        w.setCreatorId(7L);
+        when(workitemDao.findById(5L)).thenReturn(w);
+        doAnswer(invocation -> {
+            invocation.<WorkitemCommentDO>getArgument(0).setId(88L);
+            return null;
+        }).when(commentDao).insert(any(WorkitemCommentDO.class));
+        when(commentDao.listByWorkitem(5L)).thenReturn(List.of());
+        when(commentMentionDao.listByWorkitem(100L, 5L)).thenReturn(List.of());
+        when(userDao.findByIdIncludingDeleted(7L)).thenReturn(user(7L, "张三", "zhangsan"));
+        when(workspaceMemberDao.listByTenant(100L)).thenReturn(List.of());
+        AgentDO agent = new AgentDO();
+        agent.setId(12L);
+        agent.setName("Coder-01");
+        agent.setKind("STANDARD");
+        agent.setOnlineVersionId(99L);
+        when(agentDao.listByTenant(100L)).thenReturn(List.of(agent));
+        when(agentDao.findById(12L)).thenReturn(agent);
+
+        service.addComment(5L, "@Coder-01 请处理", 100L, 7L);
+
+        verify(commentDao).insert(argThat((WorkitemCommentDO c) ->
+                "HUMAN".equals(c.getAuthorType()) && "@Coder-01 请处理".equals(c.getContentMd())));
+        verify(commentMentionDao, never()).insert(any(WorkitemCommentMentionDO.class));
+        verify(eventPublisher, never()).publishEvent((Object) any(WorkitemCommentMentionedEvent.class));
+    }
+
+    @Test
     void listCommentsReturnsVOs() {
         WorkitemDO owner = new WorkitemDO(); owner.setId(5L); owner.setTenantId(100L);
         when(workitemDao.findById(5L)).thenReturn(owner);
