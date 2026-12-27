@@ -64,6 +64,7 @@ function findActiveMentionQuery(value: string, caretIndex: number): string | nul
   return query;
 }
 
+// 名称边界判重：名称按字面转义，名称后不能紧跟字母/数字/下划线/#/-，避免包含关系误判。
 function findMentionMatch(value: string, name: string): RegExpExecArray | null {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`@${escaped}(?![\\p{L}\\p{N}_#-])`, 'u').exec(value);
@@ -202,6 +203,7 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     [mentionCandidates, participants],
   );
 
+  // 快捷按钮严格使用候选响应中的 online/agentKind；不展示离线、在线未知、Chief 或人类成员。
   const quickMentionCandidates = useMemo<Participant[]>(() => {
     if (quickMentionCandidatesLoading || quickMentionCandidatesError) return [];
     return (quickMentionCandidatesData ?? []).filter((candidate) => (
@@ -353,6 +355,7 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     });
   };
 
+  // 已存在完整提及时不改正文，但仍登记目标并把光标移到匹配文本（含一个尾随空白）之后。
   const insertQuickMention = (candidate: Participant) => {
     if (busy) return;
     const targetId = Number(candidate.userId);
