@@ -152,9 +152,13 @@ public class ExecutorLaunchConfigService {
         if (prefixCommand == null) {
             return;
         }
+        requireWorkspaceAdmin(tenantId, userId, "executor.launch.prefix_admin_required",
+                "prefix command requires workspace ADMIN");
+    }
+
+    private void requireWorkspaceAdmin(long tenantId, long userId, String messageKey, String diagnostic) {
         if (!workspaceService.activeAccessLevel(tenantId, userId).allows(WorkspaceAccessLevel.ADMIN)) {
-            throw BizException.keyed(ErrorCode.NO_PERMISSION, "executor.launch.prefix_admin_required",
-                    null, "prefix command requires workspace ADMIN");
+            throw BizException.keyed(ErrorCode.NO_PERMISSION, messageKey, null, diagnostic);
         }
     }
 
@@ -202,6 +206,12 @@ public class ExecutorLaunchConfigService {
         LaunchConfig previous = parse(executor.getLaunchConfig());
         if (stored.prefixCommand != null && !stored.prefixCommand.equals(previous.prefixCommand)) {
             requirePrefixCommandAdmin(tenantId, userId, stored.prefixCommand);
+        }
+        // 平台服务地址同时决定启动命令的 --ws-url 与任务包内的平台 MCP 地址，修改或新增时同样只允许管理员；
+        // 清空（null）始终允许，攻击面只会缩小。
+        if (stored.serverBaseUrl != null && !stored.serverBaseUrl.equals(previous.serverBaseUrl)) {
+            requireWorkspaceAdmin(tenantId, userId, "executor.launch.server_base_url_admin_required",
+                    "server base url requires workspace ADMIN");
         }
         var managedUpdate=beginManagedUpdate(executor,stored.workspaceRoot,true);
         freezeManagedCeiling(executor, managedUpdate, stored);

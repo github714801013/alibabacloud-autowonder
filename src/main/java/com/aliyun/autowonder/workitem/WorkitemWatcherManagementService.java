@@ -16,7 +16,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 管理员代管他人关注（watcher）的共享服务。REST 与 MCP 两个入口都收敛到这里：
@@ -32,7 +34,7 @@ public class WorkitemWatcherManagementService {
     private static final int MEMBER_STATUS_ACTIVE = 0;
     /** 用户表状态：1=平台停用（与 AuthFilter 登录拒绝口径一致）。 */
     private static final int USER_STATUS_DISABLED = 1;
-    /** 单批上限（去重前计数）：每个 id 预检两次查询，不设上限时一次误传整空间成员即可把单事务放大到数千条 SQL。 */
+    /** 单批上限（去重前计数）：批量预检已改为两次批量查询，仍限制单批防误传整空间成员放大参数与写入量。 */
     private static final int MAX_BATCH_SIZE = 100;
 
     private final WorkitemWatcherService watchers;
@@ -93,9 +95,7 @@ public class WorkitemWatcherManagementService {
         List<Long> targets = normalizeUserIds(rawUserIds);
         // 非法/空批/超限批在形状校验即拒绝，不能借空列表或超大批绕过工单归属检查
         watchers.requireWorkitem(workitemId, workspaceId);
-        for (Long targetUserId : targets) {
-            requireActiveTargetMember(workspaceId, targetUserId);
-        }
+        requireActiveTargetMembers(workspaceId, targets);
         // 全部预检通过后才开始写入；逐人只走关系写原语复用幂等落库，不逐人重建名单；
         // 不捕获单条异常，任何运行期异常沿事务边界整批回滚
         for (long targetUserId : targets) {
@@ -163,12 +163,38 @@ public class WorkitemWatcherManagementService {
         }
     }
 
+    private void requireActiveTargetMembers(long workspaceId, List<Long> targetUserIds) {
+        Map<Long, WorkspaceMemberDO> members = new HashMap<>();
+        for (WorkspaceMemberDO member : workspaceMemberDao.listByWorkspaceAndUsers(workspaceId, targetUserIds)) {
+            members.putIfAbsent(member.getUserId(), member);
+        }
+        Map<Long, UserDO> users = new HashMap<>();
+        for (UserDO user : userDao.listByIds(targetUserIds)) {
+            users.putIfAbsent(user.getId(), user);
+        }
+        for (Long targetUserId : targetUserIds) {
+            requireActiveTargetMember(members.get(targetUserId), users.get(targetUserId));
+        }
+    }
+
     private void requireActiveTargetMember(long workspaceId, long targetUserId) {
         WorkspaceMemberDO member = workspaceMemberDao.findByWorkspaceAndUser(workspaceId, targetUserId);
+        requireActiveMember(member);
+        requireActiveUser(userDao.findById(targetUserId));
+    }
+
+    private static void requireActiveTargetMember(WorkspaceMemberDO member, UserDO user) {
+        requireActiveMember(member);
+        requireActiveUser(user);
+    }
+
+    private static void requireActiveMember(WorkspaceMemberDO member) {
         if (member == null || member.getStatus() == null || member.getStatus() != MEMBER_STATUS_ACTIVE) {
             throw new BizException(ErrorCode.WORKSPACE_NOT_MEMBER);
         }
-        UserDO user = userDao.findById(targetUserId);
+    }
+
+    private static void requireActiveUser(UserDO user) {
         // 局部对齐 AuthFilter 的停用口径：纯 SSO 停用账号（status=1 且无密码哈希）不会被 statusOf
         // 识别为停用，此处按 status=1 一律拒绝；不改动共享的 UserAccountStates/AuthFilter 判定。
         if (user == null || Integer.valueOf(USER_STATUS_DISABLED).equals(user.getStatus())

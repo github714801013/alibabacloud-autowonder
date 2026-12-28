@@ -111,7 +111,7 @@ class WorkitemClarificationReplyNotificationListenerTest {
 
         var row = ArgumentCaptor.forClass(NotificationDO.class);
         verify(notificationDao).insert(row.capture());
-        assertEquals("工单「测试工单」\n" + "a".repeat(200) + "…", row.getValue().getContent());
+        assertEquals("工单「测试工单」\n" + "a".repeat(199) + "…", row.getValue().getContent());
     }
 
     @Test

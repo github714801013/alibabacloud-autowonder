@@ -193,12 +193,12 @@ class PackageContextAssemblerTest {
         com.aliyun.autowonder.executor.ExecutorDO executor = new com.aliyun.autowonder.executor.ExecutorDO();
         executor.setId(9L);
         executor.setTenantId(TENANT);
-        executor.setLaunchConfig("{\"serverBaseUrl\":\"http://192.168.254.3:7001\"}");
+        executor.setLaunchConfig("{\"serverBaseUrl\":\"http://host:7001\"}");
         when(executorDao.findById(9L)).thenReturn(executor);
 
         DispatchDO withOverride = dispatch();
         withOverride.setExecutorId(9L);
-        assertEquals("http://192.168.254.3:7001", assembler.assemble(withOverride, version()).getMcpBaseUrl());
+        assertEquals("http://host:7001", assembler.assemble(withOverride, version()).getMcpBaseUrl());
 
         executor.setLaunchConfig("{}");
         DispatchDO withoutOverride = dispatch();
@@ -206,7 +206,7 @@ class PackageContextAssemblerTest {
         assertNull(assembler.assemble(withoutOverride, version()).getMcpBaseUrl());
 
         // 跨租户执行器不得把私有地址带进任务包
-        executor.setLaunchConfig("{\"serverBaseUrl\":\"http://192.168.254.3:7001\"}");
+        executor.setLaunchConfig("{\"serverBaseUrl\":\"http://host:7001\"}");
         executor.setTenantId(999L);
         DispatchDO crossTenant = dispatch();
         crossTenant.setExecutorId(9L);

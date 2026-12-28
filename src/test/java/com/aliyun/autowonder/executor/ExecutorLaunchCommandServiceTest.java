@@ -327,14 +327,14 @@ class ExecutorLaunchCommandServiceTest {
         config.reasoningEffort = "medium";
         config.contextWindow = "260000";
         config.maxConcurrentDispatches = 5;
-        config.serverBaseUrl = "http://192.168.254.3:7001";
+        config.serverBaseUrl = "http://host:7001";
 
         ExecutorLaunchCommandVO overridden = service.buildAt("awexec_plain", 9L, "QODER_CLI", config, "posix", false, null);
-        assertEquals("ws://192.168.254.3:7001/ws/executor", overridden.getWsUrl());
-        assertTrue(overridden.getCommand().contains("--ws-url ws://192.168.254.3:7001/ws/executor"));
+        assertEquals("ws://host:7001/ws/executor", overridden.getWsUrl());
+        assertTrue(overridden.getCommand().contains("--ws-url ws://host:7001/ws/executor"));
 
-        config.serverBaseUrl = "https://autowonder.dev.9ji.com";
-        assertEquals("wss://autowonder.dev.9ji.com/ws/executor",
+        config.serverBaseUrl = "https://platform.example.test";
+        assertEquals("wss://platform.example.test/ws/executor",
                 service.buildAt("awexec_plain", 9L, "QODER_CLI", config, "posix", false, null).getWsUrl());
 
         config.serverBaseUrl = "  ";

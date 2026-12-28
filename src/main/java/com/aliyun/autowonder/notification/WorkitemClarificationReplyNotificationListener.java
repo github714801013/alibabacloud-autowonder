@@ -18,7 +18,6 @@ import java.util.Objects;
 @Component
 public class WorkitemClarificationReplyNotificationListener {
     private static final String TYPE_CLARIFICATION_REPLY = "WORKITEM_CLARIFICATION_REPLY";
-    private static final int REPLY_MAX_LENGTH = 200;
     private static final Logger log = LoggerFactory.getLogger(WorkitemClarificationReplyNotificationListener.class);
 
     private final NotifyService notifications;
@@ -46,7 +45,7 @@ public class WorkitemClarificationReplyNotificationListener {
         if (message.isBlank()) {
             return;
         }
-        message = truncate(message);
+        message = NotificationText.truncate(message);
         WorkitemDO workitem = workitems.findById(reply.workitemId());
         if (workitem == null || !Objects.equals(workitem.getTenantId(), reply.tenantId())) {
             return;
@@ -65,11 +64,6 @@ public class WorkitemClarificationReplyNotificationListener {
         event.setRefId(reply.workitemId());
         event.setRecipientIds(List.of(reply.recipientId()));
         notifications.notify(event);
-    }
-
-    private static String truncate(String message) {
-        return message.length() <= REPLY_MAX_LENGTH ? message
-                : message.substring(0, REPLY_MAX_LENGTH) + "…";
     }
 
     private static String link(WorkitemClarificationReplyCompleted reply) {

@@ -186,7 +186,34 @@ class WorkitemClarificationQuestionNotificationListenerTest {
 
         var row = ArgumentCaptor.forClass(NotificationDO.class);
         verify(notificationDao).insert(row.capture());
-        assertEquals("工单「测试工单」\n" + "a".repeat(200) + "…", row.getValue().getContent());
+        assertEquals("工单「测试工单」\n" + "a".repeat(199) + "…", row.getValue().getContent());
+    }
+
+    @Test
+    void doesNotSplitSurrogatePairsWhenTruncatingQuestion() {
+        var notificationDao = mock(NotificationDao.class);
+        doAnswer(i -> { ((NotificationDO) i.getArgument(0)).setId(42L); return null; })
+                .when(notificationDao).insert(any());
+        var workitem = new WorkitemDO();
+        workitem.setId(10L);
+        workitem.setTenantId(1L);
+        workitem.setTitle("测试工单");
+        var workitemDao = mock(WorkitemDao.class);
+        when(workitemDao.findById(10L)).thenReturn(workitem);
+        var workitemService = mock(WorkitemService.class);
+        when(workitemService.getHumanParticipantIds(10L, 1L)).thenReturn(List.of(9L));
+        @SuppressWarnings("unchecked")
+        ObjectProvider<WorkitemService> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(workitemService);
+
+        new WorkitemClarificationQuestionNotificationListener(
+                new NotifyService(notificationDao, mock(NotifyPrefDao.class), List.of()), workitemDao, provider)
+                .onOpened(new WorkitemClarificationQuestionOpened(1L, 10L, 20L, 10035L, 100L, null, "req-1",
+                        "x".repeat(198) + "😀y"));
+
+        var row = ArgumentCaptor.forClass(NotificationDO.class);
+        verify(notificationDao).insert(row.capture());
+        assertEquals("工单「测试工单」\n" + "x".repeat(198) + "…", row.getValue().getContent());
     }
 
     @Test

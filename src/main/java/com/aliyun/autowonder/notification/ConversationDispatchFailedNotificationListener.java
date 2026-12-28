@@ -21,7 +21,6 @@ import java.util.Objects;
  */
 @Component
 public class ConversationDispatchFailedNotificationListener {
-    private static final int REASON_MAX_LENGTH = 200;
     private static final Logger log = LoggerFactory.getLogger(ConversationDispatchFailedNotificationListener.class);
 
     private final NotifyService notifications;
@@ -52,7 +51,7 @@ public class ConversationDispatchFailedNotificationListener {
         if (title == null || title.isBlank()) {
             title = "会话 #" + event.conversationId();
         }
-        String reason = truncate(event.error());
+        String reason = NotificationText.truncate(event.error());
         NotifyEvent notification = new NotifyEvent();
         notification.setTenantId(event.tenantId());
         notification.setType(NotifyTypeDefaults.CONVERSATION_DISPATCH_FAILED);
@@ -83,19 +82,6 @@ public class ConversationDispatchFailedNotificationListener {
         }
         WorkitemDO workitem = workitems.findById(event.bizRefId());
         return workitem == null || !Objects.equals(workitem.getTenantId(), event.tenantId()) ? null : workitem;
-    }
-
-    private static String truncate(String reason) {
-        String value = reason == null ? "" : reason;
-        if (value.length() <= REASON_MAX_LENGTH) {
-            return value;
-        }
-        // 省略号计入 200 字上限，且不切开代理对。
-        int end = REASON_MAX_LENGTH - 1;
-        if (Character.isHighSurrogate(value.charAt(end - 1))) {
-            end--;
-        }
-        return value.substring(0, end) + "…";
     }
 
     private static String link(ConversationDispatchFailedEvent event) {

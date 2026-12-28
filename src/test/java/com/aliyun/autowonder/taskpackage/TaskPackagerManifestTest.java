@@ -80,8 +80,9 @@ class TaskPackagerManifestTest {
     void executorMcpBaseUrlInTheContextOverridesTheGlobalEndpoint() throws Exception {
         ObjectStorage storage = mock(ObjectStorage.class);
         final byte[][] captured = new byte[1][];
-        when(storage.put(anyString(), anyString(), any(byte[].class))).thenAnswer(inv -> {
-            captured[0] = inv.getArgument(2);
+        when(storage.putFile(anyString(), anyString(), any(java.nio.file.Path.class))).thenAnswer(inv -> {
+            java.nio.file.Path file = inv.getArgument(2);
+            captured[0] = java.nio.file.Files.readAllBytes(file);
             return new StoredObject("oss://bucket/key.zip", "md5abc", captured[0].length);
         });
         when(storage.presignGet(anyString(), anyInt())).thenReturn("https://oss/dl");
@@ -92,13 +93,13 @@ class TaskPackagerManifestTest {
         ctx.setDispatchId(300L);
         ctx.setWorkitemTitle("t");
         ctx.setWorkitemContentMd("body");
-        ctx.setMcpBaseUrl("http://192.168.254.3:7001");
+        ctx.setMcpBaseUrl("http://host:7001");
 
         new TaskPackager(storage, "task-bucket", () -> "https://private.example.com/api/mcp/").build(ctx);
 
         JSONObject autowonder = readEntry(captured[0], "skills.json")
                 .getJSONArray("mcpServers").getJSONObject(0);
-        assertEquals("http://192.168.254.3:7001/api/mcp", autowonder.getString("url"));
+        assertEquals("http://host:7001/api/mcp", autowonder.getString("url"));
     }
 
     @Test

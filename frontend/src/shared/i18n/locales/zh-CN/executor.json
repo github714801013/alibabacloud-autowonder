@@ -34,7 +34,7 @@
   "prefixCommandTooLong": "前置命令不能超过 {{max}} 个字符",
   "serverBaseUrl": "平台服务地址",
   "serverBaseUrlHint": "可选。填写后该执行器的连接地址与任务包内的平台 MCP 地址都使用此地址；留空则使用全局品牌地址。保存后需重启执行器生效。",
-  "serverBaseUrlPlaceholder": "如 http://192.168.254.3:7001",
+  "serverBaseUrlPlaceholder": "如 https://platform.example.com:7001",
   "serverBaseUrlInvalid": "请填写 scheme://host[:port] 形式的 http(s) 地址，不能包含路径、查询参数或片段",
   "copyStartup": "复制启动命令",
   "copyDebug": "复制 debug 模式命令",

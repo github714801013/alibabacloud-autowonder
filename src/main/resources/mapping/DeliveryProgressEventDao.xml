@@ -24,29 +24,58 @@
 
     <!-- 二次开发：按 dispatch 列表走 idx_dispatch_event_type 的索引区间，NOT IN 被优化器转成区间段，
          直接跳过高频 agent.message；按工单 JOIN 会让优化器退化为运行事件全表扫描。
-         时间线事件在此预过滤，最新事件与最新消息由 DeliveryProgressQueryCustomization 批量补齐。 -->
+         时间线事件在此预过滤，最新事件与最新消息由 DeliveryProgressQueryCustomization 批量补齐。
+         跨列命中条件按列拆成只取 id 的 UNION，消除跨列逻辑或；回连主表一次取整行并天然去重。 -->
     <select id="streamForProgress" resultSetType="FORWARD_ONLY" useCache="false" resultMap="runtimeEventMap">
         SELECT e.id, e.dispatch_id, e.agent_id, e.event_type, e.step_id, e.step_key, e.step_order, e.step_name, e.message, e.error,
             CASE WHEN e.event_type IN ('workflow.plan_applied', 'step.timing', 'step.started') THEN e.detail_json ELSE NULL END AS detail_json,
             e.event_time, e.gmt_create
         FROM dispatch_runtime_event e
+        JOIN (
+            SELECT id FROM dispatch_runtime_event e
+            WHERE e.tenant_id = #{tenantId}
+              AND e.dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND e.event_type NOT IN ('operation.timing', 'agent.message')
+              AND e.step_id IS NOT NULL
+            UNION
+            SELECT id FROM dispatch_runtime_event e
+            WHERE e.tenant_id = #{tenantId}
+              AND e.dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND e.event_type NOT IN ('operation.timing', 'agent.message')
+              AND e.step_order IS NOT NULL
+            UNION
+            SELECT id FROM dispatch_runtime_event e
+            WHERE e.tenant_id = #{tenantId}
+              AND e.dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND e.event_type NOT IN ('operation.timing', 'agent.message')
+              AND e.step_key IS NOT NULL
+            UNION
+            SELECT id FROM dispatch_runtime_event e
+            WHERE e.tenant_id = #{tenantId}
+              AND e.dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND e.event_type NOT IN ('operation.timing', 'agent.message')
+              AND e.step_name IS NOT NULL
+            UNION
+            SELECT id FROM dispatch_runtime_event e
+            WHERE e.tenant_id = #{tenantId}
+              AND e.dispatch_id IN
+              <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
+              AND e.event_type NOT IN ('operation.timing', 'agent.message')
+              AND e.event_type IN (
+                'step.started', 'dispatch.executor_failover',
+                'step.completed', 'step.failed', 'step.reused', 'step.stale', 'step.skipped', 'step.cancelled', 'step.blocked',
+                'dispatch.failed', 'dispatch.cancelled', 'dispatch.completed',
+                'session.interrupted', 'session.failed', 'session.cancelled', 'dispatch.paused',
+                'session.resumed', 'dispatch.resumed', 'dispatch.recovered'
+              )
+        ) progress_hit ON progress_hit.id = e.id
         WHERE e.tenant_id = #{tenantId}
           AND e.dispatch_id IN
           <foreach collection="dispatchIds" item="dispatchId" open="(" separator="," close=")">#{dispatchId}</foreach>
-          AND e.event_type NOT IN ('operation.timing', 'agent.message')
-          AND (
-            e.step_id IS NOT NULL
-            OR e.step_order IS NOT NULL
-            OR e.step_key IS NOT NULL
-            OR e.step_name IS NOT NULL
-            OR e.event_type IN (
-              'step.started', 'dispatch.executor_failover',
-              'step.completed', 'step.failed', 'step.reused', 'step.stale', 'step.skipped', 'step.cancelled', 'step.blocked',
-              'dispatch.failed', 'dispatch.cancelled', 'dispatch.completed',
-              'session.interrupted', 'session.failed', 'session.cancelled', 'dispatch.paused',
-              'session.resumed', 'dispatch.resumed', 'dispatch.recovered'
-            )
-          )
         ORDER BY e.id ASC
     </select>
 
@@ -136,7 +165,7 @@
               <foreach collection="activityEventTypes" item="eventType" open="(" separator="," close=")">#{eventType}</foreach>
             GROUP BY dispatch_id, agent_id
         ) max_activity ON max_activity.dispatch_id = e.dispatch_id
-            AND (max_activity.agent_id = e.agent_id OR (max_activity.agent_id IS NULL AND e.agent_id IS NULL))
+            AND max_activity.agent_id &lt;=> e.agent_id
             AND COALESCE(e.event_time, e.gmt_create) = max_activity.max_time
         WHERE e.tenant_id = #{tenantId}
           AND e.dispatch_id IN

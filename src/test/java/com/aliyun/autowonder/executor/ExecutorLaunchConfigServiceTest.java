@@ -585,11 +585,11 @@ class ExecutorLaunchConfigServiceTest {
         when(executorDao.updateLaunchConfig(eq(9L), eq(TENANT), json.capture(), eq(1), eq(USER))).thenReturn(1);
 
         var request = req(1, "platform", "qmodel_38max", "medium", "260000");
-        request.setServerBaseUrl("  http://192.168.254.3:7001  ");
+        request.setServerBaseUrl("  http://host:7001  ");
         ExecutorLaunchConfigVO vo = service.updateConfig(9L, TENANT, request, USER);
 
-        assertEquals("http://192.168.254.3:7001", vo.getServerBaseUrl());
-        assertTrue(json.getValue().contains("\"serverBaseUrl\":\"http://192.168.254.3:7001\""), json.getValue());
+        assertEquals("http://host:7001", vo.getServerBaseUrl());
+        assertTrue(json.getValue().contains("\"serverBaseUrl\":\"http://host:7001\""), json.getValue());
     }
 
     @Test
@@ -611,11 +611,11 @@ class ExecutorLaunchConfigServiceTest {
     void updateConfig_preserves_the_stored_server_base_url_when_omitted_and_clears_it_on_blank() {
         when(executorDao.findById(9L)).thenReturn(executor(9L, "QODER_CLI",
                 "{\"memoryMode\":\"platform\",\"model\":\"qmodel_38max\",\"reasoningEffort\":\"medium\","
-                        + "\"contextWindow\":\"260000\",\"serverBaseUrl\":\"http://192.168.254.3:7001\"}", 1));
+                        + "\"contextWindow\":\"260000\",\"serverBaseUrl\":\"http://host:7001\"}", 1));
         when(executorDao.updateLaunchConfig(eq(9L), eq(TENANT), anyString(), eq(1), eq(USER))).thenReturn(1);
 
         var request = req(1, "platform", "qmodel_38max", "medium", "260000");
-        assertEquals("http://192.168.254.3:7001", service.updateConfig(9L, TENANT, request, USER).getServerBaseUrl());
+        assertEquals("http://host:7001", service.updateConfig(9L, TENANT, request, USER).getServerBaseUrl());
         request.setServerBaseUrl("  ");
         assertNull(service.updateConfig(9L, TENANT, request, USER).getServerBaseUrl());
     }
@@ -623,9 +623,45 @@ class ExecutorLaunchConfigServiceTest {
     @Test
     void readStoredConfig_returns_the_stored_server_base_url() {
         when(executorDao.findById(9L)).thenReturn(executor(9L, "QODER_CLI",
-                "{\"memoryMode\":\"platform\",\"serverBaseUrl\":\"https://autowonder.dev.9ji.com\"}", 3));
+                "{\"memoryMode\":\"platform\",\"serverBaseUrl\":\"https://platform.example.test\"}", 3));
 
-        assertEquals("https://autowonder.dev.9ji.com", service.readStoredConfig(9L, TENANT).getServerBaseUrl());
+        assertEquals("https://platform.example.test", service.readStoredConfig(9L, TENANT).getServerBaseUrl());
+    }
+
+    @Test
+    void updateConfig_rejects_setting_or_changing_server_base_url_without_workspace_admin() {
+        for (String stored : new String[]{null,
+                "{\"memoryMode\":\"platform\",\"model\":\"qmodel_38max\",\"reasoningEffort\":\"medium\","
+                        + "\"contextWindow\":\"260000\",\"serverBaseUrl\":\"http://host:7001\"}"}) {
+            when(executorDao.findById(9L)).thenReturn(executor(9L, "QODER_CLI", stored, 1));
+            when(workspaceService.activeAccessLevel(TENANT, USER)).thenReturn(WorkspaceAccessLevel.READ_WRITE);
+            var request = req(1, "platform", "qmodel_38max", "medium", "260000");
+            request.setServerBaseUrl("https://platform.example.test");
+
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.updateConfig(9L, TENANT, request, USER));
+
+            assertEquals("10403", ex.getCode());
+        }
+        verify(executorDao, never()).updateLaunchConfig(anyLong(), anyLong(), anyString(), anyInt(), anyLong());
+    }
+
+    @Test
+    void updateConfig_allows_clearing_or_keeping_the_stored_server_base_url_without_workspace_admin() {
+        String stored = "{\"memoryMode\":\"platform\",\"model\":\"qmodel_38max\",\"reasoningEffort\":\"medium\","
+                + "\"contextWindow\":\"260000\",\"serverBaseUrl\":\"http://host:7001\"}";
+        when(executorDao.findById(9L)).thenReturn(executor(9L, "QODER_CLI", stored, 1));
+        when(workspaceService.activeAccessLevel(TENANT, USER)).thenReturn(WorkspaceAccessLevel.READ_WRITE);
+        when(executorDao.updateLaunchConfig(eq(9L), eq(TENANT), anyString(), eq(1), eq(USER))).thenReturn(1);
+
+        var omitted = req(1, "platform", "qmodel_38max", "medium", "260000");
+        assertEquals("http://host:7001", service.updateConfig(9L, TENANT, omitted, USER).getServerBaseUrl());
+        var unchanged = req(1, "platform", "qmodel_38max", "medium", "260000");
+        unchanged.setServerBaseUrl("http://host:7001");
+        assertEquals("http://host:7001", service.updateConfig(9L, TENANT, unchanged, USER).getServerBaseUrl());
+        var blank = req(1, "platform", "qmodel_38max", "medium", "260000");
+        blank.setServerBaseUrl("  ");
+        assertNull(service.updateConfig(9L, TENANT, blank, USER).getServerBaseUrl());
     }
 
     @Test

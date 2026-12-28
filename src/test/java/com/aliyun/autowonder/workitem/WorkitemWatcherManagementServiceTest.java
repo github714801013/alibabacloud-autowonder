@@ -18,7 +18,10 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.LongStream;
@@ -27,7 +30,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doThrow;
@@ -52,6 +57,8 @@ class WorkitemWatcherManagementServiceTest {
     private WorkspaceMemberDao workspaceMemberDao;
     private UserDao userDao;
     private WorkitemWatcherManagementService service;
+    private final Map<Long, WorkspaceMemberDO> activeMembers = new HashMap<>();
+    private final Map<Long, UserDO> activeUsers = new HashMap<>();
 
     @BeforeEach
     void setUp() {
@@ -59,6 +66,28 @@ class WorkitemWatcherManagementServiceTest {
         workspaceService = mock(WorkspaceService.class);
         workspaceMemberDao = mock(WorkspaceMemberDao.class);
         userDao = mock(UserDao.class);
+        when(workspaceMemberDao.listByWorkspaceAndUsers(eq(WORKSPACE_ID), anyCollection())).thenAnswer(inv -> {
+            Collection<Long> ids = inv.getArgument(1);
+            List<WorkspaceMemberDO> found = new ArrayList<>();
+            for (Long id : ids) {
+                WorkspaceMemberDO member = activeMembers.get(id);
+                if (member != null) {
+                    found.add(member);
+                }
+            }
+            return found;
+        });
+        when(userDao.listByIds(anyCollection())).thenAnswer(inv -> {
+            Collection<Long> ids = inv.getArgument(0);
+            List<UserDO> found = new ArrayList<>();
+            for (Long id : ids) {
+                UserDO user = activeUsers.get(id);
+                if (user != null) {
+                    found.add(user);
+                }
+            }
+            return found;
+        });
         service = new WorkitemWatcherManagementService(watchers, workspaceService, workspaceMemberDao, userDao);
     }
 
@@ -66,12 +95,20 @@ class WorkitemWatcherManagementServiceTest {
         when(workspaceService.activeAccessLevel(WORKSPACE_ID, ACTOR_ID)).thenReturn(WorkspaceAccessLevel.ADMIN);
     }
 
+    private void registerTarget(long userId, WorkspaceMemberDO member, UserDO user) {
+        member.setUserId(userId);
+        activeMembers.put(userId, member);
+        activeUsers.put(userId, user);
+    }
+
     private void activeTarget(long userId) {
-        when(workspaceMemberDao.findByWorkspaceAndUser(WORKSPACE_ID, userId)).thenReturn(member(0));
+        WorkspaceMemberDO member = member(0);
         UserDO user = new UserDO();
         user.setId(userId);
         user.setStatus(0);
         user.setIsDeleted(0);
+        registerTarget(userId, member, user);
+        when(workspaceMemberDao.findByWorkspaceAndUser(WORKSPACE_ID, userId)).thenReturn(member);
         when(userDao.findById(userId)).thenReturn(user);
     }
 
@@ -241,6 +278,11 @@ class WorkitemWatcherManagementServiceTest {
         verify(watchers, times(1)).insertWatchRelation(WORKITEM_ID, WORKSPACE_ID, 77L);
         verify(watchers, times(1)).insertWatchRelation(WORKITEM_ID, WORKSPACE_ID, 78L);
         verify(watchers, never()).follow(anyLong(), anyLong(), anyLong());
+        // 整批预检只做两次批量查询，不逐用户查询成员或账号
+        verify(workspaceMemberDao, times(1)).listByWorkspaceAndUsers(WORKSPACE_ID, List.of(77L, 78L));
+        verify(userDao, times(1)).listByIds(List.of(77L, 78L));
+        verify(workspaceMemberDao, never()).findByWorkspaceAndUser(anyLong(), anyLong());
+        verify(userDao, never()).findById(anyLong());
         assertEquals(List.of(77L, 78L), result.getUserIds());
         assertTrue(result.isWatched());
         assertEquals(2, result.getWatcherCount());
@@ -308,11 +350,10 @@ class WorkitemWatcherManagementServiceTest {
         adminActor();
         activeTarget(77L);
         // 第二个目标是纯 SSO 停用账号：整批预检失败，第一个合法目标也不得先写
-        when(workspaceMemberDao.findByWorkspaceAndUser(WORKSPACE_ID, 78L)).thenReturn(member(0));
         UserDO ssoDisabled = new UserDO();
         ssoDisabled.setId(78L);
         ssoDisabled.setStatus(1);
-        when(userDao.findById(78L)).thenReturn(ssoDisabled);
+        registerTarget(78L, member(0), ssoDisabled);
 
         assertEquals(ErrorCode.WORKSPACE_NOT_MEMBER.getCode(), assertThrows(BizException.class,
                 () -> service.batchAddWatchers(WORKITEM_ID, WORKSPACE_ID, List.of(77L, 78L), ACTOR_ID)).getCode());
@@ -323,10 +364,9 @@ class WorkitemWatcherManagementServiceTest {
     void batchRemoveRejectedWhenTargetNotRegistered() {
         adminActor();
         // 与单人接口同一权限边界：未在册目标取消同样拒绝，不授权清理
-        when(workspaceMemberDao.findByWorkspaceAndUser(WORKSPACE_ID, 77L)).thenReturn(null);
-
         assertEquals(ErrorCode.WORKSPACE_NOT_MEMBER.getCode(), assertThrows(BizException.class,
                 () -> service.batchRemoveWatchers(WORKITEM_ID, WORKSPACE_ID, List.of(77L), ACTOR_ID)).getCode());
+        verify(workspaceMemberDao).listByWorkspaceAndUsers(WORKSPACE_ID, List.of(77L));
         verify(watchers, never()).deleteWatchRelation(anyLong(), anyLong(), anyLong());
     }
 

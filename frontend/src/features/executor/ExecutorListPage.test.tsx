@@ -2341,11 +2341,11 @@ describe('ExecutorListPage', () => {
     await expandAgentGroup(user, 'A（未编队）');
     await user.click(await screen.findByRole('button', { name: /启动命令/ }));
     const dialog = await findModalByTitle('启动命令 · dev-machine-01');
-    await user.type(within(dialog).getByLabelText('平台服务地址'), 'http://192.168.254.3:7001');
+    await user.type(within(dialog).getByLabelText('平台服务地址'), 'http://platform.example.test:7001');
 
     await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
     await waitFor(() => expect(seen).toHaveLength(1));
-    expect(seen[0].serverBaseUrl).toBe('http://192.168.254.3:7001');
+    expect(seen[0].serverBaseUrl).toBe('http://platform.example.test:7001');
   });
 
   it('rejects an invalid platform service address before saving', async () => {
@@ -2356,7 +2356,7 @@ describe('ExecutorListPage', () => {
     await expandAgentGroup(user, 'A（未编队）');
     await user.click(await screen.findByRole('button', { name: /启动命令/ }));
     const dialog = await findModalByTitle('启动命令 · dev-machine-01');
-    await user.type(within(dialog).getByLabelText('平台服务地址'), 'http://192.168.254.3:7001/foo');
+    await user.type(within(dialog).getByLabelText('平台服务地址'), 'http://platform.example.test:7001/foo');
 
     await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
     expect(await within(dialog).findByText('请填写 scheme://host[:port] 形式的 http(s) 地址，不能包含路径、查询参数或片段')).toBeInTheDocument();
@@ -2365,14 +2365,14 @@ describe('ExecutorListPage', () => {
 
   it('restores the saved platform service address when reopening the startup dialog', async () => {
     const user = userEvent.setup();
-    serveExecutor({ clientKind: 'QODER_CLI' }, { serverBaseUrl: 'http://192.168.254.3:7001' });
+    serveExecutor({ clientKind: 'QODER_CLI' }, { serverBaseUrl: 'http://platform.example.test:7001' });
     renderPage();
 
     await expandAgentGroup(user, 'A（未编队）');
     await user.click(await screen.findByRole('button', { name: /启动命令/ }));
     const dialog = await findModalByTitle('启动命令 · dev-machine-01');
 
-    expect(await within(dialog).findByLabelText('平台服务地址')).toHaveValue('http://192.168.254.3:7001');
+    expect(await within(dialog).findByLabelText('平台服务地址')).toHaveValue('http://platform.example.test:7001');
   });
 
   it('restores the saved prefix command when reopening the startup dialog', async () => {

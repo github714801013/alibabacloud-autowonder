@@ -11,6 +11,8 @@ import org.apache.ibatis.session.SqlSessionFactoryBuilder;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.Test;
 
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -45,6 +47,9 @@ class DeliveryProgressEventDaoContractTest {
 
     @Test
     void progressQueriesKeepRequiredShapeAndWorkInBothSchemas() throws Exception {
+        String mapperXml = mapperXml();
+        assertTrue(mapperXml.contains("max_activity.agent_id &lt;=> e.agent_id"));
+        assertFalse(mapperXml.replaceAll("\\s+", " ").toUpperCase().contains(" OR "));
         int dbIndex = 0;
         for (String databaseId : List.of("autowonder-source-aware", "autowonder-legacy")) {
             String url = "jdbc:h2:mem:delivery_progress_" + dbIndex++ + ";DB_CLOSE_DELAY=-1";
@@ -65,10 +70,18 @@ class DeliveryProgressEventDaoContractTest {
         config.setDatabaseId(databaseId);
         config.setEnvironment(new Environment("test", new JdbcTransactionFactory(),
                 new UnpooledDataSource("org.h2.Driver", url, "sa", "")));
-        try (var input = DeliveryProgressEventDaoContractTest.class.getResourceAsStream("/mapping/DeliveryProgressEventDao.xml")) {
-            new XMLMapperBuilder(input, config, "mapping/DeliveryProgressEventDao.xml", config.getSqlFragments()).parse();
-        }
+        // H2 不支持 MySQL/OceanBase 的 <=>，执行阶段替换为语义相同的标准空安全比较；生产 SQL 由上方原始 XML 断言固定。
+        String h2MapperXml = mapperXml().replace("&lt;=>", "IS NOT DISTINCT FROM");
+        new XMLMapperBuilder(new StringReader(h2MapperXml), config, "mapping/DeliveryProgressEventDao.xml",
+                config.getSqlFragments()).parse();
         return config;
+    }
+
+    private static String mapperXml() throws Exception {
+        try (var input = DeliveryProgressEventDaoContractTest.class.getResourceAsStream(
+                "/mapping/DeliveryProgressEventDao.xml")) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
     }
 
     private static void assertQueryShape(Configuration config, String databaseId) {
@@ -136,6 +149,7 @@ class DeliveryProgressEventDaoContractTest {
         assertTrue(maxActivity.contains("/*+ INDEX(dispatch_runtime_event idx_dispatch_event_type) */"));
         assertTrue(maxActivity.contains("GROUP BY dispatch_id, agent_id"));
         assertTrue(maxActivity.contains("COALESCE(e.event_time, e.gmt_create) = max_activity.max_time"));
+        assertTrue(maxActivity.contains("max_activity.agent_id IS NOT DISTINCT FROM e.agent_id"));
         assertTrue(maxActivity.contains("ORDER BY e.id ASC"));
     }
 
@@ -181,7 +195,7 @@ class DeliveryProgressEventDaoContractTest {
     }
 
     private static Set<String> timingBoundaryTypes(String sql) {
-        Matcher matcher = Pattern.compile("OR\\s+e\\.event_type\\s+IN\\s*\\(([^)]*)\\)", Pattern.DOTALL).matcher(sql);
+        Matcher matcher = Pattern.compile("AND\\s+e\\.event_type\\s+IN\\s*\\(([^)]*)\\)", Pattern.DOTALL).matcher(sql);
         assertTrue(matcher.find(), "未找到时间线边界事件 IN 列表");
         Set<String> types = new java.util.HashSet<>();
         Matcher values = Pattern.compile("'([^']+)'").matcher(matcher.group(1));

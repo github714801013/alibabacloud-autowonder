@@ -20,7 +20,6 @@ import java.util.Objects;
 @Component
 public class WorkitemClarificationQuestionNotificationListener {
     private static final String TYPE_INPUT_REQUIRED = "WORKITEM_INPUT_REQUIRED";
-    private static final int QUESTION_MAX_LENGTH = 200;
     private static final Logger log = LoggerFactory.getLogger(WorkitemClarificationQuestionNotificationListener.class);
 
     private final NotifyService notifications;
@@ -50,7 +49,7 @@ public class WorkitemClarificationQuestionNotificationListener {
         if (message.isBlank()) {
             return;
         }
-        message = truncate(message);
+        message = NotificationText.truncate(message);
         WorkitemDO workitem = workitems.findById(question.workitemId());
         if (workitem == null || !Objects.equals(workitem.getTenantId(), question.tenantId())) {
             return;
@@ -79,11 +78,6 @@ public class WorkitemClarificationQuestionNotificationListener {
         event.setRefId(question.workitemId());
         event.setRecipientIds(recipients);
         notifications.notify(event);
-    }
-
-    private static String truncate(String message) {
-        return message.length() <= QUESTION_MAX_LENGTH ? message
-                : message.substring(0, QUESTION_MAX_LENGTH) + "…";
     }
 
     private static String link(WorkitemClarificationQuestionOpened question) {

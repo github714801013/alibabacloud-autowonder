@@ -2,6 +2,7 @@ package com.aliyun.autowonder.workspace;
 
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import java.util.Collection;
 import java.util.List;
 
 @Mapper
@@ -11,6 +12,9 @@ public interface WorkspaceMemberDao {
     WorkspaceMemberDO findByWorkspaceAndUser(@Param("tenantId") Long tenantId, @Param("userId") Long userId);
     WorkspaceMemberDO findByWorkspaceAndUserForUpdate(@Param("tenantId") Long tenantId,
                                           @Param("userId") Long userId);
+    /** 批量读取空间内指定用户的有效成员关系，用于批量预检避免逐人查询。 */
+    List<WorkspaceMemberDO> listByWorkspaceAndUsers(@Param("tenantId") Long tenantId,
+                                                    @Param("userIds") Collection<Long> userIds);
 
     /** 空间拥有者 id；只读查询，用于代创建等需要区分 owner 的校验。 */
     Long findWorkspaceOwnerId(@Param("tenantId") Long tenantId);
