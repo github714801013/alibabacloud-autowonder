@@ -130,11 +130,31 @@ class ExecutorLaunchOptionsServiceTest {
 
     @Test
     void launchOptionsRejectsClientKindsTheCreateFormHides() {
-        for (String clientKind : new String[]{"CLAUDE_CODE", "CODEX_CLI", "CURSOR_CLI", "QODER_WEB", null, " "}) {
+        for (String clientKind : new String[]{"CURSOR_CLI", "QODER_CLOUD_AGENT", "QODER_WEB", null, " "}) {
             BizException ex = assertThrows(BizException.class, () -> service.launchOptions(WORKSPACE, clientKind),
                     String.valueOf(clientKind));
             assertEquals("27003", ex.getCode(), String.valueOf(clientKind));
-            assertTrue(ex.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI"), ex.getMessage());
+            assertTrue(ex.getMessage().contains("clientKind 仅支持 QODER_CLI/QODER_CN_CLI/CLAUDE_CODE/CODEX_CLI"), ex.getMessage());
+        }
+        verify(modelCatalogService, never()).read(anyLong(), anyString());
+    }
+
+    @Test
+    void launchOptionsForClaudeAndCodexReturnEmptyModelOptionsWithoutReadingTheCatalog() {
+        for (String[] pair : new String[][]{{"CLAUDE_CODE", "claude"}, {"codex_cli", "codex"}}) {
+            ExecutorLaunchOptionsVO vo = service.launchOptions(WORKSPACE, pair[0]);
+            assertEquals(pair[0].toUpperCase(), vo.getClientKind());
+            assertEquals(pair[1], vo.getProvider());
+            assertEquals(List.of(), vo.getModels());
+            assertEquals(List.of(), vo.getReasoningEfforts());
+            assertEquals(List.of(), vo.getContextWindows());
+            assertNull(vo.getDefaultModel());
+            assertNull(vo.getDefaultCreateModel());
+            assertNull(vo.getDefaultReasoningEffort());
+            assertNull(vo.getDefaultContextWindow());
+            assertNull(vo.getModelCatalogLastSuccessfulAt());
+            assertEquals(List.of("platform", "provider-local", "none"), values(vo.getMemoryModes()));
+            assertEquals("platform", vo.getDefaultMemoryMode());
         }
         verify(modelCatalogService, never()).read(anyLong(), anyString());
     }
@@ -154,13 +174,15 @@ class ExecutorLaunchOptionsServiceTest {
     }
 
     @Test
-    void creatableClientKindsExposeOnlyTheQoderCliFamily() {
-        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI"), ExecutorLaunchOptionsService.creatableClientKindValues());
-        assertEquals(List.of("Qoder CLI", "Qoder CLI CN"),
+    void creatableClientKindsExposeTheFourSupportedKinds() {
+        assertEquals(List.of("QODER_CLI", "QODER_CN_CLI", "CLAUDE_CODE", "CODEX_CLI"),
+                ExecutorLaunchOptionsService.creatableClientKindValues());
+        assertEquals(List.of("Qoder CLI", "Qoder CLI CN", "Claude Code", "Codex CLI"),
                 ExecutorLaunchOptionsService.creatableClientKinds().stream()
                         .map(SelectOptionVO::getLabel).toList());
-        assertEquals("国际版 Qoder CLI 执行器",
-                ExecutorLaunchOptionsService.creatableClientKinds().get(0).getDescription());
+        assertEquals(List.of("国际版 Qoder CLI 执行器", "国内版 Qoder CLI 执行器", "Claude Code 执行器", "Codex CLI 执行器"),
+                ExecutorLaunchOptionsService.creatableClientKinds().stream()
+                        .map(SelectOptionVO::getDescription).toList());
     }
 
     @Test
@@ -189,7 +211,10 @@ class ExecutorLaunchOptionsServiceTest {
         assertNull(ExecutorLaunchOptionsService.canonicalClientKind("QODER_WEB"));
         assertNull(ExecutorLaunchOptionsService.canonicalClientKind(null));
         assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind("Qoder_Cn_Cli"));
-        assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("CLAUDE_CODE"));
+        assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind("CLAUDE_CODE"));
+        assertTrue(ExecutorLaunchOptionsService.isCreatableClientKind(" codex_cli "));
+        assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("CURSOR_CLI"));
+        assertFalse(ExecutorLaunchOptionsService.isCreatableClientKind("QODER_CLOUD_AGENT"));
         assertTrue(ExecutorLaunchOptionsService.isQoderFamily("qoder"));
         assertTrue(ExecutorLaunchOptionsService.isQoderFamily("qodercn"));
         assertFalse(ExecutorLaunchOptionsService.isQoderFamily("claude"));

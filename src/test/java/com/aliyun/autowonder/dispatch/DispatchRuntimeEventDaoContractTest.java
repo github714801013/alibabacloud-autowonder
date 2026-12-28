@@ -152,6 +152,60 @@ class DispatchRuntimeEventDaoContractTest {
     }
 
     @Test
+    void traceProjectionExcludesAgentMessagesAndKeepsArrivalOrder() throws Exception {
+        String xml = new String(getClass().getResourceAsStream(
+                "/mapping/DispatchRuntimeEventDao.xml").readAllBytes(), StandardCharsets.UTF_8);
+        int start = xml.indexOf("id=\"listByDispatchForTrace\"");
+        assertTrue(start >= 0, "listByDispatchForTrace select must exist");
+        int end = xml.indexOf("</select>", start);
+        String sql = xml.substring(start, end).replace("&lt;", "<").replace("&gt;", ">");
+
+        assertTrue(sql.contains("tenant_id = #{tenantId}"));
+        assertTrue(sql.contains("dispatch_id = #{dispatchId}"));
+        assertTrue(sql.contains("event_type <> 'agent.message'"));
+        assertTrue(sql.contains("ORDER BY id ASC"));
+
+        int latestStart = xml.indexOf("id=\"findLatestIdForTrace\"");
+        assertTrue(latestStart >= 0, "findLatestIdForTrace select must exist");
+        String latestSql = xml.substring(latestStart, xml.indexOf("</select>", latestStart))
+                .replace("&lt;", "<").replace("&gt;", ">");
+        assertTrue(latestSql.contains("MAX(id)"));
+        assertTrue(latestSql.contains("event_type <> 'agent.message'"));
+        assertTrue(latestSql.contains("tenant_id = #{tenantId}"));
+        assertTrue(latestSql.contains("dispatch_id = #{dispatchId}"));
+    }
+
+    @Test
+    void batchUpsertKeepsIdempotentKeyAndTruncatedDetailSemantics() throws Exception {
+        org.apache.ibatis.session.Configuration config = new org.apache.ibatis.session.Configuration();
+        try (var input = getClass().getResourceAsStream("/mapping/DispatchRuntimeEventDao.xml")) {
+            new org.apache.ibatis.builder.xml.XMLMapperBuilder(input, config,
+                    "mapping/DispatchRuntimeEventDao.xml", config.getSqlFragments()).parse();
+        }
+        String statement = DispatchRuntimeEventDao.class.getName() + ".insertBatch";
+        assertTrue(config.hasStatement(statement));
+        DispatchRuntimeEventDO first = new DispatchRuntimeEventDO();
+        first.setTenantId(1L);
+        first.setWorkitemId(2L);
+        first.setDispatchId(3L);
+        DispatchRuntimeEventDO second = new DispatchRuntimeEventDO();
+        second.setTenantId(1L);
+        second.setWorkitemId(2L);
+        second.setDispatchId(3L);
+
+        String sql = config.getMappedStatement(statement)
+                .getBoundSql(java.util.Map.of("list", java.util.List.of(first, second))).getSql();
+
+        assertTrue(sql.contains("INSERT INTO dispatch_runtime_event"));
+        assertTrue(sql.contains("ON DUPLICATE KEY UPDATE"));
+        assertTrue(sql.contains("seq = VALUES(seq)"));
+        assertTrue(sql.contains("detail_json = CASE"));
+        assertTrue(sql.contains("$.truncated"));
+        org.junit.jupiter.api.Assertions.assertEquals(30L,
+                sql.chars().filter(character -> character == '?').count());
+    }
+
+    @Test
     void activityTimelineUsesPersistentArrivalOrderWithoutSequenceFallback() throws Exception {
         String xml = new String(getClass().getResourceAsStream(
                 "/mapping/DispatchRuntimeEventDao.xml").readAllBytes(), StandardCharsets.UTF_8);

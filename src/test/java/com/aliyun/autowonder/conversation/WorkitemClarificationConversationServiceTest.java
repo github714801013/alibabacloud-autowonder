@@ -103,6 +103,63 @@ class WorkitemClarificationConversationServiceTest {
         verify(conversationService, never()).requestTurnCancel(anyLong(), anyLong(), anyLong());
     }
 
+    /** 重试与发送同一口径：绑定执行器离线直接报错，轮次保持 FAILED，不委派给会话服务。 */
+    @Test
+    void retryTurnRejectsOfflineBoundExecutorWithoutTouchingTheTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(null);
+        when(executorRouter.canQueueOnOwner(1L, 3L, 50L, 9L, false)).thenReturn(false);
+
+        BizException ex = assertThrows(BizException.class,
+                () -> service.retryTurn(1L, 10011L, 77L, 55L));
+
+        assertEquals(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE.getCode(), ex.getCode());
+        verify(conversationService, never()).retryTurn(anyLong(), anyLong(), anyLong());
+    }
+
+    /** 绑定执行器在线但无空位：允许重置入队，由排队恢复继续推进。 */
+    @Test
+    void retryTurnQueuesWhenTheBoundExecutorHasNoFreeSlot() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(null);
+        when(executorRouter.canQueueOnOwner(1L, 3L, 50L, 9L, false)).thenReturn(true);
+
+        service.retryTurn(1L, 10011L, 77L, 55L);
+
+        verify(conversationService).retryTurn(1L, 77L, 55L);
+    }
+
+    @Test
+    void retryTurnDelegatesWhenTheBoundExecutorHasCapacity() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(9L);
+
+        service.retryTurn(1L, 10011L, 77L, 55L);
+
+        verify(conversationService).retryTurn(1L, 77L, 55L);
+    }
+
+    @Test
+    void retryTurnRejectsConversationFromOtherWorkitem() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> service.retryTurn(1L, 99999L, 77L, 55L));
+        verify(conversationService, never()).retryTurn(anyLong(), anyLong(), anyLong());
+    }
+
     @Test
     void getConversationReportsCancelSupportedWhenRuntimeNegotiatesFeature() {
         when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
@@ -284,6 +341,105 @@ class WorkitemClarificationConversationServiceTest {
                 vo.getPendingElicitations().get(0).getRequestedSchema());
     }
 
+    /** 平台提问卡超时后保持 PENDING，轮次结束仍要回显供用户继续作答；其他残留卡继续隐藏。 */
+    @Test
+    void getConversationEchoesPlatformQuestionAfterTimeoutWithoutActiveTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of());
+        AgentConversationElicitationDO platform = new AgentConversationElicitationDO();
+        platform.setRequestId("mcpq-late");
+        platform.setTurnId(55L);
+        platform.setMode("form");
+        platform.setMessage("late question");
+        platform.setSchemaJson("{\"type\":\"object\"}");
+        platform.setStatus("PENDING");
+        AgentConversationElicitationDO stale = new AgentConversationElicitationDO();
+        stale.setRequestId("req-stale");
+        stale.setTurnId(55L);
+        stale.setStatus("PENDING");
+        when(elicitationService.listPending(1L, 77L))
+                .thenReturn(java.util.List.of(platform, stale));
+
+        ClarificationConversationVO vo = service.getConversation(1L, 10011L, 77L);
+
+        assertEquals(1, vo.getPendingElicitations().size());
+        assertEquals("mcpq-late", vo.getPendingElicitations().get(0).getRequestId());
+        assertEquals("late question", vo.getPendingElicitations().get(0).getMessage());
+    }
+
+    /** 超时轮次的平台提问卡在下一轮处理中仍要回显；当前轮次自己的待答卡也要保留。 */
+    @Test
+    void getConversationKeepsTimedOutPlatformQuestionWhileAnotherTurnProcesses() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentConversationTurnDO active = new AgentConversationTurnDO();
+        active.setId(56L);
+        active.setStatus("PROCESSING");
+        active.setDispatchAttempt(1);
+        when(turnDao.findActiveHistoryTurn(1L, 77L)).thenReturn(active);
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of());
+        AgentConversationElicitationDO timedOut = new AgentConversationElicitationDO();
+        timedOut.setRequestId("mcpq-late"); timedOut.setTurnId(55L); timedOut.setStatus("PENDING");
+        timedOut.setDispatchAttempt(1); timedOut.setMessage("late question");
+        AgentConversationElicitationDO activeCard = new AgentConversationElicitationDO();
+        activeCard.setRequestId("req-active"); activeCard.setTurnId(56L); activeCard.setStatus("PENDING");
+        activeCard.setDispatchAttempt(1); activeCard.setMessage("active question");
+        AgentConversationElicitationDO stale = new AgentConversationElicitationDO();
+        stale.setRequestId("req-stale"); stale.setTurnId(55L); stale.setStatus("PENDING");
+        when(elicitationService.listPending(1L, 77L))
+                .thenReturn(java.util.List.of(timedOut, activeCard, stale));
+
+        ClarificationConversationVO vo = service.getConversation(1L, 10011L, 77L);
+
+        assertEquals(java.util.List.of("mcpq-late", "req-active"),
+                vo.getPendingElicitations().stream().map(q -> q.getRequestId()).toList());
+    }
+
+    /** 系统等答超时结束的入站轮次要标出 QUESTION_EXPIRED，避免前端把它当作已撤回。 */
+    @Test
+    void projectsTimeoutDisplayForQuestionStoppedInboundTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentConversationTurnDO turn = new AgentConversationTurnDO();
+        turn.setId(55L); turn.setDirection("IN"); turn.setStatus("CANCELED"); turn.setDispatchAttempt(1);
+        turn.setContent("一致，按此推进");
+        turn.setSourceContext("{\"questionExpiryStop\":{\"attempt\":1,\"executorId\":9,\"requestedAt\":1}}");
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of(turn));
+
+        var vo = service.getConversation(1L, 10011L, 77L);
+
+        var display = vo.getTurns().get(0).getDisplay();
+        assertNotNull(display);
+        assertEquals("QUESTION_EXPIRED", display.content().code());
+        assertNull(display.error());
+    }
+
+    /** 存量超时轮次没有 stopped 标记时，按紧随的超时出站轮次补出展示标记；用户撤回不误判。 */
+    @Test
+    void projectsTimeoutDisplayForLegacyQuestionStoppedInboundTurn() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentConversationTurnDO inbound = turn(36028L, "IN", "一致，按此推进");
+        inbound.setStatus("CANCELED");
+        AgentConversationTurnDO outbound = turn(36092L, "OUT", "等待回答的时间已结束。你可以发送新消息继续。");
+        outbound.setStatus("CANCELED");
+        outbound.setSourceContext("{\"conversationDisplay\":{\"content\":{\"code\":\"QUESTION_EXPIRED\",\"args\":{}}}}");
+        AgentConversationTurnDO canceledInbound = turn(36171L, "IN", "手动停止");
+        canceledInbound.setStatus("CANCELED");
+        AgentConversationTurnDO canceledOutbound = turn(36199L, "OUT", "响应已终止");
+        canceledOutbound.setStatus("CANCELED");
+        canceledOutbound.setSourceContext("{\"conversationDisplay\":{\"content\":{\"code\":\"CANCELED\",\"args\":{}}}}");
+        when(turnDao.listHistoryPage(1L, 77L, null, 51, false)).thenReturn(java.util.List.of(
+                inbound, outbound, canceledInbound, canceledOutbound));
+
+        var vo = service.getConversation(1L, 10011L, 77L);
+
+        var timeoutDisplay = vo.getTurns().get(0).getDisplay();
+        assertNotNull(timeoutDisplay);
+        assertEquals("QUESTION_EXPIRED", timeoutDisplay.content().code());
+        assertNull(vo.getTurns().get(2).getDisplay());
+        var canceledDisplay = vo.getTurns().get(3).getDisplay();
+        assertNotNull(canceledDisplay);
+        assertEquals("CANCELED", canceledDisplay.content().code());
+    }
+
     /** 列表接口不该为每个会话都去查挂起卡片，那是详情页才需要的数据。 */
     @Test
     void listConversationsDoesNotLoadPendingElicitations() {
@@ -353,14 +509,53 @@ class WorkitemClarificationConversationServiceTest {
     }
 
     @Test
-    void submitTurnCanFallbackFromPreferredExecutorThroughFeatureAwareRouter() {
+    void createConversationUsesAdmissionSelectionAndRecordsBinding() {
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        service.setAdmissionService(admission);
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(admission.selectNewConversation(1L, 3L, 50L, false)).thenReturn(10L);
+
+        service.createConversation(1L, 10011L, 3L);
+
+        ArgumentCaptor<AgentConversationDO> inserted = ArgumentCaptor.forClass(AgentConversationDO.class);
+        verify(convDao).insert(inserted.capture());
+        assertEquals(Long.valueOf(10L), inserted.getValue().getExecutorId());
+        verify(admission).recordBinding(1L, 3L, 10L);
+        verify(executorRouter, never()).select(anyLong(), anyLong(), anyLong(), any());
+    }
+
+    @Test
+    void createConversationFallsBackToRouterWhenAdmissionDegrades() {
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        service.setAdmissionService(admission);
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(admission.selectNewConversation(1L, 3L, 50L, false)).thenReturn(null);
+        when(executorRouter.select(1L, 3L, 50L, null)).thenReturn(9L);
+
+        service.createConversation(1L, 10011L, 3L);
+
+        ArgumentCaptor<AgentConversationDO> inserted = ArgumentCaptor.forClass(AgentConversationDO.class);
+        verify(convDao).insert(inserted.capture());
+        assertEquals(Long.valueOf(9L), inserted.getValue().getExecutorId());
+        verify(admission).recordBinding(1L, 3L, 9L);
+    }
+
+    @Test
+    void submitTurnBindsAnUnboundConversationThroughTheRouter() {
         AgentConversationDO conv = clarificationConversation(10011L);
+        conv.setExecutorId(null);
         when(convDao.findById(1L, 77L)).thenReturn(conv);
         AgentDO agent = new AgentDO();
         agent.setId(3L);
         agent.setOnlineVersionId(50L);
         when(agentDao.findById(3L)).thenReturn(agent);
-        when(executorRouter.select(1L, 3L, 50L, 9L)).thenReturn(10L);
+        when(executorRouter.select(1L, 3L, 50L, null)).thenReturn(10L);
         when(turnDao.findByExternalMsgId(1L, "web-clarification:77:client-1"))
                 .thenReturn(null, turn(90L, "IN", "clarify"));
 
@@ -371,6 +566,88 @@ class WorkitemClarificationConversationServiceTest {
                 conv.getChannelConversationId(), "clarify", "web-clarification:77:client-1", null, 42L);
     }
 
+    @Test
+    void submitTurnUsesTheConversationBoundExecutor() {
+        AgentConversationDO conv = clarificationConversation(10011L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(9L);
+        when(turnDao.findByExternalMsgId(1L, "web-clarification:77:bound"))
+                .thenReturn(null, turn(91L, "IN", "hi"));
+
+        service.submitTurn(1L, 10011L, 77L, 42L, "hi", "bound", null);
+
+        verify(executorRouter).selectStrict(1L, 3L, 50L, 9L);
+        verify(executorRouter, never()).select(anyLong(), anyLong(), anyLong(), any());
+        verify(convDao, never()).updateExecutor(anyLong(), anyLong(), anyLong());
+    }
+
+    /** 绑定机器在线但无空闲槽位时排队，不换机也不报离线。 */
+    @Test
+    void submitTurnQueuesOnBoundExecutorWithoutFreeSlot() {
+        AgentConversationDO conv = clarificationConversation(10011L);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(null);
+        when(executorRouter.canQueueOnOwner(1L, 3L, 50L, 9L, false)).thenReturn(true);
+        when(turnDao.findByExternalMsgId(1L, "web-clarification:77:queued"))
+                .thenReturn(null, turn(92L, "IN", "hi"));
+
+        service.submitTurn(1L, 10011L, 77L, 42L, "hi", "queued", null);
+
+        verify(executorRouter, never()).select(anyLong(), anyLong(), anyLong(), any());
+        verify(convDao, never()).updateExecutor(anyLong(), anyLong(), anyLong());
+        verify(conversationService).submitTurn(1L, 3L, "WORKITEM_CLARIFICATION",
+                conv.getChannelConversationId(), "hi", "web-clarification:77:queued", null, 42L);
+    }
+
+    @Test
+    void submitTurnRecordsFirstBindingCountWhenUnboundConversationBinds() {
+        ConversationAdmissionService admission = mock(ConversationAdmissionService.class);
+        service.setAdmissionService(admission);
+        AgentConversationDO conv = clarificationConversation(10011L);
+        conv.setExecutorId(null);
+        when(convDao.findById(1L, 77L)).thenReturn(conv);
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.select(1L, 3L, 50L, null)).thenReturn(10L);
+        when(turnDao.findByExternalMsgId(1L, "web-clarification:77:first-bind"))
+                .thenReturn(null, turn(93L, "IN", "hi"));
+
+        service.submitTurn(1L, 10011L, 77L, 42L, "hi", "first-bind", null);
+
+        verify(convDao).updateExecutor(1L, 77L, 10L);
+        verify(admission).recordBinding(1L, 3L, 10L);
+    }
+
+    /** 绑定机器离线时澄清会话不换机：按离线报错，不投递到其他执行器。 */
+    @Test
+    void submitTurnDoesNotSwitchExecutorWhenTheBoundExecutorIsOffline() {
+        when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
+        AgentDO agent = new AgentDO();
+        agent.setId(3L);
+        agent.setOnlineVersionId(50L);
+        when(agentDao.findById(3L)).thenReturn(agent);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(null);
+
+        BizException ex = assertThrows(BizException.class,
+                () -> service.submitTurn(1L, 10011L, 77L, 42L, "hi", "bound-offline", null));
+
+        assertEquals(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE.getCode(), ex.getCode());
+        verify(executorRouter, never()).select(anyLong(), anyLong(), anyLong(), any());
+        verify(convDao, never()).updateExecutor(anyLong(), anyLong(), anyLong());
+        verify(conversationService, never()).submitTurn(anyLong(), anyLong(), anyString(),
+                nullable(String.class), anyString(), anyString(), nullable(String.class), anyLong());
+    }
+
     /** E2E 回归：执行器离线返回可判定的业务错误码，而不是落到 10000 系统错误。 */
     @Test
     void submitTurnReportsCodedErrorWhenNoExecutorAvailable() {
@@ -379,14 +656,14 @@ class WorkitemClarificationConversationServiceTest {
         agent.setId(3L);
         agent.setOnlineVersionId(50L);
         when(agentDao.findById(3L)).thenReturn(agent);
-        when(executorRouter.select(1L, 3L, 50L, 9L)).thenReturn(null);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(null);
 
         BizException ex = assertThrows(BizException.class,
                 () -> service.submitTurn(1L, 10011L, 77L, 42L, "hello", "c-offline", null));
 
         assertEquals(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE.getCode(), ex.getCode());
         verify(conversationService, never()).submitTurn(anyLong(), anyLong(), anyString(),
-                anyString(), anyString(), anyString());
+                nullable(String.class), anyString(), anyString(), nullable(String.class), anyLong());
     }
 
     @Test
@@ -397,7 +674,7 @@ class WorkitemClarificationConversationServiceTest {
         agent.setId(3L);
         agent.setOnlineVersionId(50L);
         when(agentDao.findById(3L)).thenReturn(agent);
-        when(executorRouter.select(1L, 3L, 50L, 9L)).thenReturn(9L);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(9L);
         when(turnDao.findByExternalMsgId(1L, "web-clarification:77:c-1"))
                 .thenReturn(null, turn(90L, "IN", "look at this"));
         when(attachmentService.requireBindableIds(1L, 77L, 42L, java.util.List.of(5L, 6L)))
@@ -457,7 +734,7 @@ class WorkitemClarificationConversationServiceTest {
         agent.setId(3L);
         agent.setOnlineVersionId(50L);
         when(agentDao.findById(3L)).thenReturn(agent);
-        when(executorRouter.select(1L, 3L, 50L, 9L)).thenReturn(9L);
+        when(executorRouter.selectStrict(1L, 3L, 50L, 9L)).thenReturn(9L);
         when(turnDao.findByExternalMsgId(1L, "web-clarification:77:c-2"))
                 .thenReturn(null, turn(91L, "IN", ""));
         when(attachmentService.requireBindableIds(1L, 77L, 42L, java.util.List.of(5L)))
@@ -472,6 +749,16 @@ class WorkitemClarificationConversationServiceTest {
     }
 
     @Test
+    void submitTurnRejectsAMissingOrInvalidAuthenticatedSpeaker() {
+        for (Long userId : new Long[]{null, 0L, -1L}) {
+            BizException error = assertThrows(BizException.class,
+                    () -> service.submitTurn(1L, 10011L, 77L, userId, "澄清", "invalid", null));
+            assertEquals(ErrorCode.UNAUTHORIZED.getCode(), error.getCode());
+        }
+        verifyNoInteractions(convDao, turnDao, conversationService);
+    }
+
+    @Test
     void submitTurnRejectsEmptyMessageWithoutAttachments() {
         when(convDao.findById(1L, 77L)).thenReturn(clarificationConversation(10011L));
 
@@ -479,7 +766,7 @@ class WorkitemClarificationConversationServiceTest {
                 () -> service.submitTurn(1L, 10011L, 77L, 42L, "   ", "c-3",
                         java.util.List.of()));
         verify(conversationService, never()).submitTurn(anyLong(), anyLong(), anyString(),
-                anyString(), anyString(), anyString());
+                nullable(String.class), anyString(), anyString(), nullable(String.class), anyLong());
     }
 
     @Test
@@ -497,7 +784,7 @@ class WorkitemClarificationConversationServiceTest {
         verify(attachmentService).verifyReplay(1L, 77L, 42L, java.util.List.of(5L), 90L);
         verify(attachmentService).bindToTurn(1L, 77L, 42L, java.util.List.of(5L), 90L);
         verify(conversationService, never()).submitTurn(anyLong(), anyLong(), anyString(),
-                anyString(), anyString(), anyString());
+                nullable(String.class), anyString(), anyString(), nullable(String.class), anyLong());
     }
 
     @Test

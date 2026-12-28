@@ -26,6 +26,9 @@ public interface DispatchRuntimeEventDao {
                                    @Param("id") long id);
     void insert(DispatchRuntimeEventDO event);
 
+    /** 批量 upsert；按 uk_dispatch_event 幂等，detail_json 保留已有的 truncated 快照。 */
+    void insertBatch(List<DispatchRuntimeEventDO> events);
+
     List<DispatchRuntimeEventDO> listByWorkitem(@Param("tenantId") Long tenantId,
                                                 @Param("workitemId") Long workitemId);
 

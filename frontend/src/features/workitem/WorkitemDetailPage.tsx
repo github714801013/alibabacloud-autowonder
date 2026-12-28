@@ -630,6 +630,7 @@ export function WorkitemDetailPage() {
           key={id}
           mobile={isMobile}
           workitemId={id}
+          workitemTitle={workitem.title}
           timeline={timeline}
           participants={participants}
           participantsLoading={participantsLoading}

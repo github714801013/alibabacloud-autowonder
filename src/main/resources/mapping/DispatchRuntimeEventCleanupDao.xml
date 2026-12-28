@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.aliyun.autowonder.dispatch.DispatchRuntimeEventCleanupDao">
+    <!-- 二次开发：仅删 agent.message；cutoff 由任务按保留天数计算，严格小于才删除。 -->
+    <delete id="deleteExpiredMessageBatch">
+        DELETE FROM dispatch_runtime_event
+        WHERE event_type = 'agent.message'
+          AND gmt_create &lt; #{cutoff}
+        LIMIT #{limit}
+    </delete>
+</mapper>

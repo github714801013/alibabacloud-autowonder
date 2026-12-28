@@ -113,6 +113,47 @@ class NpmRuntimeReleaseReaderTest {
         try(var artifact=subject.artifact(version,"linux","arm64")){assertArrayEquals(runtime,Files.readAllBytes(artifact.path()));}
     }
 
+    @Test void readsPrereleaseManifestVersion04151FromDefaultRegistryTrust() throws Exception {
+        String release = "0.4.15-1";
+        String packageName = "@alicloud/autowonder-managed-linux-amd64";
+        String metadataUrl = registry + "/@alicloud%2Fautowonder-managed-linux-amd64/" + release;
+        String tarballUrl = registry + "/" + packageName + "/-/autowonder-managed-linux-amd64-" + release + ".tgz";
+        var releaseManifest = new RuntimeReleaseController.UnsignedManifest(1, release, "linux", "amd64",
+                "/api/runtime-artifacts/linux/amd64/" + release,
+                HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(runtime)),
+                "runtime", 1, "npm-integrity-v1",
+                List.of(new RuntimeReleaseController.ComponentDigest("runtime", "b".repeat(64))));
+        var pkg = json.createObjectNode().put("name", packageName).put("version", release);
+        pkg.set("autowonderManifest", json.valueToTree(releaseManifest));
+        byte[] archive = packFiles(Map.of("package/package.json", json.writeValueAsBytes(pkg),
+                "package/runtime.tar.gz", runtime));
+        var releaseMetadata = json.createObjectNode().put("name", packageName).put("version", release);
+        releaseMetadata.set("autowonderManifest", json.valueToTree(releaseManifest));
+        releaseMetadata.putObject("dist").put("tarball", tarballUrl).put("integrity",
+                "sha512-" + Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-512").digest(archive)));
+        var responses = new HashMap<URI, byte[]>();
+        responses.put(URI.create(metadataUrl), json.writeValueAsBytes(releaseMetadata));
+        responses.put(URI.create(tarballUrl), archive);
+        List<URI> requested = new ArrayList<>();
+        var subject = new NpmRuntimeReleaseReader("", "", "", uri -> {
+            requested.add(uri);
+            byte[] bytes = responses.get(uri);
+            if (bytes == null) throw new IOException("unexpected request: " + uri);
+            return new ByteArrayInputStream(bytes);
+        });
+        var controller = new RuntimeReleaseController("", "", subject);
+        var fetched = controller.byRelease(release, "linux", "amd64");
+        assertEquals(releaseManifest.releaseKey(), fetched.releaseKey());
+        assertEquals("npm-integrity-v1", fetched.keyId());
+        assertEquals("amd64", fetched.arch());
+        assertEquals(fetched, controller.exact(release, releaseManifest.digest(), "linux", "amd64"));
+        try (var artifact = subject.artifact(release, "linux", "amd64")) {
+            assertArrayEquals(runtime, Files.readAllBytes(artifact.path()));
+        }
+        assertEquals(List.of(URI.create(metadataUrl), URI.create(metadataUrl), URI.create(metadataUrl),
+                URI.create(tarballUrl)), requested);
+    }
+
     @Test void verifiesExplicitLocalNpmArchiveWithoutConsultingOrChangingRegistry() throws Exception {
         var archive = registryArchive(registryManifest());
         try (var local = reader.verifyLocalPackage(archive, version, "linux", "arm64")) {

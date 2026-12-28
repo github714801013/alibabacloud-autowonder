@@ -92,6 +92,8 @@
   "providers": {
     "qoder": "Qoder (local)",
     "qodercn": "Qoder CN (local)",
+    "claude": "Claude Code (local)",
+    "codex": "Codex CLI (local)",
     "qca": "Qoder Cloud Agent (QCA)",
     "qcaCustomHost": "Qoder Cloud Agent (custom: {{host}})",
     "qcaInternational": "Qoder Cloud Agent (international)",

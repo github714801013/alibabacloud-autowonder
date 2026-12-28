@@ -4,9 +4,11 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.zaxxer.hikari.HikariDataSource;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -40,6 +42,21 @@ class DefaultSchedulingConfigurationTest {
             assertTrue(scheduler.isTerminated());
         } finally {
             task.proceed.countDown();
+            context.close();
+        }
+    }
+
+    @Test
+    void configuredPoolSizeIsApplied() {
+        var context = new AnnotationConfigApplicationContext();
+        context.getEnvironment().getPropertySources().addFirst(
+                new MapPropertySource("test", Map.of("spring.task.scheduling.pool.size", "4")));
+        context.register(Fixture.class, DefaultSchedulingConfiguration.class);
+        context.refresh();
+        try {
+            var scheduler = context.getBean("taskScheduler", ThreadPoolTaskScheduler.class);
+            assertEquals(4, scheduler.getScheduledThreadPoolExecutor().getCorePoolSize());
+        } finally {
             context.close();
         }
     }

@@ -20,6 +20,10 @@ import com.aliyun.autowonder.json.JSONException;
 import com.aliyun.autowonder.json.JSONObject;
 import com.aliyun.autowonder.workitem.WorkitemService;
 import com.aliyun.autowonder.workitem.dto.WorkitemVO;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,6 +36,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Chief produces text only. Explicit publication to the owning workitem happens on the server.
@@ -50,8 +57,17 @@ public class DiscussionChiefService {
     public static final String KIND_SUMMARY = "CHIEF_SUMMARY";
     public static final String KIND_SCOPE = "CHIEF_SCOPE";
     public static final String KIND_PROPOSAL = "CHIEF_PROPOSAL";
+    private static final Logger log = LoggerFactory.getLogger(DiscussionChiefService.class);
     private static final long POLL_INTERVAL_MILLIS = 500L;
     private static final long POLL_TIMEOUT_MILLIS = 120_000L;
+    private static final long PENDING_REPLY_TIMEOUT_MILLIS = 30 * 60_000L;
+    private static final String CHIEF_FAILED_KEY = "discussion.error.chief_failed";
+
+    private final long pollIntervalMillis;
+    private final long pollTimeoutMillis;
+    private final long pendingReplyTimeoutMillis;
+    // shortcut: pending replies live only in this process; persist them if waits must survive restarts or span replicas.
+    private final Map<String, PendingReply> pendingReplies = new ConcurrentHashMap<>();
 
     private final DiscussionService discussions;
     private final WorkitemService workitems;
@@ -67,12 +83,24 @@ public class DiscussionChiefService {
     private final DiscussionSpec specs;
     private final DiscussionFiles files;
 
+    @Autowired
     public DiscussionChiefService(DiscussionService discussions, WorkitemService workitems,
             ChiefReadinessService readiness, AgentDao agentDao, AgentConversationDao conversations,
             AgentConversationTurnDao turns, AgentConversationService conversationService,
             ConversationExecutorRouter executorRouter, WorkspaceDomainGuard domainGuard,
             PlatformTransactionManager transactionManager, PlatformBrandingService branding, DiscussionSpec specs,
             DiscussionFiles files) {
+        this(discussions, workitems, readiness, agentDao, conversations, turns, conversationService,
+                executorRouter, domainGuard, transactionManager, branding, specs, files,
+                POLL_INTERVAL_MILLIS, POLL_TIMEOUT_MILLIS, PENDING_REPLY_TIMEOUT_MILLIS);
+    }
+
+    DiscussionChiefService(DiscussionService discussions, WorkitemService workitems,
+            ChiefReadinessService readiness, AgentDao agentDao, AgentConversationDao conversations,
+            AgentConversationTurnDao turns, AgentConversationService conversationService,
+            ConversationExecutorRouter executorRouter, WorkspaceDomainGuard domainGuard,
+            PlatformTransactionManager transactionManager, PlatformBrandingService branding, DiscussionSpec specs,
+            DiscussionFiles files, long pollIntervalMillis, long pollTimeoutMillis, long pendingReplyTimeoutMillis) {
         this.files = files;
         this.discussions = discussions;
         this.workitems = workitems;
@@ -86,6 +114,13 @@ public class DiscussionChiefService {
         this.transactions = new TransactionTemplate(transactionManager);
         this.branding = branding;
         this.specs = specs;
+        this.pollIntervalMillis = pollIntervalMillis;
+        this.pollTimeoutMillis = pollTimeoutMillis;
+        this.pendingReplyTimeoutMillis = pendingReplyTimeoutMillis;
+    }
+
+    private static Map<String, Object> pendingResult(String requestId) {
+        return Map.of("pending", true, "requestId", requestId);
     }
 
     public Map<String, Object> ask(long tenantId, long userId, String discussionKey, String action) {
@@ -158,46 +193,52 @@ public class DiscussionChiefService {
                     return result(append.apply(notice), workitem, normalized);
                 });
             }
-            String reply = runDiscussion(tenantId, discussion, agent, userId,
+            return runDiscussion(tenantId, discussion, agent, userId,
                     replyPrompt(tenantId, userId, discussion, sourceView, null) + (turn == null ? "" : turn.prompt()),
-                    requestId, sourceHash, ready.executorId());
-            var message = appendReply(discussion, userId, turn, reply, append);
-            return result(message, workitem, normalized);
+                    requestId, sourceHash, ready.executorId(), CHIEF_FAILED_KEY,
+                    reply -> result(appendReply(discussion, userId, turn, reply, append), workitem, normalized),
+                    pendingResult(requestId));
         }
         if (SUMMARY.equals(normalized)) {
             var round = discussions.summaryRound(discussion, userId, sourceMessageId, false);
             var spec = specs.snapshot(discussion);
             String prompt = "你是当前空间的 Chief。总结关键结论、分歧、待确认项，引用对应消息编号。"
                     + "不要替任何人投票或批准。\n" + summaryContext(discussion, workitem, spec, round);
-            String reply = runDiscussion(tenantId, discussion, agent, userId, prompt, requestId, sourceHash, ready.executorId());
-            // A later conversation belongs to the next request. Revalidate the original range for revocations.
-            Long end = round.messages().isEmpty() ? sourceMessageId : round.messages().getLast().id();
-            if (!spec.equals(specs.snapshot(discussion))
-                    || !round.equals(discussions.summaryRound(discussion, userId, end, false))) {
-                throw problem("discussion.error.chief_result_stale", "discussion or requirements changed during summary");
-            }
-            var message = discussions.appendChiefMessage(tenantId, discussion.workitemId(), agent.getId(),
-                    KIND_SUMMARY, reply, discussion.lifecycleVersion(), sourceHash, requestId);
-            return result(message, workitem, normalized);
+            return runDiscussion(tenantId, discussion, agent, userId, prompt, requestId, sourceHash,
+                    ready.executorId(), CHIEF_FAILED_KEY, reply -> {
+                        // A later conversation belongs to the next request. Revalidate the original range for revocations.
+                        Long end = round.messages().isEmpty() ? sourceMessageId : round.messages().getLast().id();
+                        if (!spec.equals(specs.snapshot(discussion))
+                                || !round.equals(discussions.summaryRound(discussion, userId, end, false))) {
+                            throw problem("discussion.error.chief_result_stale",
+                                    "discussion or requirements changed during summary");
+                        }
+                        var message = discussions.appendChiefMessage(tenantId, discussion.workitemId(), agent.getId(),
+                                KIND_SUMMARY, reply, discussion.lifecycleVersion(), sourceHash, requestId);
+                        return result(message, workitem, normalized);
+                    }, pendingResult(requestId));
         }
         String context = buildContext(tenantId, userId, discussionKey, workitem);
         if (PROPOSE.equals(normalized)) {
-            String reply = runDiscussion(tenantId, discussion, agent, userId, buildProposalPrompt(workitem, context),
-                    requestId, sourceHash, ready.executorId());
-            Map<String, Object> proposal = parseProposal(reply);
-            Map<String, Object> stored = new LinkedHashMap<>(proposal);
-            String json = JSON.toJSONString(stored);
-            DiscussionService.MessageView message = discussions.appendChiefMessage(tenantId,
-                    discussion.workitemId(), agent.getId(), KIND_PROPOSAL, json,
-                    discussion.lifecycleVersion(), sourceHash, requestId);
-            return result(message, workitem, normalized);
+            return runDiscussion(tenantId, discussion, agent, userId, buildProposalPrompt(workitem, context),
+                    requestId, sourceHash, ready.executorId(), CHIEF_FAILED_KEY, reply -> {
+                        Map<String, Object> proposal = parseProposal(reply);
+                        Map<String, Object> stored = new LinkedHashMap<>(proposal);
+                        String json = JSON.toJSONString(stored);
+                        DiscussionService.MessageView message = discussions.appendChiefMessage(tenantId,
+                                discussion.workitemId(), agent.getId(), KIND_PROPOSAL, json,
+                                discussion.lifecycleVersion(), sourceHash, requestId);
+                        return result(message, workitem, normalized);
+                    }, pendingResult(requestId));
         }
         String prompt = buildScopePrompt(workitem, context);
-        String reply = runDiscussion(tenantId, discussion, agent, userId, prompt, requestId, sourceHash, ready.executorId());
-        DiscussionService.MessageView message = discussions.appendChiefMessage(tenantId,
-                discussion.workitemId(), agent.getId(), KIND_SCOPE, reply,
-                discussion.lifecycleVersion(), sourceHash, requestId);
-        return result(message, workitem, normalized);
+        return runDiscussion(tenantId, discussion, agent, userId, prompt, requestId, sourceHash,
+                ready.executorId(), CHIEF_FAILED_KEY, reply -> {
+                    DiscussionService.MessageView message = discussions.appendChiefMessage(tenantId,
+                            discussion.workitemId(), agent.getId(), KIND_SCOPE, reply,
+                            discussion.lifecycleVersion(), sourceHash, requestId);
+                    return result(message, workitem, normalized);
+                }, pendingResult(requestId));
     }
 
     /** Ordinary digital workers can only answer a verified @mention. Chief actions stay on the Chief endpoint. */
@@ -227,15 +268,16 @@ public class DiscussionChiefService {
         var turn = DiscussionFileTurn.prepare(files, discussion, userId, question.content(), false);
         String prompt = replyPrompt(tenantId, userId, discussion, question, target.name())
                 + (turn == null ? "" : turn.prompt());
-        String reply;
         try {
-            reply = runDiscussion(tenantId, discussion, agent, userId, prompt, requestId, hash, null);
+            return runDiscussion(tenantId, discussion, agent, userId, prompt, requestId, hash, null,
+                    "discussion.error.agent_failed",
+                    text -> appendReply(discussion, userId, turn, text, content ->
+                            discussions.appendAgentReply(tenantId, userId, discussion, agentId, messageId, content,
+                                    hash, requestId)), null);
         } catch (BizException failure) {
             if (!"discussion.error.chief_not_ready".equals(failure.getMessageKey())) throw failure;
             throw BizException.keyed(ErrorCode.CONFLICT, "discussion.error.agent_failed", null, failure.getMessage(), failure);
         }
-        return appendReply(discussion, userId, turn, reply, text ->
-                discussions.appendAgentReply(tenantId, userId, discussion, agentId, messageId, text, hash, requestId));
     }
 
     private DiscussionService.MessageView appendReply(DiscussionDao.DiscussionRow row, long user,
@@ -284,28 +326,30 @@ public class DiscussionChiefService {
         prompt.append(summaryContext(discussion, workitem, spec, round));
         // Each generation may be retried after a failed turn. Only publication uses the stable snapshot key.
         String turnId = "discussion-chief:" + discussion.workitemId() + ":" + UUID.randomUUID();
-        String reply = parseCommentSummary(runDiscussion(tenantId, discussion, agent, userId, prompt.toString(),
-                turnId, sourceHash, executorId), sources);
-
-        // Never wait for the model while holding locks. Serialize publication with edits and other publishers.
-        return transactions.execute(status -> {
-            var locked = discussions.lockOpenForWrite(tenantId, discussion.workitemId());
-            if (locked == null || locked.id() != discussion.id()
-                    || locked.lifecycleVersion() != discussion.lifecycleVersion()) {
-                throw problem("discussion.error.chief_result_stale", "discussion changed before publication");
-            }
-            requireCommentAccess(tenantId, userId);
-            var saved = discussions.chiefResult(locked.id(), requestId);
-            if (saved != null) return Map.of("message", saved, "alreadySynced", true);
-            if (!round.equals(discussions.summaryRound(locked, userId, null, true))
-                    || !spec.equals(specs.snapshot(locked))) {
-                throw problem("discussion.error.chief_result_stale", "discussion or requirements changed before publication");
-            }
-            var message = discussions.appendChiefMessage(tenantId, locked.workitemId(), agent.getId(), KIND_SUMMARY,
-                    reply, locked.lifecycleVersion(), sourceHash, requestId);
-            workitems.addDiscussionSummary(locked.workitemId(), reply, tenantId, agent.getId());
-            return Map.of("message", message, "alreadySynced", false);
-        });
+        return runDiscussion(tenantId, discussion, agent, userId, prompt.toString(),
+                turnId, sourceHash, executorId, CHIEF_FAILED_KEY, rawReply -> {
+                    String reply = parseCommentSummary(rawReply, sources);
+                    // Never wait for the model while holding locks. Serialize publication with edits and other publishers.
+                    return transactions.execute(status -> {
+                        var locked = discussions.lockOpenForWrite(tenantId, discussion.workitemId());
+                        if (locked == null || locked.id() != discussion.id()
+                                || locked.lifecycleVersion() != discussion.lifecycleVersion()) {
+                            throw problem("discussion.error.chief_result_stale", "discussion changed before publication");
+                        }
+                        requireCommentAccess(tenantId, userId);
+                        var saved = discussions.chiefResult(locked.id(), requestId);
+                        if (saved != null) return Map.of("message", saved, "alreadySynced", true);
+                        if (!round.equals(discussions.summaryRound(locked, userId, null, true))
+                                || !spec.equals(specs.snapshot(locked))) {
+                            throw problem("discussion.error.chief_result_stale",
+                                    "discussion or requirements changed before publication");
+                        }
+                        var message = discussions.appendChiefMessage(tenantId, locked.workitemId(), agent.getId(),
+                                KIND_SUMMARY, reply, locked.lifecycleVersion(), sourceHash, requestId);
+                        workitems.addDiscussionSummary(locked.workitemId(), reply, tenantId, agent.getId());
+                        return Map.of("message", message, "alreadySynced", false);
+                    });
+                }, pendingResult(requestId));
     }
 
     private String parseCommentSummary(String reply, List<DiscussionService.MessageView> sources) {
@@ -419,8 +463,9 @@ public class DiscussionChiefService {
                 && Objects.equals(message.sourceContentHash(), DiscussionService.contentHash(workitem));
     }
 
-    private String runDiscussion(long tenantId, DiscussionDao.DiscussionRow discussion, AgentDO agent, long actorId,
-            String prompt, String externalMsgId, String sourceHash, Long readyExecutorId) {
+    private <T> T runDiscussion(long tenantId, DiscussionDao.DiscussionRow discussion, AgentDO agent, long actorId,
+            String prompt, String externalMsgId, String sourceHash, Long readyExecutorId, String failureKey,
+            Function<String, T> complete, T pendingResult) {
         AgentConversationDO conversation = ensureConversation(tenantId, discussion.workitemId(), agent, readyExecutorId);
         String workitemUrl = branding.effectivePublicBaseUrl().replaceFirst("/+$", "")
                 + "/workitems/" + discussion.workitemId() + "?workspaceId=" + tenantId;
@@ -431,7 +476,60 @@ public class DiscussionChiefService {
                 "lifecycleVersion", discussion.lifecycleVersion(), "sourceContentHash", sourceHash));
         conversationService.submitTurn(tenantId, agent.getId(), CHANNEL,
                 conversation.getChannelConversationId(), linkedPrompt, externalMsgId, sourceContext, actorId);
-        return awaitReply(tenantId, conversation.getId(), externalMsgId);
+        String reply;
+        try {
+            reply = awaitReply(tenantId, conversation.getId(), externalMsgId);
+        } catch (ReplyPending pending) {
+            pendingReplies.put(pendingKey(tenantId, externalMsgId), new PendingReply(tenantId,
+                    conversation.getId(), externalMsgId, System.currentTimeMillis() + pendingReplyTimeoutMillis,
+                    text -> complete.apply(text)));
+            return pendingResult;
+        } catch (ReplyFailed failed) {
+            throw problem(failureKey, failed.getMessage());
+        }
+        return complete.apply(reply);
+    }
+
+    @Scheduled(fixedDelayString = "${autowonder.discussion.chief.pending-poll-ms:1000}")
+    public void completePendingReplies() {
+        if (pendingReplies.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, PendingReply> entry : pendingReplies.entrySet()) {
+            PendingReply pending = entry.getValue();
+            if (now >= pending.deadlineAt()) {
+                if (pendingReplies.remove(entry.getKey(), pending)) {
+                    log.warn("Discussion reply timed out after pending externalMsgId={}", pending.externalMsgId());
+                }
+                continue;
+            }
+            try {
+                String reply = pollReply(pending.tenantId(), pending.conversationId(), pending.externalMsgId());
+                if (reply == null) continue;
+                try {
+                    // Publish before removing so an unexpected failure can be retried; requestId keeps it idempotent.
+                    pending.complete().accept(reply);
+                    pendingReplies.remove(entry.getKey(), pending);
+                } catch (BizException terminal) {
+                    if (pendingReplies.remove(entry.getKey(), pending)) {
+                        log.warn("Discussion reply could not be published externalMsgId={}: {}",
+                                pending.externalMsgId(), terminal.getMessage());
+                    }
+                } catch (RuntimeException failure) {
+                    log.warn("Discussion reply publication failed externalMsgId={}",
+                            pending.externalMsgId(), failure);
+                }
+            } catch (ReplyFailed failed) {
+                if (pendingReplies.remove(entry.getKey(), pending)) {
+                    log.warn("Discussion turn ended without a reply: {}", failed.getMessage());
+                }
+            } catch (RuntimeException failure) {
+                log.warn("Discussion reply continuation failed externalMsgId={}", pending.externalMsgId(), failure);
+            }
+        }
+    }
+
+    private static String pendingKey(long tenantId, String externalMsgId) {
+        return tenantId + ":" + externalMsgId;
     }
 
     private AgentConversationDO ensureConversation(long tenantId, long workitemId, AgentDO agent, Long readyExecutorId) {
@@ -476,30 +574,52 @@ public class DiscussionChiefService {
     }
 
     private String awaitReply(long tenantId, long conversationId, String externalMsgId) {
-        long deadline = System.currentTimeMillis() + POLL_TIMEOUT_MILLIS;
+        long deadline = System.currentTimeMillis() + pollTimeoutMillis;
         while (System.currentTimeMillis() < deadline) {
-            AgentConversationTurnDO inbound = turns.findByExternalMsgId(tenantId, externalMsgId);
-            if (inbound != null) {
-                if ("FAILED".equalsIgnoreCase(inbound.getStatus())
-                        || "CANCELED".equalsIgnoreCase(inbound.getStatus())) {
-                    throw problem("discussion.error.chief_not_ready", "Chief turn " + inbound.getStatus().toLowerCase());
-                }
-                for (AgentConversationTurnDO turn : turns.listTurnsByConversation(tenantId, conversationId)) {
-                    if ("OUT".equals(turn.getDirection()) && "SUCCESS".equalsIgnoreCase(turn.getStatus())
-                            && Objects.equals(turn.getSourceInboundTurnId(), inbound.getId())
-                            && turn.getContent() != null && !turn.getContent().isBlank()) {
-                        return turn.getContent();
-                    }
-                }
-            }
+            String completed = pollReply(tenantId, conversationId, externalMsgId);
+            if (completed != null) return completed;
             try {
-                Thread.sleep(POLL_INTERVAL_MILLIS);
+                Thread.sleep(pollIntervalMillis);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw problem("discussion.error.chief_not_ready", "Chief turn was interrupted");
+                throw new ReplyFailed("Chief turn was interrupted");
             }
         }
-        throw problem("discussion.error.chief_not_ready", "Chief turn timed out");
+        String completed = pollReply(tenantId, conversationId, externalMsgId);
+        if (completed != null) return completed;
+        throw new ReplyPending();
+    }
+
+    private String pollReply(long tenantId, long conversationId, String externalMsgId) {
+        AgentConversationTurnDO inbound = turns.findByExternalMsgId(tenantId, externalMsgId);
+        if (inbound == null) return null;
+        if ("FAILED".equalsIgnoreCase(inbound.getStatus()) || "CANCELED".equalsIgnoreCase(inbound.getStatus())) {
+            throw new ReplyFailed("Chief turn " + inbound.getStatus().toLowerCase(java.util.Locale.ROOT));
+        }
+        for (AgentConversationTurnDO turn : turns.listTurnsByConversation(tenantId, conversationId)) {
+            if ("OUT".equals(turn.getDirection()) && "SUCCESS".equalsIgnoreCase(turn.getStatus())
+                    && Objects.equals(turn.getSourceInboundTurnId(), inbound.getId())
+                    && turn.getContent() != null && !turn.getContent().isBlank()) {
+                return turn.getContent();
+            }
+        }
+        return null;
+    }
+
+    private record PendingReply(long tenantId, long conversationId, String externalMsgId, long deadlineAt,
+            Consumer<String> complete) {
+    }
+
+    private static final class ReplyPending extends RuntimeException {
+        ReplyPending() {
+            super(null, null, false, false);
+        }
+    }
+
+    private static final class ReplyFailed extends RuntimeException {
+        ReplyFailed(String message) {
+            super(message, null, false, false);
+        }
     }
 
     private String buildContext(long tenantId, long userId, String discussionKey, DiscussionDao.WorkitemState workitem) {

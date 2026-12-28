@@ -42,10 +42,12 @@ public record ImNotificationTask(
     public static final String TYPE_COMMENT_MENTION = "COMMENT_MENTION";
     public static final String TYPE_APPROVAL_REQUIRED = "WORKITEM_APPROVAL_REQUIRED";
     public static final String TYPE_INPUT_REQUIRED = "WORKITEM_INPUT_REQUIRED";
+    public static final String TYPE_CLARIFICATION_REPLY = "WORKITEM_CLARIFICATION_REPLY";
     public static final String TYPE_WORKSPACE_ACCESS_REQUEST = "WORKSPACE_ACCESS_REQUEST";
     public static final String TYPE_WORKSPACE_ACCESS_REVIEWED = "WORKSPACE_ACCESS_REVIEWED";
     public static final String TYPE_DUPLICATE_INTENT = "DUPLICATE_INTENT";
     public static final String TYPE_WORKITEM_EXECUTION_ABNORMAL = "WORKITEM_EXECUTION_ABNORMAL";
+    public static final String WORKITEM_TITLE_KIND_PRE_RENDERED = "PRE_RENDERED";
     public static final String SOURCE_SCHEDULED_TASK_RUN = ExecutionSourceType.SCHEDULED_TASK_RUN.name();
     /** Marks a workspace-access task as the cancellation variant so the formatter picks its own copy. */
     public static final String SOURCE_ACCESS_CANCELLED = "CANCELLED";
@@ -98,6 +100,15 @@ public record ImNotificationTask(
                 actorDisplayName, requestId, workitemTitle, notificationType, commentContentMd, sourceType,
                 recipientLocale, actorNameKind, workitemTitleKind, relatedLinks,
                 null, null, null, null, null);
+    }
+
+    public ImNotificationTask(String notificationKey, long workitemEventId, long tenantId, long workitemId,
+            long recipientUserId, String actorType, long actorRef, String actorDisplayName, String requestId,
+            String workitemTitle, String notificationType, String commentContentMd, String sourceType,
+            String recipientLocale, String actorNameKind, String workitemTitleKind) {
+        this(notificationKey, workitemEventId, tenantId, workitemId, recipientUserId, actorType, actorRef,
+                actorDisplayName, requestId, workitemTitle, notificationType, commentContentMd, sourceType,
+                recipientLocale, actorNameKind, workitemTitleKind, null);
     }
 
     /**
@@ -170,6 +181,12 @@ public record ImNotificationTask(
         }
         // Legacy keys without a recognized channel were issued for DingTalk.
         return ImProviderType.DINGTALK.getKey();
+    }
+
+    /** 入队时已按接收者语言渲染，格式化阶段直接使用快照内容。 */
+    @JsonIgnore
+    public boolean isPreRendered() {
+        return WORKITEM_TITLE_KIND_PRE_RENDERED.equals(workitemTitleKind);
     }
 
     @JsonIgnore

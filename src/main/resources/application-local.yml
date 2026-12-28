@@ -3,7 +3,8 @@ server:
   tomcat:
     threads:
       stuck-detected:
-        threshold: 100
+        # local 会覆盖 application.yml：阈值仍需高于 ask_user_question 的 300s MCP 等待。
+        threshold: 360
         interruptThreadThreshold: 600
 
 application:

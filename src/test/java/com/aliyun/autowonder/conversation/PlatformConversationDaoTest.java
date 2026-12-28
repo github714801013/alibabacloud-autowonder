@@ -111,6 +111,33 @@ class PlatformConversationDaoTest {
         assertEquals(3, turnDao.listTurnsByConversation(TENANT, 77L).size());
     }
 
+    @Test
+    void appendQueuedInboundRewritesContentAndLatestIdempotencyKeyOnlyForQueuedTurn() {
+        AgentConversationTurnDO queued = new AgentConversationTurnDO();
+        queued.setTenantId(TENANT);
+        queued.setConversationId(77L);
+        queued.setDirection("IN");
+        queued.setStatus("QUEUED");
+        queued.setContent("older");
+        queued.setExternalMsgId("older-id");
+        queued.setSubmittedUserId(OWNER);
+        assertEquals(1, turnDao.insert(queued));
+
+        assertEquals(1, turnDao.appendQueuedInbound(TENANT, 77L, queued.getId(),
+                "older\nnewer", "newer-id"));
+
+        AgentConversationTurnDO updated = turnDao.findByExternalMsgId(TENANT, "newer-id");
+        assertNotNull(updated);
+        assertEquals(queued.getId(), updated.getId());
+        assertEquals("older\nnewer", updated.getContent());
+        assertNull(turnDao.findByExternalMsgId(TENANT, "older-id"));
+        assertEquals(0, turnDao.appendQueuedInbound(TENANT, 78L, queued.getId(), "wrong-conv", "x-1"));
+        assertEquals(0, turnDao.appendQueuedInbound(2L, 77L, queued.getId(), "wrong-tenant", "x-2"));
+        turnDao.updateStatus(TENANT, queued.getId(), "PROCESSING", null);
+        assertEquals(0, turnDao.appendQueuedInbound(TENANT, 77L, queued.getId(), "already-running", "x-3"));
+        assertEquals("older\nnewer", turnDao.findByConversationTurn(TENANT, 77L, queued.getId()).getContent());
+    }
+
     private static void execScript(String resource) throws Exception {
         String sql;
         try (InputStream in = Resources.getResourceAsStream(resource)) {

@@ -1,25 +1,35 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
+import { act, fireEvent, render as rtlRender, screen, within, waitFor } from '@testing-library/react';
 import { message } from 'antd';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { http, HttpResponse } from 'msw';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { ReactElement } from 'react';
+import { server } from '@/test/mocks/server';
 
-const { mutateMock, uploadMock, mentionCandidatesMock, mentionQueries } = vi.hoisted(() => ({
+const { mutateMock, uploadMock, mentionCandidatesMock, mentionQueries, mentionHookStateMock, addCommentPendingMock, accessCommandMock } = vi.hoisted(() => ({
   mutateMock: vi.fn(),
   uploadMock: vi.fn(),
   mentionCandidatesMock: vi.fn(),
   mentionQueries: [] as Array<string | null | undefined>,
+  mentionHookStateMock: vi.fn(),
+  addCommentPendingMock: vi.fn(() => false),
+  accessCommandMock: vi.fn((_required: unknown, _action: string, command: () => unknown) => command()),
 }));
 
 vi.mock('../hooks', () => ({
-  useAddComment: () => ({ mutate: mutateMock, isPending: false }),
+  useAddComment: () => ({ mutate: mutateMock, isPending: addCommentPendingMock() }),
   useUploadRequirementDocuments: () => ({ mutateAsync: uploadMock, isPending: false }),
   useMentionCandidates: (_workitemId: unknown, query: string | null | undefined) => {
     mentionQueries.push(query);
-    return { data: mentionCandidatesMock(query) };
+    return mentionHookStateMock(query) ?? { data: mentionCandidatesMock(query) };
   },
 }));
 
 vi.mock('@/shared/auth/useAccessCommand', () => ({
-  useAccessCommand: () => vi.fn((_required: unknown, _action: string, command: () => unknown) => command()),
+  useAccessCommand: () => accessCommandMock,
 }));
 
 import { CommentInput } from './CommentInput';
@@ -28,6 +38,16 @@ import { PartialDocumentUploadError } from '@/shared/lib/documentUpload';
 import { MarkdownView } from '@/shared/ui/MarkdownView';
 import { ApiError } from '@/shared/types/common';
 import type { Artifact, Comment, Participant } from '@/shared/types/workitem';
+
+function render(ui: ReactElement) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const wrap = (node: ReactElement) => <QueryClientProvider client={queryClient}>{node}</QueryClientProvider>;
+  const view = rtlRender(wrap(ui));
+  return {
+    ...view,
+    rerender: (next: ReactElement) => view.rerender(wrap(next)),
+  };
+}
 
 function buildCandidates(count: number): Participant[] {
   return Array.from({ length: count }, (_, index) => ({
@@ -680,6 +700,23 @@ describe('CommentInput composer spacing', () => {
 });
 
 
+it('uses 16px composer text on mobile so iOS does not zoom the field', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('767.98px'),
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+  render(<CommentInput workitemId="1" />);
+
+  expect(composer()).toHaveStyle({ fontSize: '16px' });
+  vi.unstubAllGlobals();
+});
+
 it.each(['需求 [v2].pdf', 'image.png', 'a`b``c.md', '<img src=x onerror=alert(1)>.txt', 'two words.docx'])(
   'renders an attachment path safely and opens the matching artifact: %s', (name) => {
     const artifact: Artifact = { id: 10, name: `requirements/${name}`, workitemId: 1,
@@ -705,5 +742,678 @@ describe('CommentInput attach-files trigger', () => {
     } finally {
       click.mockRestore();
     }
+  });
+});
+
+describe('CommentInput 提示词模板', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mutateMock.mockReset();
+    mentionCandidatesMock.mockReset();
+  });
+
+  function aiDefaultsResponse(owner: boolean, custom: Array<{ id: string; name: string; content: string }> = []) {
+    return HttpResponse.json({
+      success: true, code: '0', message: '', traceId: null,
+      data: {
+        owner,
+        clarify: {
+          defaultSquadId: null,
+          defaultAgentId: null,
+          autoSendFirstPrompt: false,
+          promptTemplates: { version: 1, builtin: {}, custom, defaults: {} },
+          valid: true,
+        },
+        delivery: { defaultSquadId: null, defaultAgentId: null, valid: true },
+      },
+    });
+  }
+
+  const dropdownOption = '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content';
+
+  async function chooseTemplate(name: string) {
+    fireEvent.mouseDown(within(screen.getByTestId('comment-template-select')).getByRole('combobox'));
+    fireEvent.click(await screen.findByText(name, { selector: dropdownOption }));
+  }
+
+  function templateOptionTexts(): Array<string | null> {
+    return Array.from(document.querySelectorAll(dropdownOption)).map((el) => el.textContent);
+  }
+
+  it('选择模板替换正文、渲染工单号并清理已选提及', async () => {
+    mentionCandidatesMock.mockReturnValue(buildCandidates(2));
+    server.use(http.get('/api/workspaces/current/ai-defaults', () => aiDefaultsResponse(false, [
+      { id: 'custom-1', name: '模板A', content: '模板A {{workitemId}} {{foo}}' },
+    ])));
+
+    render(<CommentInput workitemId="1" />);
+    insertAgentMention();
+    expect(composer().value).toBe('@成员1 ');
+
+    await chooseTemplate('模板A');
+    expect(composer().value).toBe('模板A 1 {{foo}}');
+    expect(mutateMock).not.toHaveBeenCalled();
+
+    // 手改正文后再次选择同一模板应重新填充（onChange 同值不触发，需走 onSelect）。
+    fireEvent.change(composer(), { target: { value: '手改内容' } });
+    await chooseTemplate('模板A');
+    expect(composer().value).toBe('模板A 1 {{foo}}');
+
+    clickSend();
+    expect(mutateMock).toHaveBeenCalledTimes(1);
+    expect(mutateMock.mock.calls[0][0]).toMatchObject({
+      workitemId: '1',
+      contentMd: '模板A 1 {{foo}}',
+      targetAgentIds: [],
+    });
+  });
+
+  it('ai-defaults 接口失败时只显示两条内置模板且仍可填充（验收 8）', async () => {
+    server.use(http.get('/api/workspaces/current/ai-defaults', () => new HttpResponse(null, { status: 500 })));
+
+    render(<CommentInput workitemId="1" />);
+    fireEvent.mouseDown(within(screen.getByTestId('comment-template-select')).getByRole('combobox'));
+    await screen.findByText('首次澄清', { selector: dropdownOption });
+
+    expect(templateOptionTexts()).toEqual(['首次澄清', '再次澄清']);
+    expect(screen.queryByText('自定义模板')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.click(screen.getByText('首次澄清', { selector: dropdownOption }));
+    expect(composer().value).toBe('请通过平台 MCP 读取工单 #1，与我进行需求澄清。');
+  });
+
+  it('空正文模板插入后评论框为空且发送不可用（验收 6）', async () => {
+    server.use(http.get('/api/workspaces/current/ai-defaults', () => aiDefaultsResponse(false, [
+      { id: 'empty-1', name: '空模板验证', content: '' },
+    ])));
+
+    render(<CommentInput workitemId="1" />);
+    await chooseTemplate('空模板验证');
+
+    expect(composer().value).toBe('');
+    expect(screen.getByRole('button', { name: /发\s*送/ })).toBeDisabled();
+    expect(mutateMock).not.toHaveBeenCalled();
+  });
+
+  it('本地模板覆盖仅对非 owner 生效（验收 12）', async () => {
+    localStorage.setItem('aw:clarify-defaults:local', JSON.stringify({
+      templateContents: { bootstrap: '本地覆盖正文' },
+    }));
+    const probe = [{ id: 'probe-1', name: '占位模板', content: '占位正文' }];
+
+    // 以自定义模板出现作为 ai-defaults 已到达的信号，避免在查询返回前选中内置模板。
+    server.use(http.get('/api/workspaces/current/ai-defaults', () => aiDefaultsResponse(false, probe)));
+    const first = render(<CommentInput workitemId="1" />);
+    fireEvent.mouseDown(within(screen.getByTestId('comment-template-select')).getByRole('combobox'));
+    await screen.findByText('占位模板', { selector: dropdownOption });
+    fireEvent.click(screen.getByText('首次澄清', { selector: dropdownOption }));
+    expect(composer().value).toBe('本地覆盖正文');
+    first.unmount();
+
+    server.use(http.get('/api/workspaces/current/ai-defaults', () => aiDefaultsResponse(true, probe)));
+    render(<CommentInput workitemId="1" />);
+    fireEvent.mouseDown(within(screen.getByTestId('comment-template-select')).getByRole('combobox'));
+    await screen.findByText('占位模板', { selector: dropdownOption });
+    fireEvent.click(screen.getByText('首次澄清', { selector: dropdownOption }));
+    expect(composer().value).toBe('请通过平台 MCP 读取工单 #1，与我进行需求澄清。');
+  });
+});
+
+interface ShortcutCandidateInput {
+  userId: number;
+  name: string | null;
+  isAgent: boolean;
+  online?: unknown;
+  targetType?: string;
+  displayId?: string;
+  role?: string;
+  roleName?: string;
+  status?: string | null;
+  executorStatus?: string | null;
+  squadName?: string | null;
+  currentSquad?: boolean | null;
+  agentKind?: unknown;
+}
+
+function shortcutCandidate(input: ShortcutCandidateInput): Participant {
+  return {
+    targetType: input.isAgent ? 'AGENT' : 'HUMAN',
+    role: input.isAgent ? 'AGENT' : 'HUMAN',
+    roleName: input.isAgent ? '开发小队成员' : '真人',
+    ...input,
+  } as unknown as Participant;
+}
+
+function mixedShortcutCandidates(): Participant[] {
+  return [
+    shortcutCandidate({
+      userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD',
+      squadName: '标准自动化交付', currentSquad: true,
+    }),
+    shortcutCandidate({ userId: 10035, name: '离线标准员工', isAgent: true, online: false, agentKind: 'STANDARD' }),
+    shortcutCandidate({ userId: 10037, name: '在线未知标准员工', isAgent: true, online: null, agentKind: 'STANDARD' }),
+    shortcutCandidate({
+      userId: 10038, name: '代码评审工程师', isAgent: true, online: true, agentKind: 'STANDARD',
+      squadName: '其他小队', currentSquad: false,
+    }),
+    shortcutCandidate({ userId: 10032, name: 'Chief', isAgent: true, online: true, agentKind: 'PLATFORM' }),
+    shortcutCandidate({ userId: 10039, name: '缺类型员工', isAgent: true, online: true }),
+    shortcutCandidate({ userId: 10040, name: '未知类型员工', isAgent: true, online: true, agentKind: 'OTHER' }),
+    shortcutCandidate({ userId: 10041, name: '   ', isAgent: true, online: true, agentKind: 'STANDARD' }),
+    shortcutCandidate({ userId: 10042, name: '缺在线状态员工', isAgent: true, agentKind: 'STANDARD' }),
+    shortcutCandidate({ userId: 9, name: '张三', isAgent: false, online: true, agentKind: null }),
+  ];
+}
+
+describe('CommentInput quick mention shortcuts', () => {
+  beforeEach(() => {
+    mutateMock.mockReset();
+    uploadMock.mockReset();
+    mentionCandidatesMock.mockReset();
+    mentionHookStateMock.mockReset();
+    mentionQueries.length = 0;
+  });
+
+  afterEach(() => {
+    mentionHookStateMock.mockReset();
+  });
+
+  it('shows only online standard agents in API order on desktop and keeps the manual menu complete', () => {
+    mentionCandidatesMock.mockReturnValue(mixedShortcutCandidates());
+    const { container } = render(<CommentInput workitemId="1" />);
+
+    const quickButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+    expect(quickButtons.map((button) => button.textContent?.trim())).toEqual(['@项目经理', '@代码评审工程师']);
+    expect(quickButtons.every((button) => !button.disabled)).toBe(true);
+    for (const excluded of [
+      '@Chief', '@离线标准员工', '@在线未知标准员工', '@缺类型员工', '@未知类型员工', '@缺在线状态员工', '@张三', '@',
+    ]) {
+      expect(screen.queryByRole('button', { name: excluded })).toBeNull();
+    }
+
+    const menu = openMentionMenu();
+    const menuTexts = screen.getAllByRole('menuitem').map((item) => item.textContent ?? '');
+    expect(menuTexts).toHaveLength(9);
+    expect(menuTexts.some((text) => text.includes('Chief'))).toBe(true);
+    expect(menuTexts.some((text) => text.includes('张三'))).toBe(true);
+    expect(menuTexts.some((text) => text.includes('离线标准员工'))).toBe(true);
+    expect(within(menu).getByText(/项目经\s*理/)).toBeInTheDocument();
+  });
+
+  it('places desktop shortcut buttons after the attach action and before the hint', () => {
+    mentionCandidatesMock.mockReturnValue([
+      shortcutCandidate({ userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD' }),
+    ]);
+    const { container } = render(<CommentInput workitemId="1" />);
+
+    const row = container.querySelector('.aw-cm-input-row') as HTMLElement;
+    const attach = screen.getByRole('button', { name: /添加文件或图片/ });
+    const quick = container.querySelector('.aw-cm-quick-mention') as HTMLElement;
+    const hint = container.querySelector('.aw-cm-input-hint') as HTMLElement;
+    expect(row.contains(quick)).toBe(true);
+    expect(attach.compareDocumentPosition(quick) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(quick.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('hides shortcut buttons when candidates are empty, loading or failed', () => {
+    mentionCandidatesMock.mockReturnValue([]);
+    const empty = render(<CommentInput workitemId="1" />);
+    expect(empty.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    empty.unmount();
+
+    mentionHookStateMock.mockReturnValue({ data: undefined });
+    const missing = render(<CommentInput workitemId="1" />);
+    expect(missing.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    missing.unmount();
+
+    const standard = shortcutCandidate({
+      userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD',
+    });
+    mentionHookStateMock.mockReturnValue({ data: [standard], isLoading: true });
+    const loading = render(<CommentInput workitemId="1" />);
+    expect(loading.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    loading.unmount();
+
+    mentionHookStateMock.mockReturnValue({ data: [standard], isError: true });
+    const failed = render(<CommentInput workitemId="1" />);
+    expect(failed.container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    failed.unmount();
+  });
+
+  it('hides shortcut buttons for legacy candidates without agentKind', () => {
+    mentionCandidatesMock.mockReturnValue(buildCandidates(3));
+    const { container } = render(<CommentInput workitemId="1" />);
+    expect(container.querySelector('.aw-cm-quick-mention')).toBeNull();
+    expect(screen.getByTestId('workitem-comment-input')).toBeInTheDocument();
+  });
+
+  it('renders the mobile shortcut row before the manual menu and comment line with the shared class', () => {
+    mentionCandidatesMock.mockReturnValue(mixedShortcutCandidates());
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+
+    const row = container.querySelector('.aw-wi-quick-mentions') as HTMLElement;
+    expect(row).not.toBeNull();
+    const quickButtons = Array.from(row.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+    expect(quickButtons.map((button) => button.textContent?.trim())).toEqual(['@项目经理', '@代码评审工程师']);
+    const line = container.querySelector('.aw-wi-comment-line') as HTMLElement;
+    expect(row.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '提及成员' }));
+    const menu = screen.getByRole('menu');
+    expect(row.compareDocumentPosition(menu) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(menu.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('places the mobile shortcut row after attachments and upload progress and disables buttons while busy', async () => {
+    mentionCandidatesMock.mockReturnValue(mixedShortcutCandidates());
+    let finish!: (artifacts: Artifact[]) => void;
+    uploadMock.mockImplementationOnce(({ onProgress }: {
+      files: File[];
+      onProgress?: (progress: { uploadedCount: number; totalCount: number; batchIndex: number; totalBatches: number }) => void;
+    }) => {
+      onProgress?.({ uploadedCount: 1, totalCount: 2, batchIndex: 1, totalBatches: 2 });
+      return new Promise<Artifact[]>((resolve) => { finish = resolve; });
+    });
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+    const file = new File(['spec'], 'spec.md', { type: 'text/markdown' });
+    fireEvent.change(screen.getByTestId('comment-file-input'), { target: { files: [file] } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    expect(await screen.findByText('正在上传附件 第 1/2 批 · 已上传 1/2')).toBeInTheDocument();
+    const files = container.querySelector('.aw-attachment-scroll') as HTMLElement;
+    const progress = container.querySelector('.aw-cm-input-hint[role="status"]') as HTMLElement;
+    const row = container.querySelector('.aw-wi-quick-mentions') as HTMLElement;
+    const line = container.querySelector('.aw-wi-comment-line') as HTMLElement;
+    expect(files.compareDocumentPosition(progress) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(progress.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(row.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const quickButtons = Array.from(row.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+    expect(quickButtons.every((button) => button.disabled)).toBe(true);
+
+    await act(async () => finish([{
+      id: 10, name: 'requirements/spec.md', workitemId: 1, dispatchId: null,
+      type: 'REQUIREMENT_DOC', size: 4, gmtCreate: '2026-12-17T00:00:00Z',
+    }]));
+    await waitFor(() => expect(mutateMock).toHaveBeenCalledTimes(1));
+  });
+
+  it('hides the mobile shortcut row when there are no candidates while keeping the composer', () => {
+    mentionCandidatesMock.mockReturnValue([]);
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+    expect(container.querySelector('.aw-wi-quick-mentions')).toBeNull();
+    expect(container.querySelector('.aw-wi-comment-line')).not.toBeNull();
+    expect(screen.getByRole('button', { name: '添加文件或图片' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提及成员' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '流转状态' })).toBeInTheDocument();
+  });
+});
+
+describe('CommentInput quick mention insert and submit', () => {
+  const candidateA = shortcutCandidate({
+    userId: 10036, name: '项目经理', isAgent: true, online: true, agentKind: 'STANDARD',
+  });
+  const candidateB = shortcutCandidate({
+    userId: 10038, name: '代码评审工程师', isAgent: true, online: true, agentKind: 'STANDARD',
+  });
+  const specialCandidate = (name: string, userId = 10100) => shortcutCandidate({
+    userId, name, isAgent: true, online: true, agentKind: 'STANDARD',
+  });
+  const quickButtons = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'));
+  const shortcutButton = (label: string) => {
+    const button = quickButtons().find((item) => item.textContent?.trim() === label);
+    if (!button) throw new Error(`shortcut button ${label} not found`);
+    return button;
+  };
+
+  beforeEach(() => {
+    mutateMock.mockReset();
+    uploadMock.mockReset();
+    mentionCandidatesMock.mockReset();
+    mentionHookStateMock.mockReset();
+    mentionQueries.length = 0;
+    addCommentPendingMock.mockReset();
+    addCommentPendingMock.mockReturnValue(false);
+    accessCommandMock.mockReset();
+    accessCommandMock.mockImplementation((_required: unknown, _action: string, command: () => unknown) => command());
+    vi.spyOn(message, 'error').mockImplementation(() => undefined as never);
+    vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    mentionHookStateMock.mockReset();
+    addCommentPendingMock.mockReturnValue(false);
+    accessCommandMock.mockReset();
+    accessCommandMock.mockImplementation((_required: unknown, _action: string, command: () => unknown) => command());
+  });
+
+  it.each([
+    ['', '@项目经理 '],
+    ['请看', '请看 @项目经理 '],
+    ['请看 ', '请看 @项目经理 '],
+    ['请看\n', '请看\n@项目经理 '],
+  ])('inserts the shortcut mention at the tail for draft %j', (initial, expected) => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    render(<CommentInput workitemId="1" />);
+    if (initial) fireEvent.change(composer(), { target: { value: initial, selectionStart: initial.length } });
+
+    fireEvent.click(shortcutButton('@项目经理'));
+
+    expect(composer().value).toBe(expected);
+    expect(mutateMock).not.toHaveBeenCalled();
+  });
+
+  it('does not duplicate an existing exact mention', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    render(<CommentInput workitemId="1" />);
+    const initial = '已有 @项目经理 请查看';
+    fireEvent.change(composer(), { target: { value: initial, selectionStart: initial.length } });
+
+    fireEvent.click(shortcutButton('@项目经理'));
+
+    expect(composer().value).toBe(initial);
+  });
+
+  it('does not treat a longer name containing the candidate name as an existing mention', () => {
+    mentionCandidatesMock.mockReturnValue([specialCandidate('数字人A', 10201)]);
+    render(<CommentInput workitemId="1" />);
+    const initial = '@数字人A组 ';
+    fireEvent.change(composer(), { target: { value: initial, selectionStart: initial.length } });
+
+    fireEvent.click(shortcutButton('@数字人A'));
+
+    expect(composer().value).toBe('@数字人A组 @数字人A ');
+  });
+
+  it('inserts a longer candidate when only its prefix mention exists', () => {
+    mentionCandidatesMock.mockReturnValue([specialCandidate('数字人A组', 10202)]);
+    render(<CommentInput workitemId="1" />);
+    const initial = '@数字人A ';
+    fireEvent.change(composer(), { target: { value: initial, selectionStart: initial.length } });
+
+    fireEvent.click(shortcutButton('@数字人A组'));
+
+    expect(composer().value).toBe('@数字人A @数字人A组 ');
+  });
+
+  it.each([
+    ['Agent.A', '@AgentXA '],
+    ['数字人(A+B).', '@数字人(A+B)X '],
+  ])('treats regex characters in %s literally for dedup', (name, nearMiss) => {
+    mentionCandidatesMock.mockReturnValue([specialCandidate(name)]);
+    const first = render(<CommentInput workitemId="1" />);
+    const exact = `已有 @${name} 请查看`;
+    fireEvent.change(composer(), { target: { value: exact, selectionStart: exact.length } });
+    fireEvent.click(shortcutButton(`@${name}`));
+    expect(composer().value).toBe(exact);
+    first.unmount();
+
+    render(<CommentInput workitemId="1" />);
+    fireEvent.change(composer(), { target: { value: nearMiss, selectionStart: nearMiss.length } });
+    fireEvent.click(shortcutButton(`@${name}`));
+    expect(composer().value).toBe(`${nearMiss}@${name} `);
+  });
+
+  it('appends consecutive shortcut clicks in click order', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA, candidateB]);
+    render(<CommentInput workitemId="1" />);
+
+    fireEvent.click(shortcutButton('@项目经理'));
+    fireEvent.click(shortcutButton('@代码评审工程师'));
+    expect(composer().value).toBe('@项目经理 @代码评审工程师 ');
+
+    fireEvent.click(shortcutButton('@项目经理'));
+    expect(composer().value).toBe('@项目经理 @代码评审工程师 ');
+  });
+
+  it('registers pasted mentions and unique targets without submitting until send', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA, candidateB]);
+    render(<CommentInput workitemId="1" />);
+    const pasted = '@项目经理 ';
+    fireEvent.change(composer(), { target: { value: pasted, selectionStart: pasted.length } });
+
+    fireEvent.click(shortcutButton('@项目经理'));
+    fireEvent.click(shortcutButton('@项目经理'));
+    expect(composer().value).toBe(pasted);
+
+    fireEvent.click(shortcutButton('@代码评审工程师'));
+    expect(composer().value).toBe('@项目经理 @代码评审工程师 ');
+    expect(mutateMock).not.toHaveBeenCalled();
+
+    clickSend();
+    expect(mutateMock).toHaveBeenCalledTimes(1);
+    expect(mutateMock).toHaveBeenCalledWith({
+      workitemId: '1',
+      contentMd: '@项目经理 @代码评审工程师',
+      targetAgentIds: [10036, 10038],
+      targetHumanIds: [],
+    }, expect.any(Object));
+  });
+
+  it('clears the shortcut draft and target after a successful send', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.click(shortcutButton('@项目经理'));
+    clickSend();
+
+    act(() => latestMutationOptions().onSuccess());
+
+    expect(composer().value).toBe('');
+    fireEvent.change(composer(), { target: { value: '普通评论', selectionStart: 4 } });
+    clickSend();
+    expect(mutateMock.mock.calls[1][0]).toMatchObject({ contentMd: '普通评论', targetAgentIds: [] });
+  });
+
+  it('focuses the composer and places the caret after the inserted trailing space', async () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    render(<CommentInput workitemId="1" />);
+
+    fireEvent.click(shortcutButton('@项目经理'));
+
+    await waitFor(() => {
+      const textarea = composer();
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.selectionStart).toBe('@项目经理 '.length);
+      expect(textarea.selectionEnd).toBe('@项目经理 '.length);
+    });
+  });
+
+  it.each([
+    ['@项目经理', '@项目经理'.length],
+    ['@项目经理 请查看', '@项目经理 '.length],
+    ['@项目经理  请查看', '@项目经理 '.length],
+    ['@项目经理\n后续', '@项目经理\n'.length],
+    ['前缀@项目经理，后续', '前缀@项目经理'.length],
+  ])('focuses the composer and places the caret after an existing mention in %j', async (draft, expectedCaret) => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.change(composer(), { target: { value: draft, selectionStart: draft.length } });
+
+    fireEvent.click(shortcutButton('@项目经理'));
+
+    expect(composer().value).toBe(draft);
+    await waitFor(() => {
+      const textarea = composer();
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.selectionStart).toBe(expectedCaret);
+      expect(textarea.selectionEnd).toBe(expectedCaret);
+    });
+  });
+
+  it('closes the manual mention menu after a shortcut click', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.change(composer(), { target: { value: '请 @', selectionStart: 3 } });
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+
+    fireEvent.click(shortcutButton('@项目经理'));
+
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(composer().value).toBe('请 @ @项目经理 ');
+  });
+
+  it('disables shortcut buttons and ignores clicks while sending is pending', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    addCommentPendingMock.mockReturnValue(true);
+    render(<CommentInput workitemId="1" />);
+    const button = shortcutButton('@项目经理');
+
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(composer().value).toBe('');
+    expect(mutateMock).not.toHaveBeenCalled();
+  });
+
+  it('disables shortcut buttons and ignores clicks while attachments upload', async () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    let finish!: (artifacts: Artifact[]) => void;
+    uploadMock.mockImplementationOnce(() => new Promise<Artifact[]>((resolve) => { finish = resolve; }));
+    render(<CommentInput workitemId="1" />);
+    fireEvent.change(composer(), { target: { value: '已有草稿', selectionStart: 4 } });
+    const file = new File(['spec'], 'spec.md', { type: 'text/markdown' });
+    fireEvent.change(screen.getByTestId('comment-file-input'), { target: { files: [file] } });
+
+    clickSend();
+    await waitFor(() => expect(uploadMock).toHaveBeenCalledTimes(1));
+    const button = shortcutButton('@项目经理');
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(composer().value).toBe('已有草稿');
+
+    await act(async () => finish([{
+      id: 10, name: 'requirements/spec.md', workitemId: 1, dispatchId: null,
+      type: 'REQUIREMENT_DOC', size: 4, gmtCreate: '2026-12-17T00:00:00Z',
+    }]));
+    await waitFor(() => expect(mutateMock).toHaveBeenCalledTimes(1));
+    expect(mutateMock.mock.calls[0][0].contentMd).toContain('已有草稿');
+    expect(mutateMock.mock.calls[0][0]).toMatchObject({ targetAgentIds: [] });
+  });
+
+  it('keeps the shortcut draft and target when delivery is closed', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    const errorSpy = vi.mocked(message.error);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.click(shortcutButton('@项目经理'));
+    clickSend();
+    expect(mutateMock.mock.calls[0][0]).toMatchObject({ contentMd: '@项目经理', targetAgentIds: [10036] });
+
+    act(() => latestMutationOptions().onError(new ApiError('13024', '评论未发送：该工单的交付已关闭', null)));
+
+    const alert = screen.getByRole('alert');
+    expect(within(alert).getByText('评论未发送：交付已关闭')).toBeInTheDocument();
+    expect(composer().value).toBe('@项目经理 ');
+    expect(errorSpy).not.toHaveBeenCalled();
+    clickSend();
+    expect(mutateMock).toHaveBeenCalledTimes(2);
+    expect(mutateMock.mock.calls[1][0]).toMatchObject({ contentMd: '@项目经理', targetAgentIds: [10036] });
+  });
+
+  it('keeps the shortcut draft and target on a generic send failure', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    const errorSpy = vi.mocked(message.error);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.click(shortcutButton('@项目经理'));
+    clickSend();
+
+    act(() => latestMutationOptions().onError(new ApiError('10409', '该 Worker 正在处理评论交互，请稍后再试', null)));
+
+    expect(errorSpy).toHaveBeenCalledWith('该 Worker 正在处理评论交互，请稍后再试');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(composer().value).toBe('@项目经理 ');
+    clickSend();
+    expect(mutateMock).toHaveBeenCalledTimes(2);
+    expect(mutateMock.mock.calls[1][0]).toMatchObject({ contentMd: '@项目经理', targetAgentIds: [10036] });
+  });
+
+  it('drops a removed shortcut mention target on the next send', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA, candidateB]);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.click(shortcutButton('@项目经理'));
+    fireEvent.click(shortcutButton('@代码评审工程师'));
+
+    fireEvent.change(composer(), { target: { value: '@项目经理 请查看', selectionStart: 11 } });
+    clickSend();
+
+    expect(mutateMock.mock.calls[0][0]).toMatchObject({
+      contentMd: '@项目经理 请查看',
+      targetAgentIds: [10036],
+    });
+  });
+
+  it('removes all targets when every shortcut mention is deleted', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA, candidateB]);
+    render(<CommentInput workitemId="1" />);
+    fireEvent.click(shortcutButton('@项目经理'));
+    fireEvent.click(shortcutButton('@代码评审工程师'));
+
+    fireEvent.change(composer(), { target: { value: '普通评论', selectionStart: 4 } });
+    clickSend();
+
+    expect(mutateMock.mock.calls[0][0]).toMatchObject({ contentMd: '普通评论', targetAgentIds: [] });
+  });
+
+  it('behaves the same on mobile and only sends on an explicit send', async () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    const { container } = render(<CommentInput workitemId="1" mobile={{ onTransition: vi.fn() }} />);
+    const row = container.querySelector('.aw-wi-quick-mentions') as HTMLElement;
+    const button = Array.from(row.querySelectorAll<HTMLButtonElement>('.aw-cm-quick-mention'))
+      .find((item) => item.textContent?.trim() === '@项目经理') as HTMLButtonElement;
+
+    fireEvent.click(button);
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('@项目经理 ');
+    expect(mutateMock).not.toHaveBeenCalled();
+    await waitFor(() => expect(textarea.selectionStart).toBe('@项目经理 '.length));
+
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    expect(mutateMock).toHaveBeenCalledWith({
+      workitemId: '1',
+      contentMd: '@项目经理',
+      targetAgentIds: [10036],
+      targetHumanIds: [],
+    }, expect.any(Object));
+  });
+
+  it('keeps local shortcut edits editable while the READ_WRITE guard blocks sending', () => {
+    mentionCandidatesMock.mockReturnValue([candidateA]);
+    accessCommandMock.mockImplementation(() => undefined);
+    render(<CommentInput workitemId="1" />);
+
+    fireEvent.click(shortcutButton('@项目经理'));
+    expect(composer().value).toBe('@项目经理 ');
+
+    clickSend();
+    expect(accessCommandMock).toHaveBeenCalledWith('READ_WRITE', '发表评论', expect.any(Function));
+    expect(mutateMock).not.toHaveBeenCalled();
+    expect(composer().value).toBe('@项目经理 ');
+  });
+});
+
+describe('CommentInput quick mention styles', () => {
+  const componentDir = dirname(fileURLToPath(import.meta.url));
+  const detailCss = readFileSync(resolve(componentDir, '../workitemDetail.css'), 'utf8');
+  const mobileCss = readFileSync(resolve(componentDir, './mobileCommentInput.css'), 'utf8');
+
+  it('keeps desktop shortcut labels on one line without changing the input row wrap', () => {
+    const rule = detailCss.match(/\.aw-cm-quick-mention\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rule).toContain('white-space: nowrap');
+    expect(rule).toContain('flex: none');
+    expect(detailCss).toMatch(/\.aw-cm-input-row\s*\{[^}]*flex-wrap:\s*wrap/);
+  });
+
+  it('renders the mobile shortcut row as a single horizontally scrollable line with touch-sized buttons', () => {
+    const rowRule = mobileCss.match(/\.aw-wi-quick-mentions\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rowRule).toContain('display: flex');
+    expect(rowRule).toContain('flex-wrap: nowrap');
+    expect(rowRule).toContain('overflow-x: auto');
+    expect(rowRule).toContain('white-space: nowrap');
+    const buttonRule = mobileCss.match(/\.aw-wi-quick-mentions\s+\.aw-cm-quick-mention\.ant-btn\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(buttonRule).toContain('flex: none');
+    expect(buttonRule).toContain('white-space: nowrap');
+    expect(buttonRule).not.toMatch(/(?:^|;)\s*(?:height|min-height)\s*:/);
+    expect(`${rowRule}${buttonRule}`).not.toContain('outline');
+    expect(`${rowRule}${buttonRule}`).not.toContain('touch-action');
   });
 });

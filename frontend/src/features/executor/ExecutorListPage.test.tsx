@@ -121,6 +121,9 @@ describe('ExecutorListPage', () => {
     // 页面默认视图已改为按小队分组；本文件既有分组用例均基于按 Agent 分组视图编写，
     // 这里按用例维度固化旧视图，持久化相关的新用例在各自测试体内覆盖该值。
     localStorage.setItem('autowonder.executors.view', 'agent');
+    // 预览断言基于 posix 明文命令，而 detectStartupOs() 读取宿主平台；
+    // 固定为 Linux，避免同一组用例在 Windows 开发机上因编码成 PowerShell 而失败。
+    Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64', configurable: true });
     resetExecutorLaunchConfigStore();
     vi.restoreAllMocks();
   });
@@ -143,7 +146,7 @@ describe('ExecutorListPage', () => {
     renderPage(); await expandAgentGroup(user, 'A（未编队）');
     expect(screen.getByText('Qoder Cloud Agent（国际版）')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '启动命令' })).not.toBeInTheDocument();
-    expect(CREATABLE_CLIENT_KINDS.map(k => k.value)).toEqual(['QODER_CN_CLI', 'QODER_CLI']);
+    expect(CREATABLE_CLIENT_KINDS.map(k => k.value)).toEqual(['QODER_CN_CLI', 'QODER_CLI', 'CLAUDE_CODE', 'CODEX_CLI']);
   });
   it('shows the localized cloud-auto model label for QCA instead of the raw auto id', async () => {
     const user = userEvent.setup();
@@ -984,8 +987,8 @@ describe('ExecutorListPage', () => {
     expect(screen.getAllByText('选择 Agent').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Qoder CLI')).toBeInTheDocument();
     expect(screen.getByText('Qoder CLI CN')).toBeInTheDocument();
-    expect(screen.queryByText('Claude Code')).not.toBeInTheDocument();
-    expect(screen.queryByText('Codex CLI')).not.toBeInTheDocument();
+    expect(screen.getByText('Claude Code')).toBeInTheDocument();
+    expect(screen.getByText('Codex CLI')).toBeInTheDocument();
     expect(screen.queryByText('Cursor CLI')).not.toBeInTheDocument();
     expect(screen.getByText('记忆模式')).toBeInTheDocument();
     expect(screen.getByText('Qoder 模型')).toBeInTheDocument();
@@ -1369,11 +1372,11 @@ describe('ExecutorListPage', () => {
     expect(isClientKindMissing('CLAUDE_CODE')).toBe(false);
   });
 
-  it('restricts creatable client kinds to the two Qoder CLIs', () => {
-    expect(CREATABLE_CLIENT_KINDS.map((kind) => kind.value)).toEqual(['QODER_CN_CLI', 'QODER_CLI']);
+  it('restricts creatable client kinds to the four supported kinds', () => {
+    expect(CREATABLE_CLIENT_KINDS.map((kind) => kind.value)).toEqual(['QODER_CN_CLI', 'QODER_CLI', 'CLAUDE_CODE', 'CODEX_CLI']);
   });
 
-  it('offers only Qoder kinds in the create modal while the list keeps rendering legacy kinds', async () => {
+  it('offers the four creatable kinds in the create modal while the list keeps rendering legacy kinds', async () => {
     const user = userEvent.setup();
     server.use(
       http.get('/api/agents', () => HttpResponse.json({
@@ -1393,11 +1396,28 @@ describe('ExecutorListPage', () => {
 
     await user.click(screen.getByRole('button', { name: /新建执行器/ }));
     const createDialog = screen.getByRole('dialog', { name: '新建执行器' });
-    expect(within(createDialog).getByText('Qoder CLI')).toBeInTheDocument();
-    expect(within(createDialog).getByText('Qoder CLI CN')).toBeInTheDocument();
-    expect(within(createDialog).queryByText('Claude Code')).not.toBeInTheDocument();
-    expect(within(createDialog).queryByText('Codex CLI')).not.toBeInTheDocument();
-    expect(within(createDialog).queryByText('Cursor CLI')).not.toBeInTheDocument();
+    expect(within(createDialog).getByRole('button', { name: /Qoder CLI CN/ })).toBeInTheDocument();
+    expect(within(createDialog).getByRole('button', { name: /Qoder CLI$/ })).toBeInTheDocument();
+    expect(within(createDialog).getByRole('button', { name: /Claude Code/ })).toBeInTheDocument();
+    expect(within(createDialog).getByRole('button', { name: /Codex CLI/ })).toBeInTheDocument();
+    expect(within(createDialog).queryByRole('button', { name: /Cursor CLI/ })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['Claude Code', 'CLAUDE_CODE', 'claude'],
+    ['Codex CLI', 'CODEX_CLI', 'codex'],
+  ])('hides Qoder model fields when creating %s', async (label) => {
+    const user = userEvent.setup();
+    serveCreateFlow([]);
+    renderPage();
+
+    await user.click(await screen.findByRole('button', { name: /新建执行器/ }));
+    const dialog = await findModalByTitle('新建执行器');
+    await user.click(within(dialog).getByRole('button', { name: new RegExp(label) }));
+
+    expect(within(dialog).queryByText('Qoder 模型')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('推理强度')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('上下文窗口')).not.toBeInTheDocument();
   });
 
   // 历史数据的 clientKind 可为 null（创建入口已强制必填）：列表必须明确标记「类型缺失」，不留空白
@@ -1979,6 +1999,8 @@ describe('ExecutorListPage', () => {
 
     expect(await screen.findByText(/启动命令 · dev-machine-01/)).toBeInTheDocument();
     expect(screen.queryByText('Qoder 模型')).not.toBeInTheDocument();
+    expect(screen.queryByText('推理强度')).not.toBeInTheDocument();
+    expect(screen.queryByText('上下文窗口')).not.toBeInTheDocument();
   });
 
   // ---------- 历史缺类型（client_kind NULL/空白）执行器的恢复 ----------
@@ -2012,6 +2034,40 @@ describe('ExecutorListPage', () => {
 
     expect(within(dialog).getByText(KIND_MISSING_ALERT)).toBeInTheDocument();
     formItemSelect(dialog, '客户端类型');
+  });
+
+  it.each([
+    ['Claude Code', 'CLAUDE_CODE', 'claude'],
+    ['Codex CLI', 'CODEX_CLI', 'codex'],
+  ])('recovers a kindless executor with %s without Qoder model configuration', async (label, clientKind, provider) => {
+    const user = userEvent.setup();
+    serveExecutor({ clientKind: null });
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+
+    await selectInForm(user, dialog, '客户端类型', label);
+    expect(within(dialog).queryByText('Qoder 模型')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('推理强度')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('上下文窗口')).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
+    expect(await screen.findByText(/启动配置已保存/)).toBeInTheDocument();
+    const bodies = launchConfigUpdatesFor(10000);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({
+      clientKind, memoryMode: 'platform', maxConcurrentDispatches: 10, version: 1,
+    });
+    expect(bodies[0]).not.toHaveProperty('model');
+    expect(bodies[0]).not.toHaveProperty('reasoningEffort');
+    expect(bodies[0]).not.toHaveProperty('contextWindow');
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('button', { name: '复制启动命令' })).toBeEnabled();
+    });
+    expect(await within(dialog).findByText(new RegExp(`--provider ${provider} `))).toBeInTheDocument();
   });
 
   it('refuses to save a kindless executor until a client kind is picked', async () => {
@@ -2222,6 +2278,139 @@ describe('ExecutorListPage', () => {
     expect(await screen.findByText('启动命令已复制')).toBeInTheDocument();
   });
 
+  it('saves the extra command arguments typed by hand', async () => {
+    const user = userEvent.setup();
+    const seen: Record<string, unknown>[] = [];
+    serveExecutor({ clientKind: 'QODER_CLI' });
+    server.use(http.put('/api/executors/10000/launch-config', async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      seen.push(body);
+      return HttpResponse.json({
+        success: true, code: '0', message: '', traceId: null, data: { ...body, version: 2 },
+      });
+    }));
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+    // 目录里没有的模型就靠这里写 --model 覆盖，因此平台参数不作拦截
+    await user.type(within(dialog).getByLabelText('扩展命令参数'), '--model my-model');
+
+    await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen[0].extraArgs).toBe('--model my-model');
+  });
+
+  it('saves the prefix command typed by hand', async () => {
+    const user = userEvent.setup();
+    const seen: Record<string, unknown>[] = [];
+    serveExecutor({ clientKind: 'QODER_CLI' });
+    server.use(http.put('/api/executors/10000/launch-config', async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      seen.push(body);
+      return HttpResponse.json({
+        success: true, code: '0', message: '', traceId: null, data: { ...body, version: 2 },
+      });
+    }));
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+    await user.type(within(dialog).getByLabelText('前置命令'), 'SHELL=/bin/bash');
+
+    await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen[0].prefixCommand).toBe('SHELL=/bin/bash');
+  });
+
+  it('saves the platform service address typed by hand', async () => {
+    const user = userEvent.setup();
+    const seen: Record<string, unknown>[] = [];
+    serveExecutor({ clientKind: 'QODER_CLI' });
+    server.use(http.put('/api/executors/10000/launch-config', async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      seen.push(body);
+      return HttpResponse.json({
+        success: true, code: '0', message: '', traceId: null, data: { ...body, version: 2 },
+      });
+    }));
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+    await user.type(within(dialog).getByLabelText('平台服务地址'), 'http://192.168.254.3:7001');
+
+    await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen[0].serverBaseUrl).toBe('http://192.168.254.3:7001');
+  });
+
+  it('rejects an invalid platform service address before saving', async () => {
+    const user = userEvent.setup();
+    serveExecutor({ clientKind: 'QODER_CLI' });
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+    await user.type(within(dialog).getByLabelText('平台服务地址'), 'http://192.168.254.3:7001/foo');
+
+    await user.click(within(dialog).getByRole('button', { name: '保存配置' }));
+    expect(await within(dialog).findByText('请填写 scheme://host[:port] 形式的 http(s) 地址，不能包含路径、查询参数或片段')).toBeInTheDocument();
+    expect(launchConfigUpdatesFor(10000)).toHaveLength(0);
+  });
+
+  it('restores the saved platform service address when reopening the startup dialog', async () => {
+    const user = userEvent.setup();
+    serveExecutor({ clientKind: 'QODER_CLI' }, { serverBaseUrl: 'http://192.168.254.3:7001' });
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+
+    expect(await within(dialog).findByLabelText('平台服务地址')).toHaveValue('http://192.168.254.3:7001');
+  });
+
+  it('restores the saved prefix command when reopening the startup dialog', async () => {
+    const user = userEvent.setup();
+    serveExecutor({ clientKind: 'QODER_CLI' }, { prefixCommand: 'SHELL=/bin/bash' });
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+
+    expect(await within(dialog).findByLabelText('前置命令')).toHaveValue('SHELL=/bin/bash');
+  });
+
+  it('shows the saved prefix command at the front of the generated preview', async () => {
+    const user = userEvent.setup();
+    serveExecutor({ clientKind: 'QODER_CLI' }, { prefixCommand: 'SHELL=/bin/bash' });
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+
+    expect(await within(dialog).findByText(/SHELL=\/bin\/bash npx -y @alicloud\/autowonder@/)).toBeInTheDocument();
+  });
+
+  it('keeps the host-permission warning visible for the prefix command', async () => {
+    const user = userEvent.setup();
+    serveExecutor({ clientKind: 'QODER_CLI' });
+    renderPage();
+
+    await expandAgentGroup(user, 'A（未编队）');
+    await user.click(await screen.findByRole('button', { name: /启动命令/ }));
+    const dialog = await findModalByTitle('启动命令 · dev-machine-01');
+
+    expect(within(dialog).getByText(/Executor 宿主机权限执行/)).toBeInTheDocument();
+  });
+
   const AGENT_ALPHA = {
     id: 1, name: 'Alpha', avatarUrl: null, status: 'ONLINE', onlineVersionId: null,
     editingVersionId: null, latestVersionNo: 1, version: 1, gmtCreate: '2026-07-01',
@@ -2250,7 +2439,7 @@ describe('ExecutorListPage', () => {
       http.post('/api/agents/1/executors', async ({ request }) => {
         const body = await request.json() as {
           name: string; clientKind: string; memoryMode?: string; model?: string;
-          reasoningEffort?: string; contextWindow?: string;
+          reasoningEffort?: string; contextWindow?: string; prefixCommand?: string;
         };
         seenCreateBodies.push(body as unknown as Record<string, unknown>);
         createdNames.add(body.name);
@@ -2262,6 +2451,7 @@ describe('ExecutorListPage', () => {
           model: body.model ?? null,
           reasoningEffort: body.reasoningEffort ?? null,
           contextWindow: body.contextWindow ?? null,
+          prefixCommand: body.prefixCommand ?? null,
           version: 1,
         });
         return HttpResponse.json({
@@ -2323,7 +2513,7 @@ describe('ExecutorListPage', () => {
 
   async function submitCreateForm(
     user: ReturnType<typeof userEvent.setup>,
-    options: { name: string; contextWindowLabel: string; clientKindLabel?: string },
+    options: { name: string; contextWindowLabel?: string; clientKindLabel?: string; prefixCommand?: string },
   ) {
     await user.click(await screen.findByRole('button', { name: /新建执行器/ }));
     const dialog = await findModalByTitle('新建执行器');
@@ -2335,9 +2525,14 @@ describe('ExecutorListPage', () => {
     // 归属 Agent 选项带小队后缀（默认 /api/squads 返回空数组即「未编队」）；创建成功后分组面板头
     // 会出现同样文本，故必须限定到下拉选项节点，否则连续创建第二个执行器时会多元素匹配。
     await user.click(await screen.findByText('Alpha（未编队）', { selector: '.ant-select-item-option-content' }));
-    await user.click(formItemSelect(dialog, '上下文窗口'));
-    await user.click(await screen.findByText(options.contextWindowLabel));
+    if (options.contextWindowLabel) {
+      await user.click(formItemSelect(dialog, '上下文窗口'));
+      await user.click(await screen.findByText(options.contextWindowLabel));
+    }
     await user.type(within(dialog).getByRole('textbox', { name: '执行器名称' }), options.name);
+    if (options.prefixCommand) {
+      await user.type(within(dialog).getByLabelText('前置命令'), options.prefixCommand);
+    }
     await user.click(within(dialog).getByRole('button', { name: 'OK' }));
     return findModalByTitle('执行器创建成功');
   }
@@ -2361,6 +2556,19 @@ describe('ExecutorListPage', () => {
     });
     expect(previewedCommand(dialog)).toContain(`--context-window ${value}`);
   }
+
+  it('submits the prefix command typed in the create dialog', { timeout: CREATE_FLOW_TIMEOUT }, async () => {
+    const user = userEvent.setup();
+    const createBodies: Record<string, unknown>[] = [];
+    serveCreateFlow([{ name: 'dev-machine-01', clientKind: 'QODER_CLI' }], createBodies);
+    renderPage();
+
+    await submitCreateForm(user, {
+      name: 'dev-machine-01', contextWindowLabel: '1M', prefixCommand: 'SHELL=/bin/bash',
+    });
+
+    expect(createBodies[0].prefixCommand).toBe('SHELL=/bin/bash');
+  });
 
   it.each([
     ['1M', '1000000'],
@@ -2461,6 +2669,31 @@ describe('ExecutorListPage', () => {
     const startupDialog = await findModalByTitle('启动命令 · cn-runner');
     await expectContextWindowSelected(startupDialog, '1M', '1000000');
   }, CREATE_FLOW_TIMEOUT);
+
+  it.each([
+    ['Claude Code', 'CLAUDE_CODE', 'claude'],
+    ['Codex CLI', 'CODEX_CLI', 'codex'],
+  ])('creates %s without model fields and previews the matching provider command', { timeout: CREATE_FLOW_TIMEOUT }, async (label, clientKind, provider) => {
+    const user = userEvent.setup();
+    const createBodies: Record<string, unknown>[] = [];
+    serveCreateFlow([{ name: 'local-runner', clientKind }], createBodies);
+    renderPage();
+
+    const issuedDialog = await submitCreateForm(user, { name: 'local-runner', clientKindLabel: label });
+    expect(createBodies).toHaveLength(1);
+    expect(createBodies[0]).toMatchObject({
+      name: 'local-runner', clientKind, memoryMode: 'platform', maxConcurrentDispatches: 10,
+    });
+    expect(createBodies[0]).not.toHaveProperty('model');
+    expect(createBodies[0]).not.toHaveProperty('reasoningEffort');
+    expect(createBodies[0]).not.toHaveProperty('contextWindow');
+    const command = previewedCommand(issuedDialog);
+    expect(command).toContain(`--provider ${provider} `);
+    expect(command).not.toContain('--model');
+    expect(command).not.toContain('--reasoning-effort');
+    expect(command).not.toContain('--context-window');
+    await closeIssuedDialogWithoutCopying(user, issuedDialog);
+  });
 
   it('never writes an executor startup preference into browser storage', async () => {
     const user = userEvent.setup();
@@ -2927,14 +3160,17 @@ describe('ExecutorListPage', () => {
   it('treats a config as unconfigured only when every launch value is null', () => {
     expect(isLaunchConfigured(null)).toBe(false);
     expect(isLaunchConfigured({
-      model: null, reasoningEffort: null, contextWindow: null, memoryMode: null, version: 1,
+      model: null, reasoningEffort: null, contextWindow: null, memoryMode: null, extraArgs: null,
+      prefixCommand: null, version: 1,
     })).toBe(false);
     // 非 Qoder 执行器只落记忆模式，同样算已配置
     expect(isLaunchConfigured({
-      model: null, reasoningEffort: null, contextWindow: null, memoryMode: 'platform', version: 1,
+      model: null, reasoningEffort: null, contextWindow: null, memoryMode: 'platform', extraArgs: null,
+      prefixCommand: null, version: 1,
     })).toBe(true);
     expect(isLaunchConfigured({
-      model: 'auto', reasoningEffort: null, contextWindow: null, memoryMode: null, version: 1,
+      model: 'auto', reasoningEffort: null, contextWindow: null, memoryMode: null, extraArgs: null,
+      prefixCommand: null, version: 1,
     })).toBe(true);
   });
 

@@ -290,6 +290,7 @@ html .aw-cm-input .workitem-comment-mentions.ant-input,
 html .aw-cm-input .workitem-comment-mentions.ant-input:focus { box-shadow: none; background: transparent; }
 html .aw-cm-input .workitem-comment-mentions.ant-input::placeholder { color: var(--aw-text-disabled); }
 .aw-cm-input-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.aw-cm-quick-mention { white-space: nowrap; flex: none; }
 .aw-cm-input-hint { font-size: var(--aw-fs-micro); line-height: var(--aw-lh-micro); color: var(--aw-text-3); min-width: 0; }
 html .aw-cm-input-send.ant-btn { margin-left: auto; }
 

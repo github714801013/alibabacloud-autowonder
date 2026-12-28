@@ -90,6 +90,19 @@ class ManagedPersistenceRoundTripTest {
         }
     }
     @Test void qualifiedLocalSchemaMissingOnlyQcaCredentialColumnRemainsReady() throws Exception {
+        assertTrue(new ManagedSchemaCapability().detect(managedSchemaSource(type -> type)));
+    }
+    @Test void oceanBaseIntegerDisplayWidthKeepsManagedSchemaReadyAndPreservesUnsignedness() throws Exception {
+        assertTrue(new ManagedSchemaCapability().detect(managedSchemaSource(type -> switch (type) {
+            case "bigint unsigned" -> "bigint(20) unsigned";
+            case "bigint" -> "bigint(20)";
+            case "int" -> "int(11)";
+            default -> type;
+        })));
+        assertFalse(new ManagedSchemaCapability().detect(managedSchemaSource(type ->
+                "bigint".equals(type) ? "bigint(20) unsigned" : type)));
+    }
+    private javax.sql.DataSource managedSchemaSource(java.util.function.UnaryOperator<String> types) throws Exception {
         var source = org.mockito.Mockito.mock(javax.sql.DataSource.class);
         var connection = org.mockito.Mockito.mock(Connection.class);
         var columns = org.mockito.Mockito.mock(PreparedStatement.class);
@@ -104,8 +117,7 @@ class ManagedPersistenceRoundTripTest {
         for (Object column : (List<?>) requiredColumns.get(null)) {
             String table = (String) schemaField(column, "table");
             String name = (String) schemaField(column, "name");
-            if ("provider_credential_ref".equals(name)) continue; // Pre-V134 baseline fixture.
-            String columnType = (String) schemaField(column, "type");
+            String columnType = types.apply((String) schemaField(column, "type"));
             boolean nullable = (boolean) schemaField(column, "nullable");
             String extra = "id".equals(name) ? "auto_increment"
                     : "memory_import_snapshot".equals(table) && "managed_claim_dispatch_id".equals(name) ? "VIRTUAL GENERATED" : "";
@@ -125,7 +137,7 @@ class ManagedPersistenceRoundTripTest {
         var actualColumns = schemaRows(columnRows); var actualIndexes = schemaRows(indexRows);
         org.mockito.Mockito.when(columns.executeQuery()).thenReturn(actualColumns);
         org.mockito.Mockito.when(indexes.executeQuery()).thenReturn(actualIndexes);
-        assertTrue(new ManagedSchemaCapability().detect(source));
+        return source;
     }
     @Test void qcaMySqlGateRequiresEveryV094ColumnAndExactUniqueRetryKey() throws Exception {
         var columns = new ArrayList<List<Object>>();
@@ -152,6 +164,23 @@ class ManagedPersistenceRoundTripTest {
         var caseInsensitive = new ArrayList<>(columns);
         caseInsensitive.set(3,List.of("qca_binding_provision","request_id","varchar(128)","NO","utf8mb4_0900_ai_ci"));
         assertFalse(new QcaSchemaCapability().detect(qcaSchemaSource(caseInsensitive,key)));
+    }
+    @Test void qcaMySqlGateAcceptsOceanBaseIntegerDisplayWidth() throws Exception {
+        var columns = new ArrayList<List<Object>>();
+        columns.add(List.of("executor","provider_credential_ref","text","YES",""));
+        for (var column : List.of(
+                List.of("tenant_id","bigint(20)","NO"), List.of("runtime_instance_id","bigint(20)","NO"),
+                List.of("request_id","varchar(128)","NO"), List.of("request_sha256","varchar(64)","NO"),
+                List.of("authority_ref","varchar(128)","NO"), List.of("credential_ref","text","NO"),
+                List.of("stage","varchar(32)","NO"), List.of("claim_owner","varchar(36)","YES"),
+                List.of("claim_until","bigint(20)","NO")))
+            columns.add(List.of("qca_binding_provision",column.get(0),column.get(1),column.get(2),"utf8mb4_0900_bin"));
+        List<List<Object>> key = List.of(Arrays.asList("PRIMARY","tenant_id",null),
+                Arrays.asList("PRIMARY","runtime_instance_id",null),Arrays.asList("PRIMARY","request_id",null));
+        assertTrue(new QcaSchemaCapability().detect(qcaSchemaSource(columns,key)));
+        var unsigned = new ArrayList<>(columns);
+        unsigned.set(1,List.of("qca_binding_provision","tenant_id","bigint(20) unsigned","NO","utf8mb4_0900_bin"));
+        assertFalse(new QcaSchemaCapability().detect(qcaSchemaSource(unsigned,key)));
     }
     private javax.sql.DataSource qcaSchemaSource(List<List<Object>> columns, List<List<Object>> indexes) throws Exception {
         var source = org.mockito.Mockito.mock(javax.sql.DataSource.class);

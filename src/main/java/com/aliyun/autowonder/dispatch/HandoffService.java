@@ -31,6 +31,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
 import java.util.List;
 
 @Service
@@ -152,7 +153,7 @@ public class HandoffService {
         }
 
         if ("HUMAN".equalsIgnoreCase(toType)) {
-            return handleHumanHandoff(tenantId, workitemId, dispatchId, to, w, "REQUESTED_HUMAN", true);
+            return handleHumanHandoff(tenantId, workitemId, dispatchId, to, w, "REQUESTED_HUMAN", true, null);
         }
         Long targetAgentId = null;
         int targetCandidates = 0;
@@ -171,14 +172,14 @@ public class HandoffService {
                     dispatchId, targetAgentId, MAX_AUTOMATIC_HANDOFF_REPEATS)) {
                 log.warn("automatic handoff limit reached workitemId={} sourceDispatchId={} targetAgentId={} limit={}",
                         workitemId, dispatchId, targetAgentId, MAX_AUTOMATIC_HANDOFF_REPEATS);
-                return handleHumanHandoff(tenantId, workitemId, dispatchId, null, w, "AUTOMATIC_HANDOFF_LIMIT", true);
+                return handleHumanHandoff(tenantId, workitemId, dispatchId, null, w, "AUTOMATIC_HANDOFF_LIMIT", true, to);
             }
             return handleAgentHandoff(tenantId, workitemId, dispatchId, to, targetAgentId, targetCandidates, w);
         }
         log.info("handoff agent target unavailable; falling back to human tenantId={} workitemId={} target={}",
                 tenantId, workitemId, to);
         HandoffResult fallback = handleHumanHandoff(tenantId, workitemId, dispatchId, null, w,
-                "UNKNOWN_AGENT_FALLBACK_HUMAN", false);
+                "UNKNOWN_AGENT_FALLBACK_HUMAN", false, to);
         if (fallback.status() == HandoffResult.Status.REJECTED) {
             return HandoffResult.rejected(fallback.reasonCode(), fallback.message(),
                     unresolvedAgentFailure(to));
@@ -279,26 +280,25 @@ public class HandoffService {
     }
 
     private HandoffResult handleHumanHandoff(long tenantId, long workitemId, long dispatchId, String to, WorkitemDO w,
-            String fallbackReason, boolean allowTenantOwnerFallback) {
-        Long resolved = resolveConcreteHuman(to);
+            String fallbackReason, boolean allowTenantOwnerFallback, String requestedTarget) {
+        List<Long> candidates = humanCandidates(tenantId, to, w, allowTenantOwnerFallback);
+        Long resolved = null;
+        for (Long candidate : candidates) {
+            if (isActiveWorkspaceMember(tenantId, candidate)) {
+                resolved = candidate;
+                break;
+            }
+        }
         if (resolved == null) {
-            resolved = w.getAssignOperatorId();
-        }
-        if (resolved == null && allowTenantOwnerFallback) {
-            resolved = resolveTenantAdminUserId(tenantId);
-        }
-        if (resolved == null || resolved <= 0) {
             log.info("handoff human target unresolved and no fallback tenantId={} workitemId={} to={}",
                     tenantId, workitemId, to);
-            return HandoffResult.rejected("TARGET_UNRESOLVED", "no agent or human fallback resolved",
-                    unresolvedHumanFailure(to));
-        }
-        UserDO user = userDao.findById(resolved);
-        WorkspaceMemberDO member = workspaceMemberDao.findByWorkspaceAndUser(tenantId, resolved);
-        if (user == null || !Integer.valueOf(0).equals(user.getStatus())
-                || member == null || !Integer.valueOf(0).equals(member.getStatus())) {
-            return HandoffResult.rejected("TARGET_NOT_WORKSPACE_MEMBER", "human target is not an active workspace member",
-                    humanMemberFailure(resolved));
+            if (candidates.isEmpty()) {
+                return HandoffResult.rejected("TARGET_UNRESOLVED", "no agent or human fallback resolved",
+                        unresolvedHumanFailure(to));
+            }
+            return HandoffResult.rejected("TARGET_NOT_WORKSPACE_MEMBER",
+                    "human target is not an active workspace member",
+                    humanMemberFailure(candidates.get(0)));
         }
         if ("HUMAN".equalsIgnoreCase(w.getAssigneeType()) && resolved.equals(w.getAssigneeRef())) {
             if (eventPublisher != null) {
@@ -314,7 +314,7 @@ public class HandoffService {
         }
         AssignmentActor actor = resolveSourceActor(tenantId, workitemId, dispatchId, fallbackReason);
         WorkitemEventDO event = writeAssignEvent(tenantId, workitemId, w.getAssigneeRef(), resolved, actor,
-                w.getAssigneeType(), "HUMAN", dispatchId, null);
+                w.getAssigneeType(), "HUMAN", dispatchId, null, fallbackReason, requestedTarget);
         if (eventPublisher != null && event.getId() != null) {
             eventPublisher.publishEvent(new WorkitemHumanAssignedEvent(
                     tenantId,
@@ -331,8 +331,54 @@ public class HandoffService {
         return HandoffResult.human(resolved, fallbackReason);
     }
 
+    /**
+     * 转真人候选顺序：tasks 负责人（显式 to 命中任务负责人时优先，否则取首个任务负责人）
+     * → 工单经办人 → 空间拥有人（允许时）。tasks 为空时沿用显式 to → 经办人 → 拥有人。
+     */
+    private List<Long> humanCandidates(long tenantId, String to, WorkitemDO w, boolean allowTenantOwnerFallback) {
+        List<Long> candidates = new ArrayList<>();
+        List<Long> taskOwners = WorkitemTaskOwners.orderedOwnerIds(w.getContentMd());
+        Long explicit = resolveConcreteHuman(to);
+        if (!taskOwners.isEmpty()) {
+            candidates.add(explicit != null && taskOwners.contains(explicit) ? explicit : taskOwners.get(0));
+        } else if (explicit != null) {
+            candidates.add(explicit);
+        }
+        if (w.getAssignOperatorId() != null) {
+            candidates.add(w.getAssignOperatorId());
+        }
+        if (allowTenantOwnerFallback) {
+            Long ownerId = resolveTenantAdminUserId(tenantId);
+            if (ownerId != null) {
+                candidates.add(ownerId);
+            }
+        }
+        candidates.removeIf(id -> id <= 0);
+        return candidates;
+    }
+
+    private boolean isActiveWorkspaceMember(long tenantId, long userId) {
+        UserDO user = userDao.findById(userId);
+        WorkspaceMemberDO member = workspaceMemberDao.findByWorkspaceAndUser(tenantId, userId);
+        return user != null && Integer.valueOf(0).equals(user.getStatus())
+                && member != null && Integer.valueOf(0).equals(member.getStatus());
+    }
+
     private WorkitemEventDO writeAssignEvent(long tenantId, long workitemId, Long fromRef, Long toRef,
             AssignmentActor actor, String fromType, String toType, Long fromDispatchId, Long toDispatchId) {
+        return writeAssignEvent(tenantId, workitemId, fromRef, toRef, actor, fromType, toType,
+                fromDispatchId, toDispatchId, null, null);
+    }
+
+    private WorkitemEventDO writeAssignEvent(long tenantId, long workitemId, Long fromRef, Long toRef,
+            AssignmentActor actor, String fromType, String toType, String reason, String requestedTarget) {
+        return writeAssignEvent(tenantId, workitemId, fromRef, toRef, actor, fromType, toType,
+                null, null, reason, requestedTarget);
+    }
+
+    private WorkitemEventDO writeAssignEvent(long tenantId, long workitemId, Long fromRef, Long toRef,
+            AssignmentActor actor, String fromType, String toType, Long fromDispatchId, Long toDispatchId,
+            String reason, String requestedTarget) {
         WorkitemEventDO e = new WorkitemEventDO();
         e.setTenantId(tenantId);
         e.setWorkitemId(workitemId);
@@ -341,7 +387,8 @@ public class HandoffService {
         e.setToVal(toRef == null ? null : String.valueOf(toRef));
         e.setActorType(actor.type());
         e.setActorRef(actor.ref());
-        e.setDetailJson(WorkitemService.assignmentDetailJson(fromType, toType, fromDispatchId, toDispatchId));
+        e.setDetailJson(WorkitemService.assignmentDetailJson(fromType, toType,
+                fromDispatchId, toDispatchId, reason, requestedTarget));
         eventDao.insert(e);
         if (officeActivitySignaler != null) {
             officeActivitySignaler.afterCommit(tenantId, "ASSIGNMENT_CHANGED", e.getId());

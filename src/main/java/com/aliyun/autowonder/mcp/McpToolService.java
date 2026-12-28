@@ -120,6 +120,7 @@ import com.aliyun.autowonder.workitem.dto.CreateWorkitemRequest;
 import com.aliyun.autowonder.workitem.dto.WorkitemVO;
 import org.springframework.stereotype.Service;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -188,6 +189,8 @@ public class McpToolService {
     private com.aliyun.autowonder.dispatch.DeliveryExternalOperationService externalOperations;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.aliyun.autowonder.dispatch.LatestWorkflowRestartService latestWorkflowRestart;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.aliyun.autowonder.conversation.ConversationQuestionToolService questionTool;
     private static final String UPDATE_WORKITEM = "autowonder.update_workitem";
     private static final String LIST_TASK_DATA = "autowonder.list_task_data";
     private static final String PUT_TASK_DATA = "autowonder.put_task_data";
@@ -220,6 +223,10 @@ public class McpToolService {
     @org.springframework.beans.factory.annotation.Autowired
     private WorkitemStartService workitemStartService;
     private static final String START_WORKITEM_CLARIFICATION = "autowonder.start_workitem_clarification";
+    private static final String ADD_WORKITEM_WATCHER = "autowonder.add_workitem_watcher";
+    private static final String REMOVE_WORKITEM_WATCHER = "autowonder.remove_workitem_watcher";
+    private static final String BATCH_ADD_WORKITEM_WATCHERS = "autowonder.batch_add_workitem_watchers";
+    private static final String BATCH_REMOVE_WORKITEM_WATCHERS = "autowonder.batch_remove_workitem_watchers";
     private static final String UPLOAD_WORKITEM_DOCUMENT = "autowonder.upload_workitem_document";
     private static final String WORKITEM_CLI_UPLOAD_TOKEN = "autowonder.workitem_cli_upload_token";
     private static final String WORKITEM_CLI_DOWNLOAD_TOKEN = "autowonder.workitem_cli_download_token";
@@ -421,6 +428,24 @@ public class McpToolService {
                     + "autowonder.get_executor_launch_options for the live list with labels and defaults. An id "
                     + "you pass explicitly that the catalog no longer offers is rejected with an error instead of "
                     + "being silently replaced, and the persisted value is returned in the response.";
+
+    /** Extra command-line arguments an operator typed on the executor page; appended after the platform's own flags. */
+    private static final String EXECUTOR_EXTRA_ARGS_DESCRIPTION =
+            "Optional. Extra arguments appended to the generated launch command after the platform's own flags. "
+                    + "Split on shell rules (whitespace, quotes group, backslash escapes) and quoted per shell. An "
+                    + "argument that repeats a platform flag (--model, --memory-mode, --context-window, ...) replaces "
+                    + "it: the platform's own occurrence is dropped, so the command never carries both. That is "
+                    + "deliberate, so an operator can use a value the platform UI does not offer. The connection "
+                    + "flags --ws-url, --token and --executor-id are rejected, because overriding them would send "
+                    + "the real token to another endpoint. Omit this argument "
+                    + "to clear it, because this write is a full replace.";
+    /** Verbatim shell text an operator typed on the executor page; placed before the runtime command. */
+    private static final String EXECUTOR_PREFIX_COMMAND_DESCRIPTION =
+            "Optional. Verbatim shell text placed before the generated runtime command, so an operator can set "
+                    + "environment variables or run setup steps. It is not parsed, rewritten, or given a separator; "
+                    + "for Windows it runs inside the encoded PowerShell script. Setting or changing it requires "
+                    + "workspace ADMIN, because the generated command is run by an admin. Omit this argument to "
+                    + "clear it, because this write is a full replace.";
     private static final Set<String> TRANSITION_SCHEDULED_TASK_ACTIONS = Set.of(
             "enable", "pause", "archive", "run-now", "pause-run", "resume-run", "cancel-run");
     private static final Set<String> SCHEDULED_TASK_LIST_STATUSES = Set.of(
@@ -457,6 +482,8 @@ public class McpToolService {
             Map.<String, ToolAccess>ofEntries(
                     Map.entry(GET_INSIGHTS_WORK_HOURS, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(UPDATE_INSIGHTS_WORK_HOURS, workspaceTool(WorkspaceAccessLevel.ADMIN)),
+                    Map.entry(com.aliyun.autowonder.conversation.ConversationQuestionToolService.TOOL_NAME,
+                            workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(LIST_PROJECTS,
                             globalTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(TRACK_WORKITEM, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
@@ -523,6 +550,14 @@ public class McpToolService {
                             workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(START_WORKITEM_CLARIFICATION,
                             workspaceTool(WorkspaceAccessLevel.READ_WRITE)),
+                    Map.entry(ADD_WORKITEM_WATCHER,
+                            workspaceTool(WorkspaceAccessLevel.ADMIN)),
+                    Map.entry(REMOVE_WORKITEM_WATCHER,
+                            workspaceTool(WorkspaceAccessLevel.ADMIN)),
+                    Map.entry(BATCH_ADD_WORKITEM_WATCHERS,
+                            workspaceTool(WorkspaceAccessLevel.ADMIN)),
+                    Map.entry(BATCH_REMOVE_WORKITEM_WATCHERS,
+                            workspaceTool(WorkspaceAccessLevel.ADMIN)),
                     Map.entry(UPLOAD_WORKITEM_DOCUMENT,
                             workspaceTool(WorkspaceAccessLevel.READ_WRITE)),
                     Map.entry(WORKITEM_CLI_UPLOAD_TOKEN,
@@ -819,6 +854,10 @@ public class McpToolService {
                     Map.entry(ADD_WORKITEM_COMMENT, WorkspaceDomain.WORKITEM),
                     Map.entry(LIST_WORKITEM_COMMENTS, WorkspaceDomain.WORKITEM),
                     Map.entry(START_WORKITEM_CLARIFICATION, WorkspaceDomain.WORKITEM),
+                    Map.entry(ADD_WORKITEM_WATCHER, WorkspaceDomain.WORKITEM),
+                    Map.entry(REMOVE_WORKITEM_WATCHER, WorkspaceDomain.WORKITEM),
+                    Map.entry(BATCH_ADD_WORKITEM_WATCHERS, WorkspaceDomain.WORKITEM),
+                    Map.entry(BATCH_REMOVE_WORKITEM_WATCHERS, WorkspaceDomain.WORKITEM),
                     Map.entry(UPLOAD_WORKITEM_DOCUMENT, WorkspaceDomain.ARTIFACT),
                     Map.entry(WORKITEM_CLI_UPLOAD_TOKEN, WorkspaceDomain.ARTIFACT),
                     Map.entry(WORKITEM_CLI_DOWNLOAD_TOKEN, WorkspaceDomain.ARTIFACT),
@@ -955,6 +994,8 @@ public class McpToolService {
                     Map.entry(UPDATE_EXECUTOR_LAUNCH_CONFIG, WorkspaceDomain.EXECUTOR),
                     Map.entry(LIST_HARNESS_TEMPLATES, WorkspaceDomain.TEMPLATE),
                     Map.entry(GET_HARNESS_TEMPLATE, WorkspaceDomain.TEMPLATE),
+                    Map.entry(com.aliyun.autowonder.conversation.ConversationQuestionToolService.TOOL_NAME,
+                            WorkspaceDomain.CONVERSATION),
                     Map.entry(PREPARE_WORKSPACE_ONBOARDING, WorkspaceDomain.CONVERSATION),
                     Map.entry(GET_WORKSPACE_ONBOARDING, WorkspaceDomain.CONVERSATION),
                     Map.entry(PREVIEW_HARNESS_INITIALIZATION, WorkspaceDomain.CONVERSATION),
@@ -997,6 +1038,8 @@ public class McpToolService {
     private com.aliyun.autowonder.workitem.WorkitemDao taskDataOwners;
     @org.springframework.beans.factory.annotation.Autowired
     private com.aliyun.autowonder.workitem.WorkitemWatcherService workitemWatchers;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.aliyun.autowonder.workitem.WorkitemWatcherManagementService watcherManagement;
     private final GuidanceService guidanceService;
     private final SkillService skillService;
     private final SkillPackageService skillPackageService;
@@ -1219,6 +1262,9 @@ public class McpToolService {
                         + "workType must be one of REQ (requirement), BUG (defect), or TASK (task). "
                         + "When assigneeType is omitted the workitem is assigned to the creator (HUMAN), "
                         + "priority defaults to 2, no SDLC is bound, and no scheduling is triggered. "
+                        + "The workspace owner may pass creatorId to create on behalf of another active human member "
+                        + "with READ_WRITE (or ADMIN) access and no WORKITEM read-only restriction; "
+                        + "the default assignee then follows that creator unless assigneeType is given explicitly. "
                         + "To assign to a digital worker, pass assigneeType=AGENT with assigneeRef=<agentId>; "
                         + "the SDLC is resolved automatically by the server (agent default first, then workitem-type match); "
                         + "do NOT ask the user to choose an SDLC and only pass sdlcId when the user explicitly names one. "
@@ -1258,6 +1304,11 @@ public class McpToolService {
                                                 + "key decisions and boundaries, acceptance criteria, constraints/dependencies/risks, "
                                                 + "and expected deliverables. If these are unclear, ask the user before creating the workitem."),
                                 prop("priority", "integer", "Optional. Priority value; defaults to 2 when omitted."),
+                                prop("creatorId", "integer", "Optional. Create this workitem on behalf of another user. "
+                                        + "Only the workspace owner may set it; the target must be an active human member "
+                                        + "with READ_WRITE (or ADMIN) access and no WORKITEM read-only restriction. "
+                                        + "When omitted the caller is the creator; when set without assigneeType, "
+                                        + "the workitem is assigned to this creator."),
                                 prop("assigneeType", "string", "Optional. Assignee type: HUMAN or AGENT. "
                                         + "When omitted the workitem is assigned to the creator and no SDLC is bound and no scheduling is triggered."),
                                 prop("assigneeRef", "integer", "Optional. Assignee reference id: "
@@ -1449,6 +1500,46 @@ public class McpToolService {
                                         "Optional idempotency key; reuse it only for an identical retry."),
                                 arrayProp("attachmentIds", Map.of("type", "integer"),
                                         "Optional ids of clarification attachments uploaded to this conversation."))),
+                tool(ADD_WORKITEM_WATCHER, "Workspace ADMIN adds another real user as a watcher of a workitem. "
+                                + "The target must be an active member of this workspace with a normal account, and the "
+                                + "workitem must belong to this workspace. Adding an existing watcher is idempotent. "
+                                + "Returns the target user's watch state and the total watcher count.",
+                        schema(required("id", "userId"),
+                                prop("id", "integer", "Required. Native positive integer workitem id to watch."),
+                                prop("userId", "integer", "Required. Native positive integer target user id added as watcher."))),
+                tool(REMOVE_WORKITEM_WATCHER, "Workspace ADMIN removes a watcher from a workitem. "
+                                + "The target must be an active member of this workspace with a normal account, "
+                                + "the same rule as add. Removing a non-existent watch is idempotent and returns "
+                                + "the unwatched state.",
+                        schema(required("id", "userId"),
+                                prop("id", "integer", "Required. Native positive integer workitem id to unwatch."),
+                                prop("userId", "integer", "Required. Native positive integer target user id removed from watchers."))),
+                tool(BATCH_ADD_WORKITEM_WATCHERS, "Workspace ADMIN adds multiple real users as watchers of a "
+                                + "workitem in one batch. The whole batch is pre-checked first (workitem belongs to "
+                                + "this workspace; every target is an active member with a normal account) and only "
+                                + "then applied atomically in one transaction; any failure rolls back the entire "
+                                + "batch. Duplicate ids are deduplicated; an empty, missing or oversized (more than 100 "
+                                + "entries) userIds list is rejected. The result describes this batch only; batch add and "
+                                + "batch remove are two separate transactions, never a joint one.",
+                        schema(required("id", "userIds"),
+                                prop("id", "integer", "Required. Workitem id; must belong to this workspace."),
+                                arrayProp("userIds", Map.of("type", "integer"),
+                                        "Required. Non-empty array of at most 100 native JSON integers, each "
+                                                + "1..9223372036854775807; decimals, numeric strings, booleans, null, "
+                                                + "objects or nested arrays are rejected as invalid parameters; duplicates "
+                                                + "are processed once."))),
+                tool(BATCH_REMOVE_WORKITEM_WATCHERS, "Workspace ADMIN removes multiple watchers from a workitem in "
+                                + "one batch. Same all-or-nothing pre-check and single-transaction semantics as "
+                                + "batch_add_workitem_watchers. A target that is not an active member of this "
+                                + "workspace is rejected, consistent with the single-user remove endpoint; skipping "
+                                + "the call is the caller's job when the id set is already empty.",
+                        schema(required("id", "userIds"),
+                                prop("id", "integer", "Required. Workitem id; must belong to this workspace."),
+                                arrayProp("userIds", Map.of("type", "integer"),
+                                        "Required. Non-empty array of at most 100 native JSON integers to remove, each "
+                                                + "1..9223372036854775807; decimals, numeric strings, booleans, null, "
+                                                + "objects or nested arrays are rejected as invalid parameters; "
+                                                + "duplicates processed once."))),
                 tool(UPLOAD_WORKITEM_DOCUMENT, "DEPRECATED: Do not send file content or Base64 through MCP. "
                                 + "Use the AutoWonder CLI for every requirement/design attachment regardless of size. "
                                 + "Mint an upload token with autowonder.workitem_cli_upload_token and run the command it returns, e.g.: "
@@ -2096,17 +2187,18 @@ public class McpToolService {
                         schema(required("id"),
                                 prop("id", "integer", "Required. Executor id."))),
                 tool(LIST_EXECUTOR_CLIENT_KINDS, "List the executor client kinds an operator may create. "
-                        + "Only the Qoder CLI family is offered, exactly like the executor page's create dialog; "
-                        + "legacy kinds such as CLAUDE_CODE still appear in autowonder.list_executors "
+                        + "Only QODER_CLI, QODER_CN_CLI, CLAUDE_CODE and CODEX_CLI are offered, exactly like the "
+                        + "executor page's create dialog; other kinds still appear in autowonder.list_executors "
                         + "but cannot be created.",
                         schema()),
                 tool(GET_EXECUTOR_LAUNCH_OPTIONS, "Get every selectable launch value the executor page offers for one "
                         + "client kind: models (from the live provider catalog, or the built-in list while no snapshot "
                         + "exists yet), reasoning efforts, context windows, memory modes, and the defaults each form "
-                        + "pre-fills. Values are assembled server-side, so never hardcode them.",
+                        + "pre-fills. Qoder kinds return model choices; claude and codex return empty model lists and "
+                        + "null model defaults. Values are assembled server-side, so never hardcode them.",
                         schema(required("clientKind"),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Required. Executor client kind; only the Qoder CLI family is supported."))),
+                                        "Required. Executor client kind; one of QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI."))),
                 tool(LIST_RUNTIMES, "Optional managed-runtime inventory. Requires the actor's live workspace ADMIN membership; "
                         + "returns at most 100 credential-free summaries after afterId. A closed managed-runtime gate "
                         + "remains unavailable and does not affect legacy executors or Chief conversations.",
@@ -2168,27 +2260,30 @@ public class McpToolService {
                         + "as the management page. Reuse requestId for an exact retry. Returns only executorId, never a token. "
                         + "For qca, sourceExecutorId is required: reuses an active QCA binding on this same runtime, without revealing its PAT. "
                         + "Omitted model, memory mode and concurrency inherit the source binding. QCA does not accept reasoningEffort or contextWindow. "
+                        + "For claude and codex, omit model, reasoningEffort and contextWindow. "
                         + "This does not qualify a native installation or migrate an existing executor. Legacy create_executor is unchanged.",
                         schema(required("runtimeInstanceId", "agentId", "requestId", "provider", "config"),
                                 prop("runtimeInstanceId", "string", "Required decimal runtime id from list_runtimes."),
                                 prop("agentId", "integer", "Required owning digital worker id in this workspace."),
                                 prop("requestId", "string", "Required stable idempotency key, 1-128 letters, digits, underscore or hyphen."),
-                                enumProp("provider", List.of("qoder", "qodercn", "qca"), "Required provider; QCA requires sourceExecutorId."),
+                                enumProp("provider", List.of("qoder", "qodercn", "qca", "claude", "codex"),
+                                        "Required provider; QCA requires sourceExecutorId; claude and codex reject model, reasoningEffort and contextWindow."),
                                 prop("sourceExecutorId", "integer", "Required for qca only: active QCA executor on the same runtime whose connection configuration is reused."),
                                 objectProp("config", schema(required("name"), prop("name", "string", "Required executor name."),
                                         prop("memoryMode", "string", "Optional launch memory mode."),
-                                        prop("model", "string", EXECUTOR_MODEL_DESCRIPTION),
-                                        prop("reasoningEffort", "string", "Optional launch reasoning effort."),
-                                        prop("contextWindow", "string", "Optional launch context window."),
+                                        prop("model", "string", "Optional Qoder launch model; must be omitted for claude and codex."),
+                                        prop("reasoningEffort", "string", "Optional Qoder launch reasoning effort; must be omitted for claude and codex."),
+                                        prop("contextWindow", "string", "Optional Qoder launch context window; must be omitted for claude and codex."),
                                         prop("maxConcurrentDispatches", "integer", "Optional concurrency from 1 to 9999; defaults to 10.")),
                                         "Executor launch configuration; omitted values use existing page defaults."))),
                 tool(CREATE_EXECUTOR, "Create an executor for a digital worker and persist its launch config. "
                         + "Administrators also receive the one-time plaintext token; other callers get token=null and "
                         + "ask an administrator to fetch it with autowonder.get_executor_token. Validation and "
                         + "defaults match the executor page's create "
-                        + "dialog: agentId and name are required, clientKind is limited to the Qoder CLI family, and "
-                        + "memoryMode, model, reasoningEffort and contextWindow are saved on the new row in the same "
-                        + "transaction. An omitted value takes the same default that dialog pre-fills; an id you pass "
+                        + "dialog: agentId and name are required, clientKind is limited to QODER_CLI, QODER_CN_CLI, "
+                        + "CLAUDE_CODE or CODEX_CLI, and memoryMode, model, reasoningEffort and contextWindow are saved "
+                        + "on the new row in the same transaction (claude and codex ignore the model fields). An omitted "
+                        + "value takes the same default that dialog pre-fills; an id you pass "
                         + "explicitly that the provider catalog no longer offers is rejected rather than silently "
                         + "replaced. The response echoes exactly what was persisted, and "
                         + "autowonder.build_executor_launch_command reads those values back from the database.",
@@ -2196,7 +2291,7 @@ public class McpToolService {
                                 prop("agentId", "integer", "Required. Owning digital worker id."),
                                 prop("name", "string", "Required. Executor name, e.g. dev-machine-01."),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Required. Executor client kind; only the Qoder CLI family can be created."),
+                                        "Required. Executor client kind; one of QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI."),
                                 prop("maxConcurrentDispatches", "integer", "Optional. Integer from 1 to 9999. Defaults to 10 on create; omitted updates preserve the current value. Use the new launch command to apply."),
                                 enumProp("memoryMode", ExecutorLaunchOptionsService.memoryModeValues(),
                                         "Optional. Memory mode to persist; defaults to platform, the value the page "
@@ -2207,7 +2302,9 @@ public class McpToolService {
                                                 + "default."),
                                 enumProp("contextWindow", ExecutorLaunchOptionsService.contextWindowValues(),
                                         "Optional. Context window to persist; defaults to the chosen model's "
-                                                + "default."))),
+                                                + "default."),
+                                prop("extraArgs", "string", EXECUTOR_EXTRA_ARGS_DESCRIPTION),
+                                prop("prefixCommand", "string", EXECUTOR_PREFIX_COMMAND_DESCRIPTION))),
                 tool(GET_EXECUTOR_TOKEN, "Reveal an executor's plaintext connection token, the same value the page's "
                         + "eye icon shows. Requires workspace ADMIN. Treat it as a secret: anyone holding it can "
                         + "connect an executor as this digital worker.",
@@ -2235,7 +2332,7 @@ public class McpToolService {
                         + "explicitly instead of being substituted, and the response returns what the database now "
                         + "holds. Changing the config never restarts a running executor. Legacy executors created "
                         + "before client kinds were enforced have a missing kind: for those pass clientKind "
-                        + "(QODER_CLI or QODER_CN_CLI) so the kind and the config are persisted together; executors "
+                        + "(QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI) so the kind and the config are persisted together; executors "
                         + "that already have a kind refuse a different one.",
                         schema(required("id", "version"),
                                 prop("id", "integer", "Required. Executor id."),
@@ -2245,7 +2342,7 @@ public class McpToolService {
                                         + "autowonder.get_executor_launch_config; a stale version is a conflict."),
                                 prop("runtimeVersion", "string", "Optional. Pin a stable release version; pass an empty string to clear the pin and follow platform automatic upgrades. Omitted preserves the current version policy."),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Optional. QODER_CLI or QODER_CN_CLI, only for an executor whose client kind "
+                                        "Optional. QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI, only for an executor whose client kind "
                                         + "is missing (legacy rows created before client kinds were enforced); it is "
                                         + "persisted with the config in the same write. Required for such executors "
                                         + "and refused when it differs from the kind an executor already has."),
@@ -2256,7 +2353,9 @@ public class McpToolService {
                                 enumProp("reasoningEffort", ExecutorLaunchOptionsService.reasoningEffortValues(),
                                         "Optional. Reasoning effort; ignored for non-Qoder executors."),
                                 enumProp("contextWindow", ExecutorLaunchOptionsService.contextWindowValues(),
-                                        "Optional. Context window; ignored for non-Qoder executors."))),
+                                        "Optional. Context window; ignored for non-Qoder executors."),
+                                prop("extraArgs", "string", EXECUTOR_EXTRA_ARGS_DESCRIPTION),
+                                prop("prefixCommand", "string", EXECUTOR_PREFIX_COMMAND_DESCRIPTION))),
                 tool(BUILD_EXECUTOR_LAUNCH_COMMAND, "Build the startup command for an existing executor, identical to "
                         + "what the executor page copies to the clipboard. The token, client kind, MCP address, "
                         + "runtime version and every launch value are resolved server-side from the executor's "
@@ -2371,7 +2470,7 @@ public class McpToolService {
                                 prop("version", "string", "Optional. Expected template version."),
                                 prop("sha256", "string", "Optional. Expected template digest."),
                                 enumProp("clientKind", ExecutorLaunchOptionsService.creatableClientKindValues(),
-                                        "Required. QODER_CLI or QODER_CN_CLI; ask the customer, never infer it."),
+                                        "Required. QODER_CLI, QODER_CN_CLI, CLAUDE_CODE or CODEX_CLI; ask the customer, never infer it."),
                                 objectProp("variableValues", Map.of("type", "object", "additionalProperties",
                                                 Map.of("type", "string")),
                                         "Required. Complete mapping of declared full variable tokens to final values. "
@@ -2810,8 +2909,13 @@ public class McpToolService {
         WorkspaceVO scopedWorkspace = workspaceService.getCurrent(principal.workspaceId());
         String workspaceName = scopedWorkspace != null ? scopedWorkspace.getName() : String.valueOf(principal.workspaceId());
         String desc = "Workspace: " + principal.workspaceId() + "=" + workspaceName;
-        return catalogForCredential(applyExecutorModelDescriptions(
-                applyWorkspaceIdDescriptions(tools, desc, desc), principal.workspaceId()), principal);
+        List<McpToolVO> scoped = applyExecutorModelDescriptions(
+                applyWorkspaceIdDescriptions(tools, desc, desc), principal.workspaceId());
+        if (questionTool != null && questionTool.isAvailable(principal)) {
+            scoped = new ArrayList<>(scoped);
+            scoped.add(questionToolDefinition());
+        }
+        return catalogForCredential(scoped, principal);
     }
 
     /** Personal-only tools stay hidden; approval policy tools also allow the real platform conversation Owner. */
@@ -3110,6 +3214,13 @@ public class McpToolService {
             for(var action:actions) validatePlatformAction(principal.workspaceId(),principal.userId(),principal.tokenId(),action);
             return platformPlans.propose(principal.workspaceId(),principal.userId(),principal.tokenId(),actions);
         }
+        if (com.aliyun.autowonder.conversation.ConversationQuestionToolService.TOOL_NAME.equals(name)) {
+            // 阻塞等待最长 300 秒，不能进入通用的上下文解析与审计封装。
+            if (questionTool == null) {
+                throw new BizException(ErrorCode.NO_PERMISSION);
+            }
+            return questionTool.ask(principal, safeArgs);
+        }
         ToolExecutionContext context = resolveDispatchBoundary(
                 resolveExecutionContext(principal, name, safeArgs, purpose));
         // A scheduled run can share a numeric ID with a workitem. Never write to that run via the workitem view.
@@ -3139,8 +3250,11 @@ public class McpToolService {
                     return value;
                 });
             } else {
+                // 例外（D3）：会话凭证放行个人记忆，官方仅 LONG_LIVED/owner；查询仍按令牌的 workspaceId/userId 限定。
                 result = (context.credentialType() == McpAccessTokenService.CredentialType.LONG_LIVED
-                        || isPlatformOwnerCredential(principal)) && isMemoryTool(name) ? invokePersonalMemory(context, name, safeArgs)
+                        || isPlatformOwnerCredential(principal)
+                        || context.credentialType() == McpAccessTokenService.CredentialType.CONVERSATION)
+                        && isMemoryTool(name) ? invokePersonalMemory(context, name, safeArgs)
                         : invoke(context, name, safeArgs);
                 auditMutation(context, name, safeArgs, result, null, false);
             }
@@ -3703,7 +3817,12 @@ public class McpToolService {
                 long workitemId = requiredLong(safeArgs, "id");
                 Date scheduledStartAt = isoInstantArgument(safeArgs, "scheduledStartAt");
                 if (isDispatchCredential(context)) {
-                    DispatchDO dispatch = requireDispatchScope(context, workitemId);
+                    DispatchDO dispatch = requireDispatchOwner(context);
+                    // 定时任务派发的 workitemId 承载运行 id，无法与目标工单比较，按工作空间级放行。
+                    if (dispatch.executionSourceType() != ExecutionSourceType.SCHEDULED_TASK_RUN
+                            && !Objects.equals(dispatch.getWorkitemId(), workitemId)) {
+                        throw new BizException(ErrorCode.NO_PERMISSION);
+                    }
                     yield workitemService.assignAs(workitemId, requiredString(safeArgs, "assigneeType"),
                             lng(safeArgs, "assigneeRef"), lng(safeArgs, "sdlcId"), lng(safeArgs, "squadId"),
                             scheduledStartAt,
@@ -3774,6 +3893,19 @@ public class McpToolService {
                         optionalPositiveLongList(safeArgs, "attachmentIds"));
                 yield launched;
             }
+            // 关注人代管的五个工具统一只接受原始值上的正原生整数：128.9 不得经全局 lng 截断成 128
+            // 后操作错误的工单或错误的人；批量分支另把原始 userIds 直接透传共享服务严格校验，
+            // 不经 toBean 的 Jackson 强转（否则 77.9 会被截断成 77、"77" 会被转成 77 并实际写入）
+            case ADD_WORKITEM_WATCHER -> watcherManagement.addWatcher(requiredNativeLong(safeArgs, "id"),
+                    context.workspaceId(), requiredNativeLong(safeArgs, "userId"), context.userId());
+            case REMOVE_WORKITEM_WATCHER -> watcherManagement.removeWatcher(requiredNativeLong(safeArgs, "id"),
+                    context.workspaceId(), requiredNativeLong(safeArgs, "userId"), context.userId());
+            case BATCH_ADD_WORKITEM_WATCHERS -> watcherManagement.batchAddWatchers(
+                    requiredNativeLong(safeArgs, "id"),
+                    context.workspaceId(), safeArgs.get("userIds"), context.userId());
+            case BATCH_REMOVE_WORKITEM_WATCHERS -> watcherManagement.batchRemoveWatchers(
+                    requiredNativeLong(safeArgs, "id"),
+                    context.workspaceId(), safeArgs.get("userIds"), context.userId());
             case UPLOAD_WORKITEM_DOCUMENT -> {
                 long id = requiredLong(safeArgs, "id");
                 if (scheduledTaskDocumentSource(safeArgs)) {
@@ -4611,6 +4743,8 @@ public class McpToolService {
             case "qoder" -> "QODER_CLI";
             case "qodercn" -> "QODER_CN_CLI";
             case "qca" -> "QODER_CLOUD_AGENT";
+            case "claude" -> "CLAUDE_CODE";
+            case "codex" -> "CODEX_CLI";
             default -> throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
         };
         if (!(args.get("config") instanceof Map<?, ?> raw)
@@ -4634,6 +4768,10 @@ public class McpToolService {
                     context.userId(),sourceId,new com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.CreateBinding(
                             requiredString(args,"requestId"),agentId,request));
         }
+        // claude/codex 使用目标机默认模型，调用方显式传入模型相关字段时直接拒绝，避免静默忽略。
+        if(("claude".equals(provider)||"codex".equals(provider))
+                &&(raw.containsKey("model")||raw.containsKey("reasoningEffort")||raw.containsKey("contextWindow")))
+            throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
         if(args.containsKey("sourceExecutorId")) throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
         return requireExecutorDependency(runtimeManagement).createBinding(runtimeActor(context), runtimeId, context.userId(),
                 new com.aliyun.autowonder.runtimeinstance.RuntimeManagementService.CreateBinding(
@@ -4657,6 +4795,8 @@ public class McpToolService {
         request.setModel(str(args, "model"));
         request.setReasoningEffort(str(args, "reasoningEffort"));
         request.setContextWindow(str(args, "contextWindow"));
+        request.setExtraArgs(str(args, "extraArgs"));
+        request.setPrefixCommand(str(args, "prefixCommand"));
         IssuedExecutorVO issued = requireExecutorDependency(executorService)
                 .create(agentId, request, context.workspaceId(), context.userId());
         // 令牌等同机器凭据：非管理员凭据不下发，由管理员经 get_executor_token 单独获取。
@@ -4714,8 +4854,11 @@ public class McpToolService {
         request.setReasoningEffort(str(args, "reasoningEffort"));
         request.setContextWindow(str(args, "contextWindow"));
         request.setRuntimeVersion(str(args, "runtimeVersion"));
+        request.setExtraArgs(str(args, "extraArgs"));
+        request.setPrefixCommand(str(args, "prefixCommand"));
         if (request.getModelUpgradePolicy() != null && java.util.Collections.disjoint(args.keySet(),
-                Set.of("clientKind", "memoryMode", "maxConcurrentDispatches", "model", "reasoningEffort", "contextWindow", "runtimeVersion"))) {
+                Set.of("clientKind", "memoryMode", "maxConcurrentDispatches", "model", "reasoningEffort", "contextWindow",
+                        "runtimeVersion", "extraArgs", "prefixCommand"))) {
             return requireExecutorDependency(executorLaunchConfigService).updateModelUpgradePolicy(
                     requiredLong(args, "id"), context.workspaceId(), request, context.userId());
         }
@@ -6180,6 +6323,39 @@ public class McpToolService {
                 input, output);
     }
 
+    private McpToolVO questionToolDefinition() {
+        Map<String, Object> option = schema(
+                required("label"),
+                prop("label", "string", "Option label shown to the user."),
+                prop("description", "string", "One-line hint shown next to the label."));
+        Map<String, Object> options = arrayProp("options", option,
+                "2-4 choices. Never add an 'Other' option.");
+        options.put("minItems", 2);
+        options.put("maxItems", 4);
+        Map<String, Object> question = schema(
+                required("question", "options"),
+                prop("header", "string", "Short field title (max 12 characters)."),
+                prop("question", "string", "The question body shown above the options."),
+                prop("multiSelect", "boolean", "True to let the user pick more than one option."),
+                options);
+        Map<String, Object> questions = new LinkedHashMap<>();
+        questions.put("name", "questions");
+        questions.put("type", "array");
+        questions.put("minItems", 1);
+        questions.put("maxItems", 4);
+        questions.put("description", "1-4 questions submitted as one card.");
+        questions.put("items", question);
+        return new McpToolVO(com.aliyun.autowonder.conversation.ConversationQuestionToolService.TOOL_NAME,
+                "Ask the human user structured multiple-choice questions and wait for the answer. "
+                        + "Call this whenever you need a decision instead of guessing. Each question has a "
+                        + "header, question text and 2-4 options; set multiSelect to allow several choices. "
+                        + "The call blocks up to 300 seconds: on success it returns status=answered with "
+                        + "answers keyed q1..qN (single choice is a label, multiSelect is an array of labels); "
+                        + "status=declined, expired or canceled means no answers. Only available in interactive "
+                        + "conversations.",
+                schema(required("questions"), questions));
+    }
+
     private Map<String, Object> outputSchemaFor(String name) {
         return switch (name) {
             case LIST_TASK_DATA -> schema(required("items", "nextAfterId"),
@@ -6298,6 +6474,8 @@ public class McpToolService {
                     prop("executorOnline", "boolean",
                             "Whether the routed executor is online at the time of this call."),
                     prop("turnSubmitted", "boolean", "Whether this call submitted the first message."));
+            case ADD_WORKITEM_WATCHER, REMOVE_WORKITEM_WATCHER -> watchStateSchema();
+            case BATCH_ADD_WORKITEM_WATCHERS, BATCH_REMOVE_WORKITEM_WATCHERS -> watchBatchResultSchema();
             case UPLOAD_WORKITEM_DOCUMENT -> artifactSchema();
             case WORKITEM_CLI_UPLOAD_TOKEN -> schema(
                     prop("token", "string", "The awupload_ token; pass it to the CLI via AUTOWONDER_UPLOAD_TOKEN or --token."),
@@ -6690,6 +6868,15 @@ public class McpToolService {
                         prop("message", "string", "Localized explanation of why execution was not started.")),
                         "Execution interactions that were rejected without discarding the saved comment."),
                 timestampProp("gmtCreate", "Creation time."));
+    }
+
+    private Map<String, Object> watchBatchResultSchema() {
+        return schema(required("workitemId", "userIds", "watched", "watcherCount"),
+                prop("workitemId", "integer", "Workitem id."),
+                primitiveArrayProp("userIds", "integer",
+                        "Deduplicated target ids processed in this batch."),
+                prop("watched", "boolean", "Target watch state of this operation: true for batch add, false for batch remove."),
+                prop("watcherCount", "integer", "Valid watcher total after this batch; per-batch result, not a joint transaction across batches."));
     }
 
     private Map<String, Object> artifactSchema() {
@@ -7086,7 +7273,7 @@ public class McpToolService {
                 prop("agentId", "integer", "Owning digital worker id."),
                 nullableProp("agentName", "string", "Owning digital worker name."),
                 prop("name", "string", "Executor name."),
-                nullableProp("clientKind", "string", "Client kind, for example QODER_CLI or QODER_CN_CLI; "
+                nullableProp("clientKind", "string", "Client kind, for example QODER_CLI, CLAUDE_CODE or CODEX_CLI; "
                         + "null for legacy executors created before the kind became mandatory."),
                 prop("status", "string", "Live status driven by heartbeats: ONLINE, BUSY or OFFLINE."),
                 prop("dispatchable", "boolean", "Whether a new dispatch can be accepted right now based on the "
@@ -7126,10 +7313,10 @@ public class McpToolService {
                         "memoryModes", "defaultModel", "defaultCreateModel", "defaultReasoningEffort",
                         "defaultContextWindow", "defaultMemoryMode"),
                 prop("clientKind", "string", "Canonical client kind these options belong to."),
-                prop("provider", "string", "Runtime provider passed as --provider, for example qoder or qodercn."),
+                prop("provider", "string", "Runtime provider passed as --provider, for example qoder, claude or codex."),
                 arrayProp("models", selectOptionSchema(),
                         "Selectable models: the live provider catalog when a snapshot exists, "
-                                + "otherwise the built-in list the page also falls back to."),
+                                + "otherwise the built-in list the page also falls back to; empty for claude and codex."),
                 arrayProp("reasoningEfforts", selectOptionSchema(), "Selectable reasoning efforts."),
                 arrayProp("contextWindows", selectOptionSchema(), "Selectable context windows."),
                 arrayProp("memoryModes", selectOptionSchema(), "Selectable memory modes."),
@@ -8038,6 +8225,35 @@ public class McpToolService {
                             context.workspaceId(), workitem.getId(), failure);
         }
         return workitem;
+    }
+
+    /**
+     * 关注人代管工具专用（含单人与批量）的 id 严格取值：只接受原始值中的正原生整数（Integer/Long
+     * 与数值恰在 long 范围内的正 BigInteger），小数、数字字符串、布尔、null、对象、越界与非正数一律
+     * 按 MCP_TOOL_ARGUMENT_INVALID（27003）拒绝——不走全局 lng 的 Number.longValue 截断，防止
+     * 128.9→128 后操作错误的工单或错误的人。其他旧接口与全局解析保持不变。
+     */
+    private long requiredNativeLong(Map<String, Object> args, String key) {
+        Object value = args.get(key);
+        long id;
+        if (value instanceof Integer intValue) {
+            id = intValue;
+        } else if (value instanceof Long longValue) {
+            id = longValue;
+        } else if (value instanceof BigInteger bigValue) {
+            try {
+                // longValueExact：越界抛 ArithmeticException，绝不截断或回绕
+                id = bigValue.longValueExact();
+            } catch (ArithmeticException overflow) {
+                throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
+            }
+        } else {
+            throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
+        }
+        if (id <= 0) {
+            throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
+        }
+        return id;
     }
 
     private int integer(Map<String, Object> args, String key, int defaultValue) {

@@ -17,6 +17,28 @@ const traceFixture = (dispatchId: number, usage: Partial<RuntimeTraceTokenUsage>
   tokenUsage: { available: false, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, ...usage },
 });
 
+// jsdom 没有 PointerEvent 构造器，fireEvent.pointer* 会丢失坐标，用 MouseEvent 派生 pointer 事件
+function firePointer(type: 'pointerdown' | 'pointermove' | 'pointerup', target: HTMLElement, coords: { clientX?: number; clientY?: number } = {}) {
+  fireEvent(target, new MouseEvent(type, { bubbles: true, cancelable: true, ...coords }));
+}
+
+function stubMobileMatchMedia() {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('767.98px'),
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 beforeEach(() => {
   // ResizeObserver is a browser API missing only in jsdom; keep the stub test-local.
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
@@ -87,6 +109,27 @@ describe('formatDuration', () => {
 });
 
 describe('DeliveryProgress', () => {
+  it('hides the workbench sidebar by default on mobile', () => {
+    stubMobileMatchMedia();
+    const progress: DeliveryProgressModel = {
+      steps: [],
+      agents: [{
+        agentId: 41, agentName: '开发', status: 'active', durationMs: null,
+        steps: [{
+          stepId: 101, name: '开发', status: 'active', agentName: '开发', executorName: null,
+          error: null, subSteps: null, durationMs: null,
+          attempts: [{ dispatchId: 301, agentName: '开发', executorName: null, status: 'RUNNING', startedAt: null, durationMs: null }],
+        }],
+      }],
+    };
+    render(<DeliveryProgress progress={progress} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '查看执行' }));
+
+    const rail = within(screen.getByTestId('delivery-workbench')).getByRole('complementary', { hidden: true });
+    expect(rail).toHaveAttribute('hidden');
+  });
+
   it('follows the selected session in the workbench control history', async () => {
     const progress: DeliveryProgressModel = { steps: [], executions: [301, 302].map(dispatchId => ({
       dispatchId, agentId: 41, agentName: 'RD', executorName: null, status: 'PAUSED', startedAt: null, durationMs: null,
@@ -1407,6 +1450,55 @@ describe('DeliveryProgress', () => {
     vi.unstubAllGlobals();
   });
 
+  it('navigates same-suffix artifacts from the workbench artifact preview', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => new Response(
+      String(input) === '/api/artifacts/1/preview' ? '# Dev Summary\nPASS' : '# QA Report\nPASS', { status: 200 })));
+    server.use(http.get('/api/artifacts/:id/download', ({ params }) => HttpResponse.json({
+      success: true, code: '0', message: '', traceId: null,
+      data: params.id === '1' ? 'https://oss.example/dev-summary.md' : 'https://oss.example/qa-report.md',
+    })));
+    const progress: DeliveryProgressModel = {
+      steps: [],
+      agents: [{
+        agentId: 41,
+        agentName: 'Agent Dev',
+        status: 'finished',
+        durationMs: 120_000,
+        steps: [{
+          stepId: 101,
+          name: '编码实现',
+          status: 'done',
+          agentName: 'Agent Dev', executorName: null,
+          error: null,
+          subSteps: null,
+          durationMs: 120_000,
+          attempts: [
+            { dispatchId: 301, agentName: 'Agent Dev', executorName: null, status: 'SUCCEEDED', error: null, startedAt: null, durationMs: 120_000 },
+          ],
+        }],
+      }],
+    };
+    const artifacts: Artifact[] = [
+      { id: 1, workitemId: 100, dispatchId: 301, name: 'dev-summary.md', type: 'MARKDOWN', size: 1024, gmtCreate: '' },
+      { id: 2, workitemId: 100, dispatchId: 301, name: 'qa-report.md', type: 'MARKDOWN', size: 1024, gmtCreate: '' },
+    ];
+
+    render(<DeliveryProgress progress={progress} artifacts={artifacts} />);
+
+    await openArtifacts();
+    fireEvent.click(screen.getByText(/其他文件（/));
+    fireEvent.click(screen.getByRole('button', { name: '预览产物 dev-summary.md' }));
+
+    expect(await screen.findByRole('heading', { name: 'Dev Summary' })).toBeInTheDocument();
+    expect(screen.getByText('1 / 2')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '下一个' }));
+    expect(await screen.findByRole('heading', { name: 'QA Report' })).toBeInTheDocument();
+    expect(screen.getByText('2 / 2')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /下载/ })).toHaveAttribute('href', 'https://oss.example/qa-report.md');
+
+    vi.unstubAllGlobals();
+  });
+
   it('downloads agent artifacts without opening a popup tab', async () => {
     server.use(http.get('/api/artifacts/1/download', () => HttpResponse.json({
       success: true, code: '0', message: '', traceId: null, data: 'https://oss.example/dev-summary.md',
@@ -1683,7 +1775,6 @@ describe('DeliveryProgress', () => {
             sessionId: 's1', parentSessionId: null, status: 'INTERRUPTED',
             startedAt: '2026-07-30T10:00:00Z', endedAt: '2026-07-30T10:01:06Z', durationMs: 10000,
             tokenUsage: { available: true, inputTokens: 1700, outputTokens: 400, reasoningTokens: 80, cacheReadTokens: 400, cacheWriteTokens: 0, totalTokens: 2100, credits: 12.34 },
-            eventIds: [],
             boundaries: [
               { eventId: '302:1', kind: 'RESUMED', eventTime: '2026-07-30T10:00:00Z', label: 'RESUMED' },
               { eventId: '302:15', kind: 'INTERRUPTED', eventTime: '2026-07-30T10:01:06Z', label: 'INTERRUPTED · paused · checkpoint #18' },
@@ -1693,11 +1784,10 @@ describe('DeliveryProgress', () => {
               startedAt: '2026-07-30T10:01:01Z', endedAt: '2026-07-30T10:01:05Z', durationMs: 4000,
               prompt: 'Run the implementation tests', systemPrompt: 'Follow the worker SDLC',
               tokenUsage: { available: true, inputTokens: 500, outputTokens: 100, reasoningTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 600 },
-              eventIds: [],
               spans: [
-                { spanId: 't2:llm', parentSpanId: null, kind: 'LLM', name: 'gpt-5', status: 'COMPLETED', startedAt: '2026-07-30T10:01:01Z', endedAt: '2026-07-30T10:01:04Z', durationMs: 3000, model: 'gpt-5', inputSummary: null, outputSummary: null, errorCategory: null, tokenUsage: { available: true, inputTokens: 500, outputTokens: 100, reasoningTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 600 }, eventIds: [] },
-                { spanId: 'thinking-1', parentSpanId: 't2:llm', kind: 'THINKING', name: 'Thinking', status: 'COMPLETED', startedAt: '2026-07-30T10:01:01Z', endedAt: '2026-07-30T10:01:02Z', durationMs: 1000, model: 'gpt-5', inputSummary: null, outputSummary: null, errorCategory: null, tokenUsage: { available: false, inputTokens: 0, outputTokens: 0, reasoningTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 }, eventIds: [] },
-                { spanId: 'bash-1', parentSpanId: 't2', kind: 'BASH', name: 'bash', status: 'COMPLETED', startedAt: '2026-07-30T10:01:02Z', endedAt: '2026-07-30T10:01:03Z', durationMs: 1000, model: null, inputSummary: 'pnpm test', outputSummary: '26 passed', input: { command: 'pnpm test' }, output: '26 passed', errorCategory: null, tokenUsage: { available: false, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 }, eventIds: [] },
+                { spanId: 't2:llm', parentSpanId: null, kind: 'LLM', name: 'gpt-5', status: 'COMPLETED', startedAt: '2026-07-30T10:01:01Z', endedAt: '2026-07-30T10:01:04Z', durationMs: 3000, model: 'gpt-5', inputSummary: null, outputSummary: null, errorCategory: null, tokenUsage: { available: true, inputTokens: 500, outputTokens: 100, reasoningTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 600 } },
+                { spanId: 'thinking-1', parentSpanId: 't2:llm', kind: 'THINKING', name: 'Thinking', status: 'COMPLETED', startedAt: '2026-07-30T10:01:01Z', endedAt: '2026-07-30T10:01:02Z', durationMs: 1000, model: 'gpt-5', inputSummary: null, outputSummary: null, errorCategory: null, tokenUsage: { available: false, inputTokens: 0, outputTokens: 0, reasoningTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 } },
+                { spanId: 'bash-1', parentSpanId: 't2', kind: 'BASH', name: 'bash', status: 'COMPLETED', startedAt: '2026-07-30T10:01:02Z', endedAt: '2026-07-30T10:01:03Z', durationMs: 1000, model: null, inputSummary: 'pnpm test', outputSummary: '26 passed', input: { command: 'pnpm test' }, output: '26 passed', errorCategory: null, tokenUsage: { available: false, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 } },
               ],
             }],
           }],
@@ -1850,6 +1940,13 @@ describe('DeliveryProgress', () => {
     fireEvent.mouseDown(viewport, { button: 2, clientX: 100, clientY: 100 });
     fireEvent.mouseMove(viewport, { clientX: 200, clientY: 200 });
     expect(viewport).toHaveAttribute('data-pan', '204,12');
+    // 视口改挂 pointer 事件：触屏拖拽同样生效，pointerup 后移动不再平移（坐标按官方图几何重算）。
+    firePointer('pointerdown', viewport, { clientX: 100, clientY: 100 });
+    firePointer('pointermove', viewport, { clientX: 124, clientY: 116 });
+    expect(viewport).toHaveAttribute('data-pan', '216,16');
+    firePointer('pointerup', viewport, { clientX: 124, clientY: 116 });
+    firePointer('pointermove', viewport, { clientX: 300, clientY: 300 });
+    expect(viewport).toHaveAttribute('data-pan', '216,16');
 
     fireEvent.click(screen.getByLabelText('重置视图'));
     expect(viewport).toHaveAttribute('data-zoom', '1.00');
@@ -3568,5 +3665,71 @@ describe('DeliveryProgress artifact rows baseline', () => {
     expect(screen.getByRole('button', { name: '预览产物 missing.pdf' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '打开产物 artifacts/output/deliverables/a.md' }));
     expect(onPreview).toHaveBeenCalledWith(artifact, [artifact]);
+  });
+});
+
+describe('DeliveryProgress load failure', () => {
+  const step: DeliveryStep = {
+    stepId: 1,
+    name: '旧步骤',
+    status: 'active',
+    agentName: 'worker',
+    executorName: null,
+    error: null,
+    subSteps: null,
+    durationMs: 10_000,
+    attempts: null,
+  };
+
+  it('shows a load error with retry instead of the empty state or fallback steps', () => {
+    const retry = vi.fn();
+    render(<DeliveryProgress steps={[step]} progressError onRetryProgress={retry} />);
+
+    expect(screen.getByText('交付进度加载失败，请稍后重试。')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('尚未启动交付')).not.toBeInTheDocument();
+    expect(screen.queryByText('旧步骤')).not.toBeInTheDocument();
+    expect(screen.queryByText(/未执行|暂无执行/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the load failure state when restart records already name an agent', async () => {
+    server.use(http.get('/api/workitems/100/recovery', () => HttpResponse.json({
+      success: true, code: '0', message: '', traceId: 'trace-load-failure-restarts',
+      data: {
+        closed: false, canReopen: true, executions: [],
+        restarts: [{ restart_round: 1, status: 'FAILED', stop_reason: '数字员工未上线', agent_id: 43, agent_name: 'Chief of Staff', gmt_create: '2026-11-24T10:09:00Z' }],
+      },
+    })));
+    const retry = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeliveryProgress workitemId="100" progressError onRetryProgress={retry} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(queryClient.getQueryState(['workitem-recovery', '100'])?.status).toBe('success');
+      expect(screen.queryByTestId('delivery-rail')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('交付进度加载失败，请稍后重试。')).toBeInTheDocument();
+    expect(screen.queryByText(/未执行|暂无执行/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps old progress when only a refresh error is reported', () => {
+    render(<DeliveryProgress progress={{ steps: [step], agents: [] }} progressError />);
+
+    expect(screen.getByText('旧步骤')).toBeInTheDocument();
+    expect(screen.queryByText('交付进度加载失败，请稍后重试。')).not.toBeInTheDocument();
+  });
+
+  it('keeps the empty state when there is no error and no progress', () => {
+    render(<DeliveryProgress steps={[]} />);
+
+    expect(screen.getByText('尚未启动交付')).toBeInTheDocument();
+    expect(screen.queryByText('交付进度加载失败，请稍后重试。')).not.toBeInTheDocument();
   });
 });

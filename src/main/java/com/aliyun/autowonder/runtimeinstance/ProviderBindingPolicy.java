@@ -262,7 +262,7 @@ public class ProviderBindingPolicy {
             }
         }
         boolean local="local".equals(config.environmentRef().kind()) && "v1".equals(config.adapterContractVersion())
-                && Set.of("qoder","qodercn").contains(config.providerId());
+                && Set.of("qoder","qodercn","claude","codex").contains(config.providerId());
         return new Descriptor(config.providerId(),config.adapterContractVersion(),Set.of("task","conversation"),local);
     }
     public Long continuationOwner(AgentConversationDO conversation) {

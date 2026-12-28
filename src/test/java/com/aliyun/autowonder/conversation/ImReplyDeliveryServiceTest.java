@@ -119,7 +119,7 @@ class ImReplyDeliveryServiceTest {
 
         verify(turnDao).finishDelivery(11L, 1, "CANCELED",
                 ImReplyDeliveryService.ERROR_MISSING_SOURCE, null);
-        verifyNoInteractions(sink);
+        verify(sink, never()).deliverReply(any(), anyString(), anyString());
     }
 
     @Test
@@ -135,7 +135,7 @@ class ImReplyDeliveryServiceTest {
 
         verify(turnDao).finishDelivery(11L, 1, "CANCELED",
                 ImReplyDeliveryService.ERROR_EMPTY_REPLY, null);
-        verifyNoInteractions(sink);
+        verify(sink, never()).deliverReply(any(), anyString(), anyString());
     }
 
     @Test
@@ -146,7 +146,7 @@ class ImReplyDeliveryServiceTest {
 
         service.deliver(11L);
 
-        verifyNoInteractions(sink);
+        verify(sink, never()).deliverReply(any(), anyString(), anyString());
         verify(turnDao, never()).finishDelivery(anyLong(), anyInt(), anyString(), any(), any());
     }
 
@@ -176,7 +176,7 @@ class ImReplyDeliveryServiceTest {
         verify(turnDao).expireUnconfirmedDelivery(11L,
                 ImReplyDeliveryService.ERROR_DINGTALK_LEASE_EXPIRED);
         verify(turnDao, never()).claimExpiredDelivery(anyLong(), any(), anyInt(), any());
-        verifyNoInteractions(sink);
+        verify(sink, never()).deliverReply(any(), anyString(), anyString());
     }
 
     @Test

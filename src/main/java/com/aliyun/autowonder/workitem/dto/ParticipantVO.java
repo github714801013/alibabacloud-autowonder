@@ -15,6 +15,8 @@ public class ParticipantVO {
     private String displayId;
     private String role;
     private String roleName;
+    /** 数字人类型：STANDARD=标准数字人、PLATFORM=平台数字人（Chief）；人类为 null。 */
+    private String agentKind;
     private boolean isAgent;
     private boolean online;
     private String status;

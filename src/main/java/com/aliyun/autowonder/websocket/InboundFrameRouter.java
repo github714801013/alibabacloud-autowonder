@@ -34,6 +34,9 @@ public class InboundFrameRouter {
     private static final java.util.Set<String> DISPATCH_FRAME_TYPES = java.util.Set.of(
             "TASK_ADMISSION_READY", "TASK_ACK", "TASK_PROGRESS", "TASK_RESULT", "TASK_BUSY", "TASK_PAUSED",
             "TASK_PAUSE_FAILED", "TASK_GUIDANCE_ACK", "TASK_STEER_ACK", "ARTIFACT_UPLOADED", "TASK_HANDOFF");
+    // 对话帧按 turn 串行处理：既要保持事件与 ACK 的到达顺序，也不能让同步落库/等待占住 WebSocket 读线程。
+    private static final java.util.Set<String> CONVERSATION_TURN_FRAME_TYPES = java.util.Set.of(
+            "CONVERSATION_TURN_EVENT", "CONVERSATION_TURN_ACK", "CONVERSATION_ELICITATION_REPLY_ACK");
 
     private final DispatchService dispatchService;
     private final ArtifactService artifactService;
@@ -47,9 +50,11 @@ public class InboundFrameRouter {
     private final DispatchAiUsageService usageService;
     private final RuntimeMcpConnectionTestService runtimeMcpConnectionTestService;
     private final ExecutorService executorService;
+    private final ConversationEventIngressDedup ingressDedup = new ConversationEventIngressDedup();
     private ScheduledTaskCapabilityGuard capabilityGuard;
     @Autowired private com.aliyun.autowonder.dispatch.ManagedConversationReceiptService conversationReceipts;
     private ConversationTurnEventService conversationTurnEventService;
+    private com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue conversationTurnEventIngestQueue;
     private com.aliyun.autowonder.conversation.ConversationAnswerDeliveryService answerDeliveryService;
     @Autowired(required = false)
     public void setAnswerDeliveryService(com.aliyun.autowonder.conversation.ConversationAnswerDeliveryService service) {
@@ -69,6 +74,12 @@ public class InboundFrameRouter {
     @Autowired(required = false)
     public void setConversationTurnEventService(ConversationTurnEventService service) {
         this.conversationTurnEventService = service;
+    }
+
+    @Autowired(required = false)
+    public void setConversationTurnEventIngestQueue(
+            com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue queue) {
+        this.conversationTurnEventIngestQueue = queue;
     }
 
     @Autowired(required = false)
@@ -205,16 +216,82 @@ public class InboundFrameRouter {
             return;
         }
         long dispatchId = json.getLongValue("dispatchId");
-        if(dispatchId<=0 && es.getManagedPrincipal()!=null && json.getJSONObject("executionGrant")!=null) {
-            var fence=json.getJSONObject("executionGrant").getJSONObject("fence");
-            if(fence!=null) dispatchId=fence.getLongValue("dispatchId");
+        if (es.getManagedPrincipal() != null) {
+            if(dispatchId<=0 && json.getJSONObject("executionGrant")!=null) {
+                var fence=json.getJSONObject("executionGrant").getJSONObject("fence");
+                if(fence!=null) dispatchId=fence.getLongValue("dispatchId");
+            }
+            if (frameScheduler != null && dispatchId > 0 && DISPATCH_FRAME_TYPES.contains(type)) {
+                frameScheduler.dispatch(es, dispatchId, type, () -> routeManagedFrame(es, json));
+            // Legacy conversations keep reader-thread backpressure. Only authenticated
+            // managed Workers need this additional ordered admission/receipt lane.
+            } else if(frameScheduler!=null && json.getLongValue("turnId")>0 && (type.startsWith("CONVERSATION_TURN_") || "CONVERSATION_ELICITATION_REPLY_ACK".equals(type) || "TASK_ADMISSION_READY".equals(type))) {
+                frameScheduler.conversation(es,json.getLongValue("turnId"),type,()->routeManagedFrame(es,json));
+            } else {
+                routeManagedFrame(es, json);
+            }
+            return;
         }
-        if (frameScheduler != null && dispatchId > 0 && DISPATCH_FRAME_TYPES.contains(type)) {
-            frameScheduler.dispatch(es, dispatchId, type, () -> routeManagedFrame(es, json));
-        // Legacy conversations keep reader-thread backpressure. Only authenticated
-        // managed Workers need this additional ordered admission/receipt lane.
-        } else if(frameScheduler!=null && es.getManagedPrincipal()!=null && json.getLongValue("turnId")>0 && (type.startsWith("CONVERSATION_TURN_") || "CONVERSATION_ELICITATION_REPLY_ACK".equals(type) || "TASK_ADMISSION_READY".equals(type))) {
-            frameScheduler.conversation(es,json.getLongValue("turnId"),type,()->routeManagedFrame(es,json));
+        long turnId = json.getLongValue("turnId");
+        if (turnId > 0 && CONVERSATION_TURN_FRAME_TYPES.contains(type)) {
+            boolean asyncConversation = frameScheduler != null
+                    && ("CONVERSATION_TURN_EVENT".equals(type)
+                            || json.getIntValue("conversationDeliveryProtocolVersion") >= 1);
+            if (asyncConversation && executionOwnership != null
+                    && executionOwnership.isManagedBinding(es.getTenantId(), es.getExecutorId())) {
+                throw new SecurityException("managed session binding revoked");
+            }
+            // 满载时才预检 stale：在 ingressDedup.claim 前回执丢弃，不占去重键与队列且不关闭会话。
+            if (asyncConversation
+                    && "CONVERSATION_TURN_EVENT".equals(type)
+                    && conversationTurnEventService != null) {
+                long conversationId = json.getLongValue("conversationId");
+                int dispatchAttempt = json.getIntValue("dispatchAttempt");
+                // 缺 dispatchAttempt 或 conversationId 的事件同样由 isRejectable 判定无代次/无活跃轮次。
+                if (frameScheduler.isConversationQueueFull(es.getTenantId(), turnId)
+                        && conversationTurnEventService.isRejectable(es.getTenantId(),
+                                conversationId, turnId, dispatchAttempt)) {
+                    confirmConversationDelivery(es, json);
+                    return;
+                }
+            }
+            ConversationEventIngressDedup.Key dedupKey =
+                    conversationTurnEventService == null || !"CONVERSATION_TURN_EVENT".equals(type)
+                            ? null : ConversationEventIngressDedup.keyOf(es.getTenantId(), json);
+            if (dedupKey != null) {
+                // 执行器对未回执帧按 outbox 重发：已处理完成的直接回执丢弃，处理中的静默丢弃，
+                // 避免重复帧占满单轮串行队列触发 1013 关闭。
+                ConversationEventIngressDedup.Verdict verdict = ingressDedup.claim(dedupKey);
+                if (verdict == ConversationEventIngressDedup.Verdict.DONE) {
+                    confirmConversationDelivery(es, json);
+                    return;
+                }
+                if (verdict == ConversationEventIngressDedup.Verdict.IN_FLIGHT) {
+                    return;
+                }
+            }
+            if (asyncConversation) {
+                if (dedupKey != null) {
+                    frameScheduler.dispatchConversation(es, turnId, type, () -> routeFrame(es, json),
+                            () -> ingressDedup.abandon(dedupKey));
+                } else {
+                    frameScheduler.dispatchConversation(es, turnId, type, () -> routeFrame(es, json));
+                }
+            } else {
+                try {
+                    // Legacy conversations without the ordered delivery protocol keep reader-thread backpressure.
+                    routeManagedFrame(es, json);
+                } catch (RuntimeException failure) {
+                    if (dedupKey != null) ingressDedup.abandon(dedupKey);
+                    throw failure;
+                }
+            }
+        } else if (frameScheduler != null && dispatchId > 0 && DISPATCH_FRAME_TYPES.contains(type)) {
+            if (executionOwnership != null
+                    && executionOwnership.isManagedBinding(es.getTenantId(), es.getExecutorId())) {
+                throw new SecurityException("managed session binding revoked");
+            }
+            frameScheduler.dispatch(es, dispatchId, type, () -> routeFrame(es, json));
         } else {
             routeManagedFrame(es, json);
         }
@@ -533,6 +610,13 @@ public class InboundFrameRouter {
                 confirmConversationDelivery(es, json);
                 break;
             case "CONVERSATION_TURN_ACK":
+                if (conversationTurnEventIngestQueue != null
+                        && !conversationTurnEventIngestQueue.flushAndWait(es.getTenantId(),
+                        json.getLongValue("turnId"))) {
+                    log.warn("conversation turn ack deferred: pending events not persisted tenantId={} turnId={}",
+                            es.getTenantId(), json.getLongValue("turnId"));
+                    break;
+                }
                 if (answerDeliveryService != null) answerDeliveryService.turnTerminated(es.getTenantId(),es.getExecutorId(),
                         json.getLongValue("conversationId"),json.getLongValue("turnId"),json.getIntValue("dispatchAttempt"),json.getString("status"));
                 if (agentConversationService != null) {
@@ -557,20 +641,78 @@ public class InboundFrameRouter {
                 break;
             case "CONVERSATION_TURN_EVENT":
                 if (conversationTurnEventService != null) {
-                    if (json.getIntValue("conversationDeliveryProtocolVersion") == 1
-                            || (json.getIntValue("dispatchAttempt") > 0
-                            && ("status".equals(json.getString("eventType"))
-                            || (json.getString("eventType") != null && json.getString("eventType").startsWith("acp_elicitation"))))) {
+                    ConversationEventIngressDedup.Key dedupKey =
+                            ConversationEventIngressDedup.keyOf(es.getTenantId(), json);
+                    String eventType = json.getString("eventType");
+                    // 可靠事件按类型判定：状态心跳与交互请求必须先行落库；其余分片（含 protocol v1）
+                    // 只要求写入事件缓冲即确认，由消费者异步批量落库。
+                    boolean reliable = "status".equals(eventType)
+                            || (eventType != null && eventType.startsWith("acp_elicitation"));
+                    if (reliable) {
+                        long conversationId = json.getLongValue("conversationId");
+                        long turnId = json.getLongValue("turnId");
+                        int dispatchAttempt = json.getIntValue("dispatchAttempt");
+                        int chunkCount = json.getIntValue("chunkCount");
+                        String payloadFragment = json.getString("payloadFragment");
+                        boolean singleChunkStatus = "status".equals(eventType) && chunkCount <= 1;
+                        ConversationEventIngressDedup.StatusKey statusKey = "status".equals(eventType)
+                                ? ConversationEventIngressDedup.statusKeyOf(es.getTenantId(), conversationId,
+                                turnId, dispatchAttempt, es.getExecutorId())
+                                : null;
+                        // 相同轮次/代次/执行器重复发送的单分片 status 已无落库副作用，直接回执避免占用 DB/Redis 路径。
+                        if (singleChunkStatus
+                                && ingressDedup.isDuplicateStatus(statusKey, payloadFragment)) {
+                            confirmConversationDelivery(es, json);
+                            if (dedupKey != null) ingressDedup.finish(dedupKey);
+                            break;
+                        }
+                        // 事务外先拒收 stale/终态事件，避免为旧代次打开行锁和排空缓冲。
+                        if (conversationTurnEventService.isRejectable(es.getTenantId(), conversationId,
+                                turnId, dispatchAttempt)) {
+                            confirmConversationDelivery(es, json);
+                            if (dedupKey != null) ingressDedup.finish(dedupKey);
+                            break;
+                        }
+                        if (conversationTurnEventIngestQueue != null
+                                && !conversationTurnEventIngestQueue.flushAndWait(es.getTenantId(),
+                                turnId)) {
+                            log.warn("reliable conversation event deferred: pending events not persisted "
+                                            + "tenantId={} turnId={}",
+                                    es.getTenantId(), turnId);
+                            if (dedupKey != null) ingressDedup.abandon(dedupKey);
+                            break;
+                        }
                     conversationTurnEventService.persistReliableEvent(es.getTenantId(), es.getExecutorId(),
-                            json.getLongValue("conversationId"),
-                            json.getLongValue("turnId"),
-                            json.getIntValue("dispatchAttempt"),
+                            conversationId,
+                            turnId,
+                            dispatchAttempt,
                             json.getLongValue("eventSeq"),
                             json.getIntValue("chunkIndex"),
-                            json.getIntValue("chunkCount"),
-                            json.getString("eventType"),
-                            json.getString("payloadFragment"));
+                            chunkCount,
+                            eventType,
+                            payloadFragment);
+                        // 首帧或负载变化走完可靠落库后再更新去重缓存；多分片或非法负载会失效旧缓存。
+                        ingressDedup.rememberStatus(statusKey, payloadFragment, singleChunkStatus);
                         confirmConversationDelivery(es, json);
+                        if (dedupKey != null) ingressDedup.finish(dedupKey);
+                    } else if (conversationTurnEventIngestQueue != null) {
+                        boolean buffered = conversationTurnEventIngestQueue.offer(
+                                new com.aliyun.autowonder.conversation.ConversationTurnEventIngestQueue.Event(
+                                        es.getTenantId(), es.getExecutorId(),
+                                        json.getLongValue("conversationId"),
+                                        json.getLongValue("turnId"),
+                                        json.getIntValue("dispatchAttempt"),
+                                        json.getLongValue("eventSeq"),
+                                        json.getIntValue("chunkIndex"),
+                                        json.getIntValue("chunkCount"),
+                                        json.getString("eventType"),
+                                        json.getString("payloadFragment")), es);
+                        if (buffered) {
+                            confirmConversationDelivery(es, json);
+                            if (dedupKey != null) ingressDedup.finish(dedupKey);
+                        } else if (dedupKey != null) {
+                            ingressDedup.abandon(dedupKey);
+                        }
                     } else {
                     conversationTurnEventService.persistEvent(es.getTenantId(), es.getExecutorId(),
                             json.getLongValue("conversationId"),
@@ -581,6 +723,7 @@ public class InboundFrameRouter {
                             json.getIntValue("chunkCount"),
                             json.getString("eventType"),
                             json.getString("payloadFragment"));
+                    if (dedupKey != null) ingressDedup.finish(dedupKey);
                     }
                 }
                 break;

@@ -227,6 +227,30 @@ class GuidanceServiceTest {
     }
 
     @Test
+    void addCommentWithInteractionSavesCommentAndQueuesExplicitTargetInteraction() {
+        var saved = new CommentVO();
+        saved.setId(600L);
+        saved.setContentMd("@AW全栈开发 请执行");
+        when(workitemService.addComment(50L, saved.getContentMd(), List.of(), 100L, 7L)).thenReturn(saved);
+        when(dispatchDao.listByWorkitem(100L, 50L)).thenReturn(List.of());
+        DispatchDO interaction = dispatch(94L, "PENDING");
+        when(dispatchService.enqueueCommentInteraction(100L, 50L, 40013L, null, false,
+                811L, 701L, 7L)).thenReturn(interaction);
+
+        CommentVO result = service.addCommentWithInteraction(100, 50, saved.getContentMd(),
+                List.of(), List.of(40013L), 7);
+
+        assertEquals(600L, result.getId());
+        var order = inOrder(workitemService, guidanceDao, dispatchService);
+        order.verify(workitemService).addComment(50L, saved.getContentMd(), List.of(), 100L, 7L);
+        order.verify(guidanceDao).insert(argThat(row -> Long.valueOf(40013L).equals(row.getTargetAgentId())));
+        order.verify(dispatchService).enqueueCommentInteraction(100L, 50L, 40013L, null, false,
+                811L, 701L, 7L);
+        verify(guidanceDao).bindPendingDispatch(701L, 100L, 94L);
+        verify(workitemService, never()).getParticipants(anyLong(), anyLong());
+    }
+
+    @Test
     void closedDeliveryRewritesTheCommentConflictIntoAnActionableCode() {
         when(dispatchService.enqueueCommentInteraction(100L, 50L, 40013L, null, false,
                 811L, 701L, 7L)).thenThrow(closedDeliveryConflict());

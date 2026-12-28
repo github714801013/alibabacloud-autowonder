@@ -44,7 +44,7 @@ public final class QcaSchemaCapability {
                 while (rows.next()) {
                     String table = rows.getString(1), name = rows.getString(2);
                     columns.put(table + "." + name, new Column(table, name,
-                            rows.getString(3).toLowerCase(Locale.ROOT), "YES".equals(rows.getString(4))));
+                            normalizeType(rows.getString(3)), "YES".equals(rows.getString(4))));
                     if ("qca_binding_provision".equals(table) && "request_id".equals(name)
                             && !"utf8mb4_0900_bin".equals(rows.getString(5))) return false;
                 }
@@ -105,5 +105,10 @@ public final class QcaSchemaCapability {
 
     private boolean complete(Map<String, Column> columns) {
         return COLUMNS.stream().allMatch(column -> column.equals(columns.get(column.table() + "." + column.name())));
+    }
+
+    /** OceanBase 等 MySQL 兼容库的 COLUMN_TYPE 会保留整数显示宽度；归一化时保留 unsigned 等语义。 */
+    private static String normalizeType(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("^(bigint|int|tinyint)\\s*\\(\\d+\\)(?=\\s|$)", "$1");
     }
 }

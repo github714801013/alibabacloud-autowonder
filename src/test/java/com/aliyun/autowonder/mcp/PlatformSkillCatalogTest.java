@@ -61,7 +61,7 @@ class PlatformSkillCatalogTest {
         }
         var managed = byName.get("autowonder.create_managed_executor").getInputSchema();
         assertTrue(((List<?>)managed.get("required")).containsAll(List.of("runtimeInstanceId", "agentId", "provider", "config", "requestId")));
-        assertEquals(List.of("qoder", "qodercn", "qca"), ((Map<?,?>)((Map<?,?>)managed.get("properties")).get("provider")).get("enum"));
+        assertEquals(List.of("qoder", "qodercn", "qca", "claude", "codex"), ((Map<?,?>)((Map<?,?>)managed.get("properties")).get("provider")).get("enum"));
         assertEquals(List.of("executorId"), byName.get("autowonder.create_managed_executor").getOutputSchema().get("required"));
     }
 }

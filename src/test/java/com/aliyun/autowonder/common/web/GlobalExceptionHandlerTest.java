@@ -16,19 +16,45 @@ import com.aliyun.autowonder.workspace.WorkspaceService;
 import com.aliyun.autowonder.workspace.dto.WorkspaceVO;
 import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import org.apache.catalina.connector.ClientAbortException;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.validation.FieldError;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 
 class GlobalExceptionHandlerTest {
     private final GlobalExceptionHandler handler = new GlobalExceptionHandler();
@@ -36,6 +62,7 @@ class GlobalExceptionHandlerTest {
     @AfterEach
     void tearDown() {
         AutoWonderContext.destroy();
+        RequestContextHolder.resetRequestAttributes();
     }
 
     @Test
@@ -129,6 +156,213 @@ class GlobalExceptionHandlerTest {
         assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode());
         assertNotNull(response.getBody());
         assertEquals(ErrorCode.PARAM_INVALID.getCode(), response.getBody().getCode());
+    }
+
+    @Test
+    void clientAbortExceptionIsLoggedOnlyAtDebugWithoutErrorBody() {
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () ->
+                result[0] = handler.handleThrowable(new ClientAbortException("Connection reset by peer")));
+
+        assertNull(result[0]);
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.DEBUG
+                && event.getMessage().getFormattedMessage().contains("client disconnected")));
+        assertFalse(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR));
+    }
+
+    @Test
+    void committedResponseDisconnectIoExceptionIsLoggedOnlyAtDebugAwayFromError() {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/daemon/snapshot");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        response.setCommitted(true);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request, response));
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () ->
+                result[0] = handler.handleThrowable(new IOException("Broken pipe")));
+
+        assertNull(result[0]);
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.DEBUG
+                && event.getMessage().getFormattedMessage().contains("client disconnected")));
+        assertFalse(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR));
+    }
+
+    @Test
+    void uncommittedResponseIoExceptionRemainsUnexpectedSystemError() {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/daemon/snapshot");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        response.setCommitted(false);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request, response));
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () ->
+                result[0] = handler.handleThrowable(new IOException("disk full")));
+
+        assertNotNull(result[0]);
+        assertEquals(ErrorCode.SYSTEM_ERROR.getCode(), result[0].getCode());
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                && event.getMessage().getFormattedMessage().contains("unexpected exception")));
+    }
+
+    @Test
+    void nestedCauseChainClientAbortIsLoggedOnlyAtDebug() {
+        RuntimeException nested = new RuntimeException("outer",
+                new IllegalStateException("middle", new ClientAbortException("Connection reset by peer")));
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () -> result[0] = handler.handleThrowable(nested));
+
+        assertNull(result[0]);
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.DEBUG
+                && event.getMessage().getFormattedMessage().contains("client disconnected")));
+        assertFalse(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR));
+    }
+
+    @Test
+    void committedResponseNestedDisconnectIoExceptionIsLoggedOnlyAtDebug() {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/daemon/snapshot");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        response.setCommitted(true);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request, response));
+        RuntimeException nested = new RuntimeException(new IllegalStateException(
+                new IOException("Connection reset by peer")));
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () -> result[0] = handler.handleThrowable(nested));
+
+        assertNull(result[0]);
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.DEBUG));
+        assertFalse(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR));
+    }
+
+    @Test
+    void uncommittedResponseBrokenPipeIoExceptionRemainsUnexpectedSystemError() {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/daemon/snapshot");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        response.setCommitted(false);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request, response));
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () ->
+                result[0] = handler.handleThrowable(new IOException("Broken pipe")));
+
+        assertNotNull(result[0]);
+        assertEquals(ErrorCode.SYSTEM_ERROR.getCode(), result[0].getCode());
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                && event.getMessage().getFormattedMessage().contains("unexpected exception")));
+    }
+
+    @Test
+    void committedResponseRealIoExceptionRemainsUnexpectedSystemError() {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/daemon/snapshot");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        response.setCommitted(true);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request, response));
+        IOException realFailure = new IOException("disk full");
+        Result<Void>[] result = new Result[1];
+        List<LogEvent> events = captureLogs(Level.DEBUG, () ->
+                result[0] = handler.handleThrowable(realFailure));
+
+        assertNotNull(result[0]);
+        assertEquals(ErrorCode.SYSTEM_ERROR.getCode(), result[0].getCode());
+        assertTrue(events.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                && event.getMessage().getFormattedMessage().contains("unexpected exception")
+                && event.getThrown() == realFailure));
+    }
+
+    @Test
+    void mockMvcCommittedClientAbortDoesNotWriteTwiceOrLogResolverFailure() throws Exception {
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(new DisconnectController())
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        AtomicReference<MvcResult> result = new AtomicReference<>();
+        List<LogEvent> resolverLogs = captureLogs(ExceptionHandlerExceptionResolver.class, Level.DEBUG, () -> {
+            List<LogEvent> handlerLogs = captureLogs(GlobalExceptionHandler.class, Level.DEBUG, () ->
+                    result.set(performGet(mvc, "/committed-client-abort")));
+            assertTrue(handlerLogs.stream().anyMatch(event -> event.getLevel() == Level.DEBUG
+                    && event.getMessage().getFormattedMessage().contains("client disconnected")));
+            assertFalse(handlerLogs.stream().anyMatch(event -> event.getLevel() == Level.ERROR));
+        });
+
+        assertEquals(200, result.get().getResponse().getStatus());
+        assertEquals("partial", result.get().getResponse().getContentAsString());
+        assertFalse(resolverLogs.stream().anyMatch(event ->
+                (event.getLevel() == Level.WARN || event.getLevel() == Level.ERROR)
+                        && event.getMessage().getFormattedMessage().contains("Failure in @ExceptionHandler")));
+    }
+
+    @Test
+    void mockMvcCommittedIoDisconnectDoesNotWriteTwiceOrLogResolverFailure() throws Exception {
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(new DisconnectController())
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        AtomicReference<MvcResult> result = new AtomicReference<>();
+        List<LogEvent> resolverLogs = captureLogs(ExceptionHandlerExceptionResolver.class, Level.DEBUG, () -> {
+            List<LogEvent> handlerLogs = captureLogs(GlobalExceptionHandler.class, Level.DEBUG, () ->
+                    result.set(performGet(mvc, "/committed-io-disconnect")));
+            assertTrue(handlerLogs.stream().anyMatch(event -> event.getLevel() == Level.DEBUG
+                    && event.getMessage().getFormattedMessage().contains("client disconnected")));
+            assertFalse(handlerLogs.stream().anyMatch(event -> event.getLevel() == Level.ERROR));
+        });
+
+        assertEquals(200, result.get().getResponse().getStatus());
+        assertEquals("partial", result.get().getResponse().getContentAsString());
+        assertFalse(resolverLogs.stream().anyMatch(event ->
+                (event.getLevel() == Level.WARN || event.getLevel() == Level.ERROR)
+                        && event.getMessage().getFormattedMessage().contains("Failure in @ExceptionHandler")));
+    }
+
+    private static MvcResult performGet(MockMvc mvc, String path) {
+        try {
+            return mvc.perform(get(path)).andReturn();
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static List<LogEvent> captureLogs(Level level, Runnable action) {
+        return captureLogs(GlobalExceptionHandler.class, level, action);
+    }
+
+    private static List<LogEvent> captureLogs(Class<?> loggerType, Level level, Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(loggerType);
+        Level previous = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(level);
+        try {
+            action.run();
+            return new ArrayList<>(appender.events);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("global-exception-handler-test", null, PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
+    }
+
+    @Test
+    void missingRequiredParameterReturnsHttp400WithParameterInvalidCode() {
+        ResponseEntity<Result<Void>> response = handler.handleRequestBinding(
+                new MissingServletRequestParameterException("storeId", "long"));
+
+        assertErrorResponse(response, HttpStatus.BAD_REQUEST, ErrorCode.PARAM_INVALID);
+    }
+
+    @Test
+    void parameterTypeMismatchReturnsHttp400WithParameterInvalidCode() {
+        MethodArgumentTypeMismatchException error = new MethodArgumentTypeMismatchException(
+                "abc", long.class, "limit", null, new IllegalArgumentException("bad number"));
+
+        ResponseEntity<Result<Void>> response = handler.handleTypeMismatch(error);
+
+        assertErrorResponse(response, HttpStatus.BAD_REQUEST, ErrorCode.PARAM_INVALID);
     }
 
     @Test
@@ -338,5 +572,22 @@ class GlobalExceptionHandlerTest {
         assertFalse(response.getBody().isSuccess());
         assertEquals(errorCode.getCode(), response.getBody().getCode());
         assertEquals(errorCode.getMessage(), response.getBody().getMessage());
+    }
+
+    @RestController
+    private static final class DisconnectController {
+        @GetMapping("/committed-client-abort")
+        public void committedClientAbort(HttpServletResponse response) throws IOException {
+            response.getWriter().write("partial");
+            response.flushBuffer();
+            throw new ClientAbortException("Connection reset by peer");
+        }
+
+        @GetMapping("/committed-io-disconnect")
+        public void committedIoDisconnect(HttpServletResponse response) throws IOException {
+            response.getWriter().write("partial");
+            response.flushBuffer();
+            throw new IOException("Broken pipe");
+        }
     }
 }

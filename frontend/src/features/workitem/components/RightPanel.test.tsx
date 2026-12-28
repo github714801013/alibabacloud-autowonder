@@ -1,7 +1,7 @@
 import { MemoryRouter } from 'react-router-dom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ReactNode } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -19,6 +19,7 @@ vi.mock('../clarification/WorkitemClarificationPanel', () => ({
     onContextChange,
     headerPrefix,
     headerSuffix,
+    workitemTitle,
   }: {
     onAgentConfirmed?: () => void;
     fullscreen?: boolean;
@@ -30,12 +31,14 @@ vi.mock('../clarification/WorkitemClarificationPanel', () => ({
     }) => void;
     headerPrefix?: ReactNode;
     headerSuffix?: ReactNode;
+    workitemTitle?: string;
   }) => (
     <div
       data-testid="clarification-panel-stub"
       data-fullscreen={fullscreen ? 'true' : 'false'}
       data-initial-agent={initialAgentId == null ? '' : String(initialAgentId)}
       data-initial-conversation={initialConversationId == null ? '' : String(initialConversationId)}
+      data-workitem-title={workitemTitle ?? ''}
     >
       {headerPrefix}
       {headerSuffix}
@@ -65,6 +68,19 @@ function renderPanel(props: Partial<Parameters<typeof RightPanel>[0]> = {}) {
       />
     </QueryClientProvider></MemoryRouter>,
   ) };
+}
+
+function stubMobileMatchMedia() {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('767.98px'),
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
 }
 
 async function enterClarifyMode() {
@@ -200,6 +216,31 @@ it('replaces recovery diagnostics rather than accumulating them while switching 
     expect(within(workbench).getAllByText('recovery-302')).toHaveLength(1);
   }
   expect(reads).toBeGreaterThanOrEqual(4);
+});
+
+describe('RightPanel clarify mobile fullscreen', () => {
+  beforeEach(() => {
+    useAuthStore.getState().clear();
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'O', description: '' }, 'READ_WRITE');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('opens the clarification session fullscreen on mobile and hides the fullscreen toggle', async () => {
+    stubMobileMatchMedia();
+    renderPanel();
+
+    await userEvent.click(screen.getByRole('button', { name: /AI 需求澄清/ }));
+    const box = await screen.findByTestId('clarify-resize-box');
+
+    expect(box).toHaveStyle({ position: 'fixed', zIndex: 1000 });
+    expect(screen.getByTestId('clarification-panel-stub')).toHaveAttribute('data-fullscreen', 'true');
+    expect(screen.queryByRole('button', { name: '全屏' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '退出全屏' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '返回' })).toBeInTheDocument();
+  });
 });
 
 describe('RightPanel clarify fullscreen', () => {
@@ -374,6 +415,14 @@ describe('RightPanel clarify fullscreen', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByTestId('clarification-panel-stub')).toHaveAttribute('data-fullscreen', 'false');
+  });
+
+  it('passes the workitem title down to the clarification header', async () => {
+    renderPanel({ workitemTitle: '支持按执行器配置平台服务地址' });
+    await enterClarifyMode();
+
+    expect(screen.getByTestId('clarification-panel-stub'))
+      .toHaveAttribute('data-workitem-title', '支持按执行器配置平台服务地址');
   });
 });
 
@@ -617,7 +666,9 @@ describe('delivery progress failures', () => {
   it('shows a retry action after an initial failure', () => {
     const retry = vi.fn();
     renderPanel({ progressError: true, onRetryProgress: retry });
-    expect(screen.getByText('交付进度加载失败，请稍后重试。')).toBeInTheDocument();
+    expect(screen.getAllByText('交付进度加载失败，请稍后重试。')).toHaveLength(1);
+    expect(screen.queryByText('尚未启动交付')).not.toBeInTheDocument();
+    expect(screen.queryByText(/未执行|暂无执行/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
     expect(retry).toHaveBeenCalledTimes(1);
   });
@@ -625,6 +676,7 @@ describe('delivery progress failures', () => {
   it('explains that cached progress is stale after a refresh failure', () => {
     renderPanel({ progressError: true, progress: { steps: [], agents: [] } });
     expect(screen.getByText('交付进度更新失败，当前显示上次成功加载的数据。')).toBeInTheDocument();
+    expect(screen.queryByText('交付进度加载失败，请稍后重试。')).not.toBeInTheDocument();
     expect(screen.getByTestId('delivery-progress-card')).toBeInTheDocument();
   });
 });

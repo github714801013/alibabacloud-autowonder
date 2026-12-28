@@ -17,8 +17,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -38,6 +40,13 @@ public class WorkitemClarificationConversationService {
     private final ConversationCommandsService commandsService;
     private final ConversationExecutorRouter executorRouter;
     private final ClarificationAttachmentService attachmentService;
+
+    private ConversationAdmissionService admissionService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAdmissionService(ConversationAdmissionService admissionService) {
+        this.admissionService = admissionService;
+    }
 
     public WorkitemClarificationConversationService(AgentConversationDao convDao,
             AgentConversationTurnDao turnDao, AgentConversationService conversationService,
@@ -107,7 +116,11 @@ public class WorkitemClarificationConversationService {
                 pendingElicitationsQuietly(tenantId, conversationId),
                 commandsSnapshotQuietly(tenantId, conversationId));
         if (processing == null) {
-            vo.setPendingElicitations(List.of());
+            // 二次开发：平台提问卡超时后仍保持 PENDING，轮次结束也要回显供用户继续作答；
+            // 其余残留卡仍按上游口径隐藏。上游同步时保留。
+            vo.setPendingElicitations(vo.getPendingElicitations().stream()
+                    .filter(q -> ConversationQuestionToolService.isToolRequest(q.getRequestId()))
+                    .toList());
             Long userId = com.aliyun.autowonder.context.AutoWonderContext.get().getUserId();
             if (userId != null && userId > 0 && "ACTIVE".equals(conv.getStatus())) {
                 vo.setRecoverableTurnId(turnDao.recoverableTurnId(tenantId, conversationId, userId));
@@ -115,9 +128,13 @@ public class WorkitemClarificationConversationService {
         } else {
             Long active = processing.getId();
             Integer attempt = processing.getDispatchAttempt();
+            // 二次开发：平台提问卡超时后保持 PENDING，即使下一轮已开始处理也要继续回显供作答；
+            // 当前轮次出自己的卡时前端优先展示当前卡。上游同步时保留。
             vo.setPendingElicitations(vo.getPendingElicitations().stream()
-                    .filter(q -> active.equals(q.getTurnId()) && "PROCESSING".equals(vo.getProcessingStatus()))
-                    .filter(q -> attempt == null || q.getDispatchAttempt() == null || attempt.equals(q.getDispatchAttempt()))
+                    .filter(q -> ConversationQuestionToolService.isToolRequest(q.getRequestId())
+                            || (active.equals(q.getTurnId()) && "PROCESSING".equals(vo.getProcessingStatus())
+                                && (attempt == null || q.getDispatchAttempt() == null
+                                    || attempt.equals(q.getDispatchAttempt()))))
                     .toList());
         }
         vo.setTurnsHasMore(page.hasMore());
@@ -167,6 +184,7 @@ public class WorkitemClarificationConversationService {
                 .collect(Collectors.toList());
         Map<Long, List<ClarificationAttachmentVO>> attachmentsByTurn =
                 attachmentService.listByTurnIds(tenantId, conversationId, turnIds);
+        Set<Long> legacyTimeoutInboundIds = legacyTimeoutInboundIds(turns);
         return page.map(t -> ClarificationTurnVO.builder()
                         .id(t.getId())
                         .direction(t.getDirection())
@@ -174,10 +192,49 @@ public class WorkitemClarificationConversationService {
                         .contentHasMore(t.isContentHasMore())
                         .status(t.getStatus())
                         .error(t.getError())
-                        .display(ConversationTurnDisplay.project(CHANNEL, t.getSourceContext()))
+                        .display(turnDisplay(t, legacyTimeoutInboundIds.contains(t.getId())))
                         .attachments(attachmentsByTurn.getOrDefault(t.getId(), List.of()))
                         .gmtCreate(t.getGmtCreate())
                         .build());
+    }
+
+    /** 二次开发：系统等答超时结束的入站轮次不是用户撤回，向浏览器标注 QUESTION_EXPIRED；上游同步时保留。 */
+    private ConversationTurnDisplay turnDisplay(AgentConversationTurnDO turn, boolean legacyTimeoutInbound) {
+        ConversationTurnDisplay display = ConversationTurnDisplay.project(CHANNEL, turn.getSourceContext());
+        if (display == null && "IN".equals(turn.getDirection())
+                && "CANCELED".equalsIgnoreCase(turn.getStatus())
+                && (legacyTimeoutInbound || AgentConversationService.questionExpiryStop(turn) != null)) {
+            return new ConversationTurnDisplay(
+                    new ConversationTurnDisplay.Entry("QUESTION_EXPIRED", Map.of()), null);
+        }
+        return display;
+    }
+
+    /**
+     * 存量超时结束的入站轮次未持久化 stopped 标记，紧随其后的出站轮次已带 QUESTION_EXPIRED，
+     * 据此补出展示标记，避免历史记录仍显示为已撤回。
+     */
+    private Set<Long> legacyTimeoutInboundIds(List<AgentConversationTurnDO> turns) {
+        Set<Long> ids = new HashSet<>();
+        for (int i = 0; i + 1 < turns.size(); i++) {
+            AgentConversationTurnDO current = turns.get(i);
+            AgentConversationTurnDO next = turns.get(i + 1);
+            if (!"IN".equals(current.getDirection()) || !"CANCELED".equalsIgnoreCase(current.getStatus())
+                    || turnDisplay(current, false) != null || !"OUT".equals(next.getDirection())) {
+                continue;
+            }
+            ConversationTurnDisplay nextDisplay =
+                    ConversationTurnDisplay.project(CHANNEL, next.getSourceContext());
+            if (nextDisplay != null && (isQuestionExpired(nextDisplay.content())
+                    || isQuestionExpired(nextDisplay.error()))) {
+                ids.add(current.getId());
+            }
+        }
+        return ids;
+    }
+
+    private boolean isQuestionExpired(ConversationTurnDisplay.Entry entry) {
+        return entry != null && "QUESTION_EXPIRED".equals(entry.code());
     }
 
     /** 挂起卡片是辅助信息：失败降级为空列表，已有历史仍正常返回。 */
@@ -250,8 +307,12 @@ public class WorkitemClarificationConversationService {
         if (agent == null) {
             throw new KeyedIllegalArgumentException("conversation.agent_not_found", null, "agent not found");
         }
-        Long executorId = executorRouter.select(tenantId, agentId,
-                requireOnlineVersion(agent), null);
+        Long onlineVersionId = requireOnlineVersion(agent);
+        Long executorId = admissionService == null ? null
+                : admissionService.selectNewConversation(tenantId, agentId, onlineVersionId, false);
+        if (executorId == null) {
+            executorId = executorRouter.select(tenantId, agentId, onlineVersionId, null);
+        }
 
         AgentConversationDO conv = new AgentConversationDO();
         conv.setTenantId(tenantId);
@@ -265,6 +326,9 @@ public class WorkitemClarificationConversationService {
         conv.setStatus("ACTIVE");
         // 新建的空会话没有对话记录：不写 last_turn_at，默认会话选择只认「最近对话过」的会话。
         convDao.insert(conv);
+        if (executorId != null && admissionService != null) {
+            admissionService.recordBinding(tenantId, agentId, executorId);
+        }
 
         return toVO(conv, List.of());
     }
@@ -273,7 +337,7 @@ public class WorkitemClarificationConversationService {
     public void submitTurn(Long tenantId, Long workitemId, Long conversationId, Long userId,
             String content, String clientMessageId, List<Long> attachmentIds) {
         if (userId == null || userId <= 0) {
-            throw new BizException(ErrorCode.PARAM_INVALID);
+            throw new BizException(ErrorCode.UNAUTHORIZED);
         }
         AgentConversationDO conv = convDao.findById(tenantId, conversationId);
         if (conv == null) {
@@ -315,19 +379,13 @@ public class WorkitemClarificationConversationService {
             return;
         }
         AgentDO agent = agentDao.findById(conv.getAgentId());
-        Long onlineVersionId = requireOnlineVersion(agent);
-        boolean managedContinuation = executorRouter.isManagedContinuation(conv);
-        Long conversationVersionId = managedContinuation && conv.getAgentVersionId() != null
-                ? conv.getAgentVersionId() : onlineVersionId;
-        Long executorId = managedContinuation
-                ? executorRouter.selectContinuation(conv, false)
-                : executorRouter.select(tenantId, conv.getAgentId(), conversationVersionId, conv.getExecutorId());
-        if (executorId == null && !executorRouter.canQueueOnOwner(tenantId, conv.getAgentId(),
-                conversationVersionId, conv.getExecutorId(), false)) {
-            throw new BizException(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE);
-        }
+        Long executorId = requireDispatchableExecutor(tenantId, conv, agent);
         if (executorId != null && !executorId.equals(conv.getExecutorId())) {
+            boolean firstBinding = conv.getExecutorId() == null;
             convDao.updateExecutor(tenantId, conversationId, executorId);
+            if (firstBinding && admissionService != null) {
+                admissionService.recordBinding(tenantId, conv.getAgentId(), executorId);
+            }
         }
         List<Long> bindableIds = attachmentService.requireBindableIds(
                 tenantId, conversationId, userId, attachmentIds);
@@ -354,6 +412,50 @@ public class WorkitemClarificationConversationService {
             throw new KeyedIllegalArgumentException("conversation.workitem_mismatch", null, "conversation does not belong to this workitem");
         }
         conversationService.requestTurnCancel(tenantId, conversationId, turnId);
+    }
+
+    @Transactional
+    public void retryTurn(Long tenantId, Long workitemId, Long conversationId, Long turnId) {
+        AgentConversationDO conv = convDao.findById(tenantId, conversationId);
+        if (conv == null) {
+            throw new KeyedIllegalArgumentException("conversation.not_found", null, "conversation not found");
+        }
+        if (!CHANNEL.equals(conv.getChannel()) || !BIZ_REF_TYPE.equals(conv.getBizRefType())
+                || !workitemId.equals(conv.getBizRefId())) {
+            throw new KeyedIllegalArgumentException("conversation.workitem_mismatch", null, "conversation does not belong to this workitem");
+        }
+        // 与发送同一口径先判执行器：离线时直接报错，不让轮次脱离 FAILED。
+        requireDispatchableExecutor(tenantId, conv, agentDao.findById(conv.getAgentId()));
+        conversationService.retryTurn(tenantId, conversationId, turnId);
+    }
+
+    private Long requireDispatchableExecutor(Long tenantId, AgentConversationDO conv, AgentDO agent) {
+        Long onlineVersionId = requireOnlineVersion(agent);
+        if (executorRouter.isManagedContinuation(conv)) {
+            Long conversationVersionId = conv.getAgentVersionId() != null
+                    ? conv.getAgentVersionId() : onlineVersionId;
+            Long executorId = executorRouter.selectContinuation(conv, false);
+            if (executorId == null && !executorRouter.canQueueOnOwner(tenantId, conv.getAgentId(),
+                    conversationVersionId, conv.getExecutorId(), false)) {
+                throw new BizException(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE);
+            }
+            return executorId;
+        }
+        if (conv.getExecutorId() != null) {
+            // 会话硬绑自身执行器：在线但无剩余容量时入队，离线明确报错，不回落其他机器。
+            Long executorId = executorRouter.selectStrict(tenantId, conv.getAgentId(),
+                    onlineVersionId, conv.getExecutorId());
+            if (executorId == null && !executorRouter.canQueueOnOwner(tenantId, conv.getAgentId(),
+                    onlineVersionId, conv.getExecutorId(), false)) {
+                throw new BizException(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE);
+            }
+            return executorId;
+        }
+        Long executorId = executorRouter.select(tenantId, conv.getAgentId(), onlineVersionId, null);
+        if (executorId == null) {
+            throw new BizException(ErrorCode.CLARIFICATION_EXECUTOR_OFFLINE);
+        }
+        return executorId;
     }
 
     private Long requireOnlineVersion(AgentDO agent) {

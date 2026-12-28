@@ -1,24 +1,35 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { message } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactElement } from 'react';
 import { CommentInput } from './CommentInput';
 import { PartialDocumentUploadError } from '@/shared/lib/documentUpload';
 import type { Artifact } from '@/shared/types/workitem';
 
-const { mutate, upload } = vi.hoisted(() => ({ mutate: vi.fn(), upload: vi.fn() }));
+const { mutate, upload, mentionCandidates } = vi.hoisted(() => ({
+  mutate: vi.fn(),
+  upload: vi.fn(),
+  mentionCandidates: vi.fn(),
+}));
 
 vi.mock('../hooks', () => ({
   useAddComment: () => ({ mutate, isPending: false }),
   useUploadRequirementDocuments: () => ({ mutateAsync: upload, isPending: false }),
-  useMentionCandidates: () => ({ data: undefined }),
+  useMentionCandidates: () => ({ data: mentionCandidates() }),
 }));
 vi.mock('@/shared/auth/useAccessCommand', () => ({
   useAccessCommand: () => (_required: unknown, _action: string, command: () => unknown) => command(),
 }));
 
+function renderInput(ui: ReactElement) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return rtlRender(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
+}
+
 function setup() {
   const onTransition = vi.fn();
-  render(<CommentInput workitemId="43" mobile={{ onTransition }} participants={[
+  renderInput(<CommentInput workitemId="43" mobile={{ onTransition }} participants={[
     { userId: 7, name: '成员甲', role: 'DEV', roleName: '开发', isAgent: false, online: true },
     { userId: 9, name: '测试助手', role: 'QA', roleName: '测试', isAgent: true, online: true },
   ]} />);
@@ -34,6 +45,7 @@ const artifact = (name: string, id = 11): Artifact => ({
 describe('mobile activity composer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mentionCandidates.mockReset();
     vi.spyOn(message, 'error').mockImplementation(() => undefined as never);
     vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
   });
@@ -97,7 +109,7 @@ describe('mobile activity composer', () => {
   });
 
   it('keeps the full composer and keyboard submission without mobile controls', () => {
-    render(<CommentInput workitemId="43" />);
+    renderInput(<CommentInput workitemId="43" />);
     expect(screen.getByText(/平台限制 100 MB/)).toBeVisible();
     expect(screen.queryByRole('button', { name: '流转状态' })).toBeNull();
     const field = screen.getByRole('textbox');
@@ -169,5 +181,32 @@ describe('mobile activity composer', () => {
     expect(mutate.mock.calls[0][0].contentMd).toBe(
       'see attachments\n\n` requirements/a.md `\n\n` requirements/b.md `',
     );
+  });
+
+  it('inserts and registers a shortcut mention on mobile without auto-sending', async () => {
+    mentionCandidates.mockReturnValue([{
+      userId: 10036,
+      targetType: 'AGENT',
+      name: '项目经理',
+      role: 'AGENT',
+      roleName: '开发小队成员',
+      isAgent: true,
+      online: true,
+      agentKind: 'STANDARD',
+    }]);
+    const { field } = setup();
+
+    fireEvent.click(button('@项目经理'));
+
+    expect(field).toHaveValue('@项目经理 ');
+    expect(mutate).not.toHaveBeenCalled();
+    await waitFor(() => expect(field.selectionStart).toBe('@项目经理 '.length));
+
+    fireEvent.click(button('发送'));
+    expect(mutate.mock.calls[0][0]).toMatchObject({
+      workitemId: '43',
+      contentMd: '@项目经理',
+      targetAgentIds: [10036],
+    });
   });
 });

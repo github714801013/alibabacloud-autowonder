@@ -28,11 +28,18 @@ public class DiscussionService {
 
     public record MessageView(long id, String senderType, long senderId, String kind, String content,
             Long replyToId, String attachmentRefs, String clientMsgId, Long createdAt, boolean revoked,
-            List<Mention> mentions, String chiefAction) {
+            List<Mention> mentions, String chiefAction, String requestId) {
         public MessageView(long id, String senderType, long senderId, String kind, String content,
                 Long replyToId, String attachmentRefs, String clientMsgId, Long createdAt, boolean revoked) {
             this(id, senderType, senderId, kind, content, replyToId, attachmentRefs, clientMsgId, createdAt,
-                    revoked, List.of(), null);
+                    revoked, List.of(), null, null);
+        }
+
+        public MessageView(long id, String senderType, long senderId, String kind, String content,
+                Long replyToId, String attachmentRefs, String clientMsgId, Long createdAt, boolean revoked,
+                List<Mention> mentions, String chiefAction) {
+            this(id, senderType, senderId, kind, content, replyToId, attachmentRefs, clientMsgId, createdAt,
+                    revoked, mentions, chiefAction, null);
         }
     }
 
@@ -739,7 +746,8 @@ public class DiscussionService {
         return new MessageView(message.id(), message.senderType(), message.senderId(), message.kind(),
                 revoked ? null : message.content(), message.replyToId(), revoked ? null : message.attachmentRefs(),
                 message.clientMsgId(), message.createdAt() == null ? null : message.createdAt().getTime(), revoked,
-                revoked ? List.of() : parseMentions(message.mentions()), revoked ? null : message.chiefAction());
+                revoked ? List.of() : parseMentions(message.mentions()), revoked ? null : message.chiefAction(),
+                message.chiefRequestId());
     }
 
     private boolean validAgentMention(DiscussionDao.ChatAgent agent, Mention mention, String content) {

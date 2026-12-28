@@ -72,6 +72,7 @@ export interface DiscussionMessage {
   createdAt: number | null;
   revoked: boolean;
   mentions?: DiscussionMention[];
+  requestId?: string | null;
 }
 
 export interface DiscussionSearchResult {
@@ -289,7 +290,7 @@ export const discussionApi = {
     return response.data;
   },
   async chief(key: string, action: ChiefAction | 'SYNC_COMMENT', sourceMessageId?: number) {
-    const response = await apiClient.post<{ alreadySynced?: boolean }>(`/api/discussions/${encodeURIComponent(key)}/chief`, {
+    const response = await apiClient.post<{ alreadySynced?: boolean; pending?: boolean; requestId?: string }>(`/api/discussions/${encodeURIComponent(key)}/chief`, {
       action,
       ...(sourceMessageId ? { sourceMessageId } : {}),
       // Older tabs also sent SUMMARY for an ordinary mention. Mark deliberate selections.
@@ -298,7 +299,7 @@ export const discussionApi = {
     return response.data;
   },
   async agentReply(key: string, messageId: number, agentId: number) {
-    const response = await apiClient.post<DiscussionMessage>(
+    const response = await apiClient.post<DiscussionMessage | null>(
       `/api/discussions/${encodeURIComponent(key)}/messages/${messageId}/agents/${agentId}/reply`,
       {}, { timeout: CHIEF_REQUEST_TIMEOUT_MS },
     );

@@ -76,6 +76,11 @@ __pycache__/
 /deployments/
 /upgrade-info/
 
+# Local container deployment state and secrets
+/.env
+/.env.tmp.*
+/deploy/
+
 # Shared, disposable Skill dependencies (never deployment state)
 /skills/.autowonder-tools/
 
@@ -94,3 +99,6 @@ docs/superpowers/
 /docs/community/data/
 # Database backups written by docs/community/upgrade-db.sh
 /docs/community/backups/
+
+# docs/engineering 全部不托管
+docs/engineering/*

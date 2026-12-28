@@ -262,6 +262,44 @@ class RuntimeManagementServiceTest {
         req.setModel("changed");
         assertThrows(IllegalStateException.class,()->service.createBinding(actor,9,3,new RuntimeManagementService.CreateBinding("request-1",8,req,null,null,null,null)));
     }
+    @Test void managedCreateSupportsClaudeAndCodexWithCanonicalKindProviderIdentityAndStableReplay() throws Exception {
+        for (String[] entry : new String[][]{{" claude_code ", "CLAUDE_CODE", "claude"}, {"CODEX_CLI", "CODEX_CLI", "codex"}}) {
+            var row=row(9);row.setAdmissionState("OPEN");when(instances.findById(1L,9L)).thenReturn(row);when(instances.lockById(1L,9L)).thenReturn(row);
+            var agent=new AgentDO();agent.setId(8L);agent.setTenantId(1L);when(agents.findById(8L)).thenReturn(agent);
+            var req=new CreateExecutorRequest();req.setName("worker");req.setClientKind(entry[0]);
+            var issued=new IssuedExecutorVO();issued.setId(7L);issued.setToken("SECRET");
+            when(creator.create(8,req,1,3)).thenReturn(issued);when(providers.verified(any())).thenReturn(true);
+            when(jdbc.queryForList(anyString(),eq(1L),eq(9L),eq("request-1"))).thenReturn(List.of());
+            when(jdbc.update(anyString(),any(),any(),any(),any(),any(),any(),any())).thenReturn(1);when(instances.updateState(row,1L,2L)).thenReturn(1);
+            var result=service.createBinding(actor,9,3,new RuntimeManagementService.CreateBinding("request-1",8,req,null,null,null,null));
+            assertEquals(Map.of("executorId","7"),result);assertFalse(result.toString().contains("SECRET"));
+            assertEquals(entry[1],req.getClientKind());
+            assertEquals(3L,row.getDesiredRevision());assertEquals("CLOSED",row.getAdmissionState());
+            verify(providers).verified(argThat(c -> entry[2].equals(c.providerId()) && "local".equals(c.environmentRef().kind())));
+            verify(jdbc).update(anyString(),eq(9L),eq(entry[2]),contains("\"providerId\":\""+entry[2]+"\""),eq("request-1"),anyString(),eq(1L),eq(7L));
+            verify(creator).create(8,req,1,3);
+            String hash=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsBytes(req)));
+            when(jdbc.queryForList(anyString(),eq(1L),eq(9L),eq("request-1"))).thenReturn(List.of(Map.of("id",7L,"agent_id",8L,"name","worker","client_kind",entry[1],"runtime_binding_request_sha256",hash)));
+            assertEquals(result,service.createBinding(actor,9,3,new RuntimeManagementService.CreateBinding("request-1",8,req,null,null,null,null)));
+            verify(creator,times(1)).create(anyLong(),any(),anyLong(),anyLong());
+            req.setModel("changed");
+            assertThrows(IllegalStateException.class,()->service.createBinding(actor,9,3,new RuntimeManagementService.CreateBinding("request-1",8,req,null,null,null,null)));
+            reset(providers,creator,jdbc,instances,agents);
+        }
+    }
+
+    @Test void managedCreateRejectsNonCreatableKindsBeforeAnyWriteOrProviderLookup() {
+        var row=row(9);row.setAdmissionState("OPEN");when(instances.findById(1L,9L)).thenReturn(row);when(instances.lockById(1L,9L)).thenReturn(row);
+        var agent=new AgentDO();agent.setId(8L);agent.setTenantId(1L);when(agents.findById(8L)).thenReturn(agent);
+        for (String kind : List.of("CURSOR_CLI", "QODER_CLOUD_AGENT")) {
+            var req=new CreateExecutorRequest();req.setName("worker");req.setClientKind(kind);
+            var error=assertThrows(com.aliyun.autowonder.common.error.BizException.class,
+                    ()->service.createBinding(actor,9,3,new RuntimeManagementService.CreateBinding("request-1",8,req,null,null,null,null)));
+            assertEquals("17009",error.getCode(),kind);
+        }
+        verifyNoInteractions(providers,creator,jdbc);
+    }
+
     @Test void localControllerUsesTransactionalBeanWithoutQcaConfigurationAndRollsBack() {
         var db = new org.h2.jdbcx.JdbcDataSource();
         db.setURL("jdbc:h2:mem:local_route_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");

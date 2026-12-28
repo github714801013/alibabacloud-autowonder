@@ -5,11 +5,14 @@ import { server } from '@/test/mocks/server';
 import { summaryPage } from '@/test/mocks/handlers';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { message } from 'antd';
 import { MemoryRouter, useNavigate, useLocation } from 'react-router-dom';
 import { DisplayModeProvider, useDisplayMode } from '@/shared/layout/DisplayModeProvider';
 import { useAuthStore } from '@/shared/auth/store';
 import { i18n } from '@/shared/i18n';
+import { ApiError, ErrorCodes } from '@/shared/types/common';
 import { ChiefOfStaff, wideResizeExit } from './ChiefOfStaff';
+import { selectText, stubRangeRect } from '@/test/selection';
 import * as api from './api';
 import { buildExecutorLaunchCommand, type ExecutorLaunchCommandVO } from '@/features/executor/api';
 import {
@@ -306,6 +309,47 @@ describe('Chief of Staff', () => {
     expect(screen.getByRole('button', { name: '初始化工作空间' })).toBeDisabled();
     expect(api.sendMessage).not.toHaveBeenCalled();
     expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue('my draft');
+  });
+
+  it('sends the selected assistant reply as a markdown quote and clears it', async () => {
+    vi.mocked(api.getConversation).mockResolvedValue({
+      ...conversation,
+      turns: [{ id: 301, direction: 'OUT', content: '这是数字人的历史回复', status: 'COMPLETED', error: null, gmtCreate: '' }],
+    });
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    stubRangeRect();
+    const user = userEvent.setup(); mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    const reply = await screen.findByText('这是数字人的历史回复');
+
+    selectText(reply);
+    await user.click(screen.getByRole('button', { name: '引用此内容' }));
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), '继续说明');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+      100, '> 这是数字人的历史回复\n\n继续说明', expect.any(String), '/workitems/128'));
+    await waitFor(() => expect(screen.queryByText('引用内容')).not.toBeInTheDocument());
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue('');
+  });
+
+  it('sends the quote alone when the draft is empty', async () => {
+    vi.mocked(api.getConversation).mockResolvedValue({
+      ...conversation,
+      turns: [{ id: 301, direction: 'OUT', content: '这是数字人的历史回复', status: 'COMPLETED', error: null, gmtCreate: '' }],
+    });
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    stubRangeRect();
+    const user = userEvent.setup(); mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    const reply = await screen.findByText('这是数字人的历史回复');
+
+    selectText(reply);
+    await user.click(screen.getByRole('button', { name: '引用此内容' }));
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+      100, '> 这是数字人的历史回复', expect.any(String), '/workitems/128'));
   });
 
   it('retains a failed scenario as a draft and retries with the same message id', async () => {
@@ -1107,10 +1151,10 @@ it('renders seven and two answers under their IN turns after reload and never re
   for (const card of cards) expect(await screen.findAllByText(JSON.parse(card.answerJson).value)).toHaveLength(1);
 });
 
-it('restores expired original context without sending and respects Chief edit permissions and processing', async () => {
+it('opens an expired history question at the composer, sends selections as text and respects edit permissions', async () => {
   localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
   const expired = { requestId: 'expired', turnId: 200, mode: 'form', message: 'Expired question', requestedSchema: '{"type":"object","properties":{"value":{"type":"string","title":"Question detail"}}}', status: 'EXPIRED', gmtCreate: '' };
-  const data = { ...conversation, questionHistory: [expired], pendingElicitations: [{ ...expired, status: 'PENDING' }],
+  const data = { ...conversation, questionHistory: [expired],
     turns: [{ id: 200, direction: 'IN', content: 'Actual original request', status: 'CANCELED', error: null, gmtCreate: '' },
       { id: 201, direction: 'OUT', content: 'persisted fallback', status: 'CANCELED', error: null, gmtCreate: '', display: { content: { code: 'QUESTION_EXPIRED' as const, args: {} } } }] };
   vi.mocked(api.getConversation).mockResolvedValue(data);
@@ -1122,23 +1166,148 @@ it('restores expired original context without sending and respects Chief edit pe
   expect(screen.queryByTestId('elicitation-wizard-expired')).not.toBeInTheDocument();
   expect(screen.queryByText('persisted fallback')).not.toBeInTheDocument();
   await user.type(input, 'Keep this draft');
-  await user.click(restore); await user.click(restore);
-  expect((input as HTMLTextAreaElement).value).toContain('Keep this draft\n\n');
-  expect((input as HTMLTextAreaElement).value).toContain('Actual original request');
-  expect((input as HTMLTextAreaElement).value).toContain('Question detail');
-  expect((input as HTMLTextAreaElement).value.match(/Actual original request/g)).toHaveLength(1);
-  expect(api.sendMessage).not.toHaveBeenCalled(); expect(api.replyElicitation).not.toHaveBeenCalled();
+
+  // 打开编辑器不发送任何东西；编辑器出现在输入框上方，草稿原样保留。
+  await user.click(restore);
+  expect(screen.getByTestId('elicitation-wizard-expired')).toBeInTheDocument();
+  expect(input).toHaveValue('Keep this draft');
+  expect(api.sendMessage).not.toHaveBeenCalled();
+  expect(api.replyElicitation).not.toHaveBeenCalled();
+
+  await user.type(screen.getByTestId('elicitation-field-value'), '补充答案');
+  await user.click(screen.getByTestId('elicitation-submit-expired'));
+  await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+    100, 'Q1 Question detail：补充答案', expect.any(String), null));
+  expect(api.replyElicitation).not.toHaveBeenCalled();
+  await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-expired')).not.toBeInTheDocument());
+  expect(await screen.findByRole('textbox', { name: '输入消息' })).toHaveValue('Keep this draft');
+
   act(() => useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Project', description: '' }, 'READ_ONLY'));
-  expect(restore).toBeDisabled();
+  expect(screen.getByRole('button', { name: '继续回答' })).toBeDisabled();
   act(() => useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Project', description: '' }, 'ADMIN'));
   const query = clients[0].getQueryCache().findAll().find(q => q.state.data === data)!;
   act(() => clients[0].setQueryData(query.queryKey, { ...data, processingStatus: 'PROCESSING', processingTurnId: 202 }));
-  await waitFor(() => expect(restore).toBeDisabled());
+  await waitFor(() => expect(screen.getByRole('button', { name: '继续回答' })).toBeDisabled());
   act(() => clients[0].setQueryData(query.queryKey, data));
-  await waitFor(() => expect(restore).toBeEnabled());
-  await user.click(screen.getByRole('button', { name: '发送' }));
-  await waitFor(() => expect(api.sendMessage).toHaveBeenCalledOnce());
+  await waitFor(() => expect(screen.getByRole('button', { name: '继续回答' })).toBeEnabled());
+});
+
+it('keeps a timed-out live question editable and sends selections as a plain message', async () => {
+  localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+  const pending = { requestId: 'live-expired', turnId: 200, mode: 'form', message: 'Live question',
+    requestedSchema: '{"type":"object","properties":{"value":{"type":"string","title":"Answer","oneOf":[{"const":"A","title":"Option A"}]}}}',
+    status: 'PENDING', gmtCreate: '' };
+  vi.mocked(api.getConversation).mockResolvedValue({ ...conversation, acpInteractionSupported: true,
+    processingStatus: 'PROCESSING', processingTurnId: 200, pendingElicitations: [pending],
+    turns: [{ id: 200, direction: 'IN', content: 'Live IN', status: 'PROCESSING', error: null, gmtCreate: '' }] });
+  const row = (id: number, eventType: string, data: Record<string, unknown>) => ({ eventId: id, eventType,
+    dispatchAttempt: 1, eventSeq: id, occurredAt: '2026-01-01T00:00:00Z', state: 'READY', truncated: false,
+    detailAvailable: false, summary: '', contentLength: 1, totalSegments: 1, payload: JSON.stringify({ data }) });
+  server.use(http.get('/api/platform/conversations/100/turns/200/event-summaries', () => HttpResponse.json({
+    success: true, code: '0', data: summaryPage([
+      row(1, 'acp_elicitation', { requestId: pending.requestId, message: pending.message }),
+      row(2, 'acp_elicitation_resolved', { requestId: pending.requestId, action: 'cancel', status: 'EXPIRED' }),
+    ]),
+  })));
+
+  const user = userEvent.setup(); mount();
+  await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+  const wizard = await screen.findByTestId('elicitation-wizard-live-expired');
+  // 历史卡片仍标注已超时；保留的实时卡片本身不带该标记。
+  await screen.findByText('因长时间未回答而结束');
+  expect(wizard).not.toHaveTextContent('因长时间未回答而结束');
+
+  await user.click(screen.getByTestId('elicitation-option-value-0'));
+  await user.click(screen.getByTestId('elicitation-submit-live-expired'));
+  await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+    100, 'Q1 Answer：Option A', expect.any(String), null));
   expect(api.replyElicitation).not.toHaveBeenCalled();
+  await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-live-expired')).not.toBeInTheDocument());
+});
+
+it('does not let a read-only member submit a timed-out live question', async () => {
+  localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+  act(() => useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Project', description: '' }, 'READ_ONLY'));
+  const pending = { requestId: 'live-readonly', turnId: 200, mode: 'form', message: 'Read only question',
+    requestedSchema: '{"type":"object","properties":{"value":{"type":"string","title":"Answer","oneOf":[{"const":"A","title":"Option A"}]}}}',
+    status: 'PENDING', gmtCreate: '' };
+  vi.mocked(api.getConversation).mockResolvedValue({ ...conversation, acpInteractionSupported: true,
+    processingStatus: 'PROCESSING', processingTurnId: 200, pendingElicitations: [pending],
+    turns: [{ id: 200, direction: 'IN', content: 'Live IN', status: 'PROCESSING', error: null, gmtCreate: '' }] });
+  const row = (id: number, eventType: string, data: Record<string, unknown>) => ({ eventId: id, eventType,
+    dispatchAttempt: 1, eventSeq: id, occurredAt: '2026-01-01T00:00:00Z', state: 'READY', truncated: false,
+    detailAvailable: false, summary: '', contentLength: 1, totalSegments: 1, payload: JSON.stringify({ data }) });
+  server.use(http.get('/api/platform/conversations/100/turns/200/event-summaries', () => HttpResponse.json({
+    success: true, code: '0', data: summaryPage([
+      row(1, 'acp_elicitation', { requestId: pending.requestId, message: pending.message }),
+      row(2, 'acp_elicitation_resolved', { requestId: pending.requestId, action: 'cancel', status: 'EXPIRED' }),
+    ]),
+  })));
+
+  const user = userEvent.setup(); mount();
+  await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+  await screen.findByTestId('elicitation-wizard-live-readonly');
+  await screen.findByText('因长时间未回答而结束');
+
+  await user.click(screen.getByTestId('elicitation-option-value-0'));
+  expect(screen.getByTestId('elicitation-submit-live-readonly')).toBeDisabled();
+  expect(screen.getByTestId('elicitation-readonly-live-readonly'))
+    .toHaveTextContent('有工作空间写权限的成员可以回答。');
+  await user.click(screen.getByTestId('elicitation-submit-live-readonly'));
+  expect(api.sendMessage).not.toHaveBeenCalled();
+  expect(api.replyElicitation).not.toHaveBeenCalled();
+  expect(screen.getByTestId('elicitation-wizard-live-readonly')).toBeInTheDocument();
+});
+
+it('closes a timed-out live question without sending when skipped', async () => {
+  localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+  const pending = { requestId: 'skip-expired', turnId: 200, mode: 'form', message: 'Skip me',
+    requestedSchema: '{"type":"object","properties":{"value":{"type":"string","title":"Answer","oneOf":[{"const":"A","title":"Option A"}]}}}',
+    status: 'PENDING', gmtCreate: '' };
+  vi.mocked(api.getConversation).mockResolvedValue({ ...conversation, acpInteractionSupported: true,
+    processingStatus: 'PROCESSING', processingTurnId: 200, pendingElicitations: [pending],
+    turns: [{ id: 200, direction: 'IN', content: 'Live IN', status: 'PROCESSING', error: null, gmtCreate: '' }] });
+  const row = (id: number, eventType: string, data: Record<string, unknown>) => ({ eventId: id, eventType,
+    dispatchAttempt: 1, eventSeq: id, occurredAt: '2026-01-01T00:00:00Z', state: 'READY', truncated: false,
+    detailAvailable: false, summary: '', contentLength: 1, totalSegments: 1, payload: JSON.stringify({ data }) });
+  server.use(http.get('/api/platform/conversations/100/turns/200/event-summaries', () => HttpResponse.json({
+    success: true, code: '0', data: summaryPage([
+      row(1, 'acp_elicitation', { requestId: pending.requestId, message: pending.message }),
+      row(2, 'acp_elicitation_resolved', { requestId: pending.requestId, action: 'cancel', status: 'EXPIRED' }),
+    ]),
+  })));
+
+  const user = userEvent.setup(); mount();
+  await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+  await screen.findByTestId('elicitation-wizard-skip-expired');
+  await screen.findByText('因长时间未回答而结束');
+
+  await user.click(screen.getByTestId('elicitation-skip-skip-expired'));
+  await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-skip-expired')).not.toBeInTheDocument());
+  expect(api.sendMessage).not.toHaveBeenCalled();
+  expect(api.replyElicitation).not.toHaveBeenCalled();
+});
+
+it('falls back to a plain text message when a structured reply is rejected as no longer processing', async () => {
+  localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+  const pending = { requestId: 'stale-reply', turnId: 200, mode: 'form', message: 'Stale question',
+    requestedSchema: '{"type":"object","properties":{"value":{"type":"string","title":"Answer","oneOf":[{"const":"A","title":"Option A"}]}}}',
+    status: 'PENDING', gmtCreate: '' };
+  vi.mocked(api.getConversation).mockResolvedValue({ ...conversation, acpInteractionSupported: true, pendingElicitations: [pending],
+    turns: [{ id: 200, direction: 'IN', content: 'Take a decision', status: 'SUCCESS', error: null, gmtCreate: '' }] });
+  vi.mocked(api.replyElicitation).mockRejectedValue(new ApiError(
+    ErrorCodes.CONFLICT, 'elicitation turn is no longer processing', null));
+
+  const user = userEvent.setup(); mount();
+  await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+  await screen.findByTestId('elicitation-wizard-stale-reply');
+  await user.click(screen.getByTestId('elicitation-option-value-0'));
+  await user.click(screen.getByTestId('elicitation-submit-stale-reply'));
+
+  await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+    100, 'Q1 Answer：Option A', expect.any(String), null));
+  expect(api.replyElicitation).toHaveBeenCalledOnce();
+  await waitFor(() => expect(screen.queryByTestId('elicitation-wizard-stale-reply')).not.toBeInTheDocument());
 });
 
 it('suppresses a stale Chief wizard after live-only resolution and resets identity scope on conversation switch', async () => {
@@ -1229,7 +1398,7 @@ describe('Chief of Staff guided setup', () => {
     expect(await screen.findByText(/初始化请求已预填到输入框/)).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: '输入消息' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '停止回复' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '发送' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
   });
 
   it('prefills the initialization prompt and sends it with the reserved identity', async () => {
@@ -1574,5 +1743,399 @@ describe('Chief of Staff action plan timeline', () => {
   it('hides the pending notice for an archived conversation', async () => {
     await open({ archivedAt: '2026-01-01T00:00:00Z' }, [plan('5', 200, 'PENDING')]);
     expect(screen.queryByText(/条操作计划等待确认/)).not.toBeInTheDocument();
+  });
+});
+
+describe('Chief of Staff 运行中发送与排队可见', () => {
+  const inbound = (id: number, content: string, status: string): api.Conversation['turns'][number] =>
+    ({ id, direction: 'IN', content, status, error: null, gmtCreate: '' });
+  function activeConversation(
+    processingStatus: string,
+    processingTurnId: number | null,
+    turns: api.Conversation['turns'] = [inbound(200, 'Question', 'PROCESSING')],
+  ) {
+    return { ...conversation, cancelSupported: true, processingStatus, processingTurnId, turns } as api.Conversation;
+  }
+  async function openConversation(data: api.Conversation, visibleText: string) {
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValue(data);
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText(visibleText);
+    return user;
+  }
+
+  it('sends a follow-up while processing and renders it queued with the count', async () => {
+    const active = activeConversation('PROCESSING', 200);
+    const queued = { ...active, turns: [...active.turns, inbound(201, 'Follow-up', 'QUEUED')] } as api.Conversation;
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValueOnce(active).mockResolvedValue(queued);
+    const user = userEvent.setup(); mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText('Question');
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), 'Follow-up');
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(
+      100, 'Follow-up', expect.any(String), '/workitems/128'));
+    expect(await screen.findByText('排队中')).toBeInTheDocument();
+    expect(await screen.findByText('1 条排队中')).toBeInTheDocument();
+  });
+
+  it('counts queued inbound turns from the latest snapshot and hides at zero', async () => {
+    const queuedOnly = activeConversation('QUEUED', 201, [inbound(201, 'Queued one', 'QUEUED')]);
+    await openConversation(queuedOnly, 'Queued one');
+    expect(screen.getByText('排队中')).toBeInTheDocument();
+    expect(screen.getByText('1 条排队中')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
+    // 仅有排队轮次时不能出现「停止回复」，避免误撤队头。
+    expect(screen.queryByRole('button', { name: '停止回复' })).not.toBeInTheDocument();
+
+    const query = clients[0].getQueryCache().findAll().find(q => q.state.data === queuedOnly)!;
+    const queuedTurns = (count: number) => [
+      inbound(201, 'Queued one', 'QUEUED'),
+      inbound(202, 'Queued two', 'QUEUED'),
+      inbound(203, 'Queued three', 'QUEUED'),
+    ].slice(0, count);
+    act(() => clients[0].setQueryData(query.queryKey, { ...queuedOnly, turns: queuedTurns(2) }));
+    expect(await screen.findByText('2 条排队中')).toBeInTheDocument();
+    expect(screen.getAllByText('排队中')).toHaveLength(2);
+    act(() => clients[0].setQueryData(query.queryKey, { ...queuedOnly, turns: queuedTurns(3) }));
+    expect(await screen.findByText('3 条排队中')).toBeInTheDocument();
+    expect(screen.getAllByText('排队中')).toHaveLength(3);
+    // 队头开始执行后徽标与计数消失，消息本身仍只渲染一条。
+    act(() => clients[0].setQueryData(query.queryKey, {
+      ...queuedOnly, processingStatus: 'PROCESSING', turns: [inbound(201, 'Queued one', 'PROCESSING')],
+    }));
+    await waitFor(() => expect(screen.queryByText(/条排队中/)).not.toBeInTheDocument());
+    expect(screen.queryByText('排队中')).not.toBeInTheDocument();
+    expect(screen.getAllByText('Queued one')).toHaveLength(1);
+  });
+
+  it('shows send and stop together while processing and stops the current turn', async () => {
+    const active = activeConversation('PROCESSING', 200);
+    const user = await openConversation(active, 'Question');
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '停止回复' }));
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 200));
+  });
+
+  it('submits only once on a rapid double click', async () => {
+    const active = activeConversation('PROCESSING', 200);
+    let resolveSend: (() => void) | undefined;
+    vi.mocked(api.sendMessage).mockReturnValue(new Promise<void>(resolve => { resolveSend = resolve; }));
+    const user = await openConversation(active, 'Question');
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), 'Again');
+    const send = screen.getByRole('button', { name: '发送' });
+    fireEvent.click(send);
+    fireEvent.click(send);
+
+    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(1));
+    await act(async () => { resolveSend?.(); });
+  });
+
+  it('offers withdraw only on queued messages and cancels that turn', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+      inbound(202, 'Queued B', 'QUEUED'),
+    ]);
+    const user = await openConversation(active, 'Queued A');
+    const processingSection = screen.getByText('Question').closest('section') as HTMLElement;
+    const queuedSection = screen.getByText('Queued A').closest('section') as HTMLElement;
+    expect(within(processingSection).queryByRole('button', { name: '撤回' })).toBeNull();
+
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 201));
+    expect(api.cancelTurn).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Queued B')).toBeInTheDocument();
+  });
+
+  it('backfills the withdrawn content and focuses the composer without restoring attachments', async () => {
+    const content = '正文\n\n> 引用内容';
+    const queued = {
+      ...inbound(201, content, 'QUEUED'),
+      images: [{ id: 'img-1', name: 'shot.png', contentType: 'image/png', size: 12, url: 'https://example.test/shot.png' }],
+    };
+    const active = activeConversation('PROCESSING', 200, [inbound(200, 'Question', 'PROCESSING'), queued]);
+    const user = await openConversation(active, 'Question');
+
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+
+    const textbox = screen.getByRole('textbox', { name: '输入消息' });
+    await waitFor(() => expect(textbox).toHaveValue(content));
+    expect(document.activeElement).toBe(textbox);
+    expect(api.uploadImage).not.toHaveBeenCalled();
+    expect(document.querySelector('.aw-chief-composer img')).toBeNull();
+  });
+
+  it('clears an active quote card before backfilling the withdrawn content', async () => {
+    const content = '> 早前的引用\n\n排队正文';
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, content, 'QUEUED'),
+      { id: 300, direction: 'OUT', content: '这是数字人的历史回复', status: 'COMPLETED', error: null, gmtCreate: '' },
+    ]);
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValue(active);
+    stubRangeRect();
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    const reply = await screen.findByText('这是数字人的历史回复');
+    selectText(reply);
+    await user.click(screen.getByRole('button', { name: '引用此内容' }));
+    expect(screen.getByText('引用内容')).toBeInTheDocument();
+
+    const queuedSection = screen.getByText('排队正文').closest('section') as HTMLElement;
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue(content));
+    expect(screen.queryByText('引用内容')).not.toBeInTheDocument();
+  });
+
+  it('backfills the full withdrawn content when the history snapshot is truncated', async () => {
+    server.use(http.get('/api/platform/conversations/100/turns/201/content', () => HttpResponse.json({
+      success: true, code: '0', message: '', traceId: null,
+      data: { content: '完整原文', segmentIndex: 0, nextCursor: null, hasMore: false },
+    })));
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      { ...inbound(201, '截断的预览', 'QUEUED'), contentHasMore: true },
+    ]);
+    const user = await openConversation(active, 'Question');
+
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+
+    const textbox = screen.getByRole('textbox', { name: '输入消息' });
+    await waitFor(() => expect(textbox).toHaveValue('完整原文'));
+  });
+
+  it('does not backfill the withdrawn content after switching conversations', async () => {
+    const first = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+    ]);
+    const second = {
+      ...conversation, id: 101, title: 'Second conversation',
+      turns: [inbound(300, 'Second question', 'COMPLETED')],
+    } as api.Conversation;
+    vi.mocked(api.getConversation).mockImplementation(async id => id === 100 ? first : second);
+    vi.mocked(api.listConversations).mockResolvedValue([second]);
+    let releaseCancel: (() => void) | undefined;
+    vi.mocked(api.cancelTurn).mockReturnValue(new Promise<void>(resolve => { releaseCancel = resolve; }));
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    const user = userEvent.setup(); mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText('Queued A');
+    const queuedSection = screen.getByText('Queued A').closest('section') as HTMLElement;
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 201));
+
+    await user.click(screen.getByRole('button', { name: '历史会话' }));
+    await user.click(await screen.findByRole('button', { name: 'Second conversation' }));
+    await screen.findByText('Second question');
+    await user.type(screen.getByRole('textbox', { name: '输入消息' }), 'new draft');
+
+    await act(async () => { releaseCancel?.(); });
+
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue('new draft'));
+  });
+
+  it('keeps the queued message and shows a readable error when withdrawal fails', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+    ]);
+    vi.mocked(api.cancelTurn).mockRejectedValue(new Error('network down'));
+    const errorSpy = vi.spyOn(message, 'error').mockImplementation(() => undefined as unknown as ReturnType<typeof message.error>);
+    const user = await openConversation(active, 'Queued A');
+
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(errorSpy).toHaveBeenCalledWith('撤回失败，请重试'));
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toHaveValue('');
+    expect(screen.getByText('1 条排队中')).toBeInTheDocument();
+    errorSpy.mockRestore();
+  });
+
+  it('decrements the queued count from the refreshed detail snapshot after withdrawal', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+      inbound(202, 'Queued B', 'QUEUED'),
+    ]);
+    const afterWithdraw = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'CANCELED'),
+      inbound(202, 'Queued B', 'QUEUED'),
+    ]);
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValueOnce(active).mockResolvedValue(afterWithdraw);
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText('2 条排队中');
+
+    const queuedSection = screen.getByText('Queued A').closest('section') as HTMLElement;
+    await user.click(within(queuedSection).getByRole('button', { name: '撤回' }));
+
+    await waitFor(() => expect(screen.getByText('1 条排队中')).toBeInTheDocument());
+    expect(screen.queryByText('2 条排队中')).toBeNull();
+    expect(screen.getAllByRole('button', { name: '撤回' })).toHaveLength(1);
+    expect(screen.getByText('已撤回')).toBeInTheDocument();
+  });
+
+  it('stops only the processing turn and leaves queued messages alone', async () => {
+    const active = activeConversation('PROCESSING', 200, [
+      inbound(200, 'Question', 'PROCESSING'),
+      inbound(201, 'Queued A', 'QUEUED'),
+    ]);
+    const user = await openConversation(active, 'Question');
+
+    await user.click(screen.getByRole('button', { name: '停止回复' }));
+
+    await waitFor(() => expect(api.cancelTurn).toHaveBeenCalledWith(100, 200));
+    expect(api.cancelTurn).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Queued A')).toBeInTheDocument();
+  });
+
+  it('never offers stop or cancels anything while only queued turns exist', async () => {
+    const queuedOnly = activeConversation('QUEUED', 201, [inbound(201, 'Queued one', 'QUEUED')]);
+    await openConversation(queuedOnly, 'Queued one');
+
+    expect(screen.queryByRole('button', { name: '停止回复' })).toBeNull();
+    expect(api.cancelTurn).not.toHaveBeenCalled();
+  });
+});
+
+describe('Chief of Staff 权限与边界（验收 9 / 12）', () => {
+  const inbound = (id: number, content: string, status: string): api.Conversation['turns'][number] =>
+    ({ id, direction: 'IN', content, status, error: null, gmtCreate: '' });
+  const active = (overrides: Partial<api.Conversation>): api.Conversation =>
+    ({ ...conversation, ...overrides } as api.Conversation);
+
+  async function openWith(data: api.Conversation, visibleText: string) {
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockResolvedValue(data);
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+    await screen.findByText(visibleText);
+    return user;
+  }
+
+  it('disables the composer and queue actions with a reason for read-only members', async () => {
+    useAuthStore.getState().setCurrentWorkspace({ id: 1, name: 'Project', description: '' }, 'READ_ONLY');
+    stubRangeRect();
+    await openWith(active({
+      processingStatus: 'PROCESSING', processingTurnId: 200, cancelSupported: true,
+      turns: [
+        inbound(200, 'Question', 'PROCESSING'),
+        inbound(201, 'Queued A', 'QUEUED'),
+        { id: 300, direction: 'OUT', content: '这是数字人的历史回复', status: 'COMPLETED', error: null, gmtCreate: '' },
+      ],
+    }), 'Queued A');
+
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByText('当前工作空间为只读，无法发送消息')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '添加图片' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '停止回复' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '撤回' })).toBeNull();
+
+    // 引用也不可用：选中历史回复不出现引用操作。
+    selectText(screen.getByText('这是数字人的历史回复'));
+    expect(screen.queryByRole('button', { name: '引用此内容' })).toBeNull();
+  });
+
+  it('disables the composer and queue actions when the user is not the conversation owner', async () => {
+    await openWith(active({
+      owner: false,
+      processingStatus: 'PROCESSING', processingTurnId: 200, cancelSupported: true,
+      turns: [inbound(200, 'Question', 'PROCESSING'), inbound(201, 'Queued A', 'QUEUED')],
+    }), 'Queued A');
+
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByText('只有会话所有者可以发送消息')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '停止回复' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '撤回' })).toBeNull();
+  });
+
+  it('keeps the composer editable while the owner field has not loaded', async () => {
+    const user = await openWith(active({ turns: [inbound(200, 'Question', 'SUCCESS')] }), 'Question');
+    const input = screen.getByRole('textbox', { name: '输入消息' });
+    expect(input).toBeEnabled();
+
+    await user.type(input, 'Hello');
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+  });
+
+  it('disables the composer and shows the reason for an archived conversation', async () => {
+    await openWith(active({
+      archivedAt: '2026-01-01T00:00:00Z',
+      turns: [inbound(200, 'Question', 'SUCCESS')],
+    }), 'Question');
+
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByText('会话已归档 · 恢复后可继续提问')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('disables the composer and shows the reason when the conversation fails to load', async () => {
+    localStorage.setItem('chief-of-staff:7:1', JSON.stringify({ conversationId: 100 }));
+    vi.mocked(api.getConversation).mockRejectedValue(new Error('boom'));
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+
+    expect(await screen.findByText('对话加载失败 · 重试后可继续提问')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('disables the composer and shows the reason until setup is ready', async () => {
+    vi.mocked(api.setupStatus).mockResolvedValue({ ...ready, ready: false, skillsConfigured: false });
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole('button', { name: '打开 Chief of Staff' }));
+
+    expect(await screen.findByText('完成配置后即可开始对话')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: '输入消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('does not send empty or whitespace-only drafts', async () => {
+    const user = await openWith(active({ turns: [inbound(200, 'Question', 'SUCCESS')] }), 'Question');
+    const input = screen.getByRole('textbox', { name: '输入消息' });
+
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    await user.type(input, '   ');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('keeps send disabled while an image upload is in flight', async () => {
+    let resolveUpload: ((image: api.ConversationImage) => void) | undefined;
+    vi.mocked(api.uploadImage).mockReturnValue(new Promise(resolve => { resolveUpload = resolve; }));
+    const user = await openWith(active({ turns: [inbound(200, 'Question', 'SUCCESS')] }), 'Question');
+    const input = screen.getByRole('textbox', { name: '输入消息' });
+    fireEvent.paste(input, { clipboardData: { items: [], files: [new File(['png'], 'screenshot.png', { type: 'image/png' })] } });
+    await waitFor(() => expect(api.uploadImage).toHaveBeenCalled());
+    await user.type(input, 'Uploading');
+
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(api.sendMessage).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveUpload!({ id: 'image-1', name: 'screenshot.png', contentType: 'image/png', size: 8, url: 'https://example.test/1.png' });
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
   });
 });

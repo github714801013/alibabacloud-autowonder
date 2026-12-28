@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS agent_conversation_turn (
     delivery_status VARCHAR(32), delivery_attempt INT DEFAULT 0,
     delivery_available_at TIMESTAMP, delivery_error CLOB,
     last_dispatch_at TIMESTAMP, dispatch_attempt INT DEFAULT 0,
+    auto_redelivery_count INT DEFAULT 0,
     gmt_create TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (tenant_id, external_msg_id)
 );

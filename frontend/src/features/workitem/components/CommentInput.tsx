@@ -1,16 +1,20 @@
 import { i18n } from '@/shared/i18n';
 import { useTranslation } from 'react-i18next';
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type CSSProperties, type ChangeEvent, type KeyboardEvent } from 'react';
-import { Alert, Button, Input, Space, Spin, message } from 'antd';
+import { Alert, Button, Input, Select, Space, Spin, message } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { PaperClipOutlined } from '@ant-design/icons';
 import { AwStrokeIcon } from '@/shared/ui/AwStrokeIcon';
 import { MentionMenu, type MentionMenuRow, type MentionMenuSection } from '@/shared/ui/MentionMenu';
+import { useQuery } from '@tanstack/react-query';
 import { useAddComment, useMentionCandidates, useUploadRequirementDocuments } from '../hooks';
 import type { Artifact, Comment as WorkitemComment, Participant } from '@/shared/types/workitem';
 import { executionApprovalPath } from '../executionApproval';
 import { ApiError, ErrorCodes } from '@/shared/types/common';
 import { useAccessCommand } from '@/shared/auth/useAccessCommand';
+import { getAiCollaborationDefaults } from '@/features/settings/api';
+import { readLocalClarifyDefaults } from '@/features/settings/aiDefaults';
+import { renderPromptTemplate, resolvePromptTemplates } from '@/features/settings/clarificationPromptTemplates';
 import {
   DOCUMENT_ACCEPT_ATTRIBUTE, DOCUMENT_UPLOAD_MESSAGES, PartialDocumentUploadError, documentsFromDataTransfer,
   filesFromClipboard, pastedFileForUpload, transferContainsFiles, validateDocumentSelection,
@@ -60,6 +64,12 @@ function findActiveMentionQuery(value: string, caretIndex: number): string | nul
   return query;
 }
 
+// 名称边界判重：名称按字面转义，名称后不能紧跟字母/数字/下划线/#/-，避免包含关系误判。
+function findMentionMatch(value: string, name: string): RegExpExecArray | null {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`@${escaped}(?![\\p{L}\\p{N}_#-])`, 'u').exec(value);
+}
+
 /** Fills pending drafts with uploaded artifacts in order; already-uploaded drafts stay untouched. */
 function mergeUploadedArtifacts(drafts: CommentAttachmentDraft[], uploaded: readonly Artifact[]): CommentAttachmentDraft[] {
   let index = 0;
@@ -74,6 +84,7 @@ function mergeUploadedArtifacts(drafts: CommentAttachmentDraft[], uploaded: read
 export function CommentInput({ mobile, workitemId, participants = [], documents = [] }: CommentInputProps) {
   const { t } = useTranslation('workitem');
   const [content, setContent] = useState('');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | undefined>();
   const [targetAgentIds, setTargetAgentIds] = useState<number[]>([]);
   const [targetHumanIds, setTargetHumanIds] = useState<number[]>([]);
   const [selectedMentionNames, setSelectedMentionNames] = useState<Map<string, string>>(new Map());
@@ -88,6 +99,12 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
   const textAreaRef = useRef<TextAreaRef>(null);
   const { mutate, isPending } = useAddComment();
   const { data: mentionCandidates, isFetching: candidatesFetching } = useMentionCandidates(workitemId, debouncedMentionQuery);
+  // 快捷 @ 独立读取无查询词候选；null 与 '' 共享同一缓存键，且不回退到 participants。
+  const {
+    data: quickMentionCandidatesData,
+    isLoading: quickMentionCandidatesLoading,
+    isError: quickMentionCandidatesError,
+  } = useMentionCandidates(workitemId, null);
   const accessCommand = useAccessCommand();
   const uploadMutation = useUploadRequirementDocuments(workitemId);
   const [attachments, setAttachments] = useState<CommentAttachmentDraft[]>([]);
@@ -98,6 +115,43 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
   const [dragActive, setDragActive] = useState(false);
   const dragDepth = useRef(0);
   const busy = isPending || sending;
+
+  const aiDefaults = useQuery({
+    queryKey: ['ai-collaboration-defaults'],
+    queryFn: getAiCollaborationDefaults,
+    staleTime: 5 * 60_000,
+  });
+  // 本地模板覆盖仅对非所有者生效，且需空间配置查询成功后参与解析，与澄清面板保持一致。
+  const localClarifyDefaults = useMemo(
+    () => (aiDefaults.data?.owner ? {} : readLocalClarifyDefaults()),
+    [aiDefaults.data?.owner],
+  );
+  const builtinTemplateTexts = useMemo(() => ({
+    firstName: t('clarification.builtinFirstTemplateName'),
+    firstContent: t('clarification.bootstrapPrompt', { workitemId: '{{workitemId}}' }),
+    reclarifyName: t('clarification.builtinReclarifyTemplateName'),
+    reclarifyContent: t('clarification.reclarifyPrompt', { workitemId: '{{workitemId}}' }),
+  }), [t]);
+  const spacePromptTemplates = aiDefaults.data?.clarify?.promptTemplates;
+  const useLocalTemplateOverrides = aiDefaults.isSuccess && spacePromptTemplates !== undefined;
+  const resolvedTemplates = useMemo(
+    () => resolvePromptTemplates(
+      builtinTemplateTexts,
+      spacePromptTemplates,
+      useLocalTemplateOverrides ? localClarifyDefaults : {},
+    ),
+    [builtinTemplateTexts, spacePromptTemplates, useLocalTemplateOverrides, localClarifyDefaults],
+  );
+  const templateOptions = useMemo(() => {
+    const optionsOf = (kind: 'builtin' | 'custom') => resolvedTemplates.templates
+      .filter((template) => template.kind === kind)
+      .map((template) => ({ value: template.id, label: template.name }));
+    const custom = optionsOf('custom');
+    return [
+      { label: t('comment.builtinTemplateGroup'), options: optionsOf('builtin') },
+      ...(custom.length > 0 ? [{ label: t('comment.customTemplateGroup'), options: custom }] : []),
+    ];
+  }, [resolvedTemplates, t]);
 
   const selectFiles = (files: File[]) => {
     if (sendLock.current || isPending || files.length === 0) return;
@@ -148,6 +202,18 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     () => mentionCandidates ?? participants,
     [mentionCandidates, participants],
   );
+
+  // 快捷按钮严格使用候选响应中的 online/agentKind；不展示离线、在线未知、Chief 或人类成员。
+  const quickMentionCandidates = useMemo<Participant[]>(() => {
+    if (quickMentionCandidatesLoading || quickMentionCandidatesError) return [];
+    return (quickMentionCandidatesData ?? []).filter((candidate) => (
+      candidate.isAgent === true
+      && candidate.online === true
+      && candidate.agentKind === 'STANDARD'
+      && typeof candidate.name === 'string'
+      && candidate.name.trim().length > 0
+    ));
+  }, [quickMentionCandidatesData, quickMentionCandidatesError, quickMentionCandidatesLoading]);
 
   // 候选人请求按防抖合并；防抖窗口内 mentionOptions 继续用上一批候选人做本地过滤，菜单不会闪空。
   useEffect(() => {
@@ -289,6 +355,68 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     });
   };
 
+  // 已存在完整提及时不改正文，但仍登记目标并把光标移到匹配文本（含一个尾随空白）之后。
+  const insertQuickMention = (candidate: Participant) => {
+    if (busy) return;
+    const targetId = Number(candidate.userId);
+    const mentionText = `@${candidate.name}`;
+    const existing = findMentionMatch(content, candidate.name);
+    let nextValue = content;
+    let nextCaret: number;
+    if (existing) {
+      const matchEnd = existing.index + mentionText.length;
+      nextCaret = matchEnd + (/\s/.test(content.charAt(matchEnd)) ? 1 : 0);
+    } else {
+      const separator = content !== '' && !/\s$/.test(content) ? ' ' : '';
+      nextValue = `${content}${separator}${mentionText} `;
+      nextCaret = nextValue.length;
+    }
+
+    setContent(nextValue);
+    clearMentionQuery();
+    setActiveMentionIndex(0);
+    if (Number.isFinite(targetId)) {
+      setSelectedMentionNames((current) => {
+        const next = new Map(current);
+        next.set(`AGENT:${targetId}`, candidate.name);
+        return next;
+      });
+    }
+    syncSelectedMentions(nextValue);
+    if (Number.isFinite(targetId)) {
+      setTargetAgentIds((current) => current.includes(targetId) ? current : [...current, targetId]);
+    }
+
+    window.setTimeout(() => {
+      const textarea = textAreaRef.current?.resizableTextArea?.textArea;
+      textarea?.focus();
+      textarea?.setSelectionRange(nextCaret, nextCaret);
+    }, 0);
+  };
+
+  const quickMentionButtons = quickMentionCandidates.map((candidate) => (
+    <Button
+      key={candidate.userId}
+      size="small"
+      className="aw-cm-quick-mention"
+      disabled={busy}
+      onClick={() => insertQuickMention(candidate)}
+    >
+      {t('comment.mentionShortcut', { name: candidate.name })}
+    </Button>
+  ));
+
+  const handleTemplateSelect = (templateId: string) => {
+    const template = resolvedTemplates.templates.find((item) => item.id === templateId);
+    if (!template) return;
+    const nextValue = renderPromptTemplate(template.content, workitemId);
+    setSelectedTemplateId(templateId);
+    setContent(nextValue);
+    syncSelectedMentions(nextValue);
+    clearMentionQuery();
+    textAreaRef.current?.focus();
+  };
+
   const handleSend = () => {
     const trimmed = content.trim();
     if (sendLock.current || isPending || (!trimmed && attachments.length === 0)) return;
@@ -334,6 +462,7 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
             setAttachments([]);
             setDeliveryClosed(false);
             setContent('');
+            setSelectedTemplateId(undefined);
             setTargetAgentIds([]);
             setTargetHumanIds([]);
             setSelectedMentionNames(new Map());
@@ -505,6 +634,9 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
     <>
       {files}
       {uploadProgressText && <div className="aw-cm-input-hint" role="status">{uploadProgressText}</div>}
+      {quickMentionCandidates.length > 0 && (
+        <div className="aw-wi-quick-mentions">{quickMentionButtons}</div>
+      )}
       {menu}
       <div className="aw-wi-comment-line">
         <div className="aw-wi-comment-field">
@@ -582,10 +714,22 @@ export function CommentInput({ mobile, workitemId, participants = [], documents 
             <div style={{ position: 'relative' }}>{menu}{textarea}</div>
             {files}
             <div className="aw-cm-input-row">
+              <Select
+                size="small"
+                data-testid="comment-template-select"
+                aria-label={t('comment.insertTemplate')}
+                placeholder={t('comment.insertTemplate')}
+                value={selectedTemplateId}
+                onSelect={handleTemplateSelect}
+                options={templateOptions}
+                disabled={busy}
+                style={{ minWidth: 120, maxWidth: 180 }}
+              />
               <Button size="small" className="aw-card-head-btn" icon={<PaperClipOutlined />} disabled={busy}
                 onClick={openFiles}>
                 {t('comment.attachFiles')}
               </Button>
+              {quickMentionButtons}
               <span className="aw-cm-input-hint">
                 {uploadProgressText ?? t('comment.attachmentHint')}
               </span>

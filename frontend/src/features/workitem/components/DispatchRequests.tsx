@@ -25,7 +25,7 @@ const APPROVAL = 'APPROVAL';
 const PENDING = 'PENDING';
 const RESOLVED = 'RESOLVED';
 
-export function DispatchRequests({ workitemId, artifacts = [] }: { workitemId: string; artifacts?: Artifact[] }) {
+export function DispatchRequests({ workitemId, artifacts = [], poll = true }: { workitemId: string; artifacts?: Artifact[]; poll?: boolean }) {
   const { t } = useTranslation('workitem');
   const queryClient = useQueryClient();
   const access = useAccessCommand();
@@ -33,7 +33,8 @@ export function DispatchRequests({ workitemId, artifacts = [] }: { workitemId: s
   const { data = [], error } = useQuery<Request[]>({
     queryKey: key,
     queryFn: async () => (await apiClient.get<Request[]>(`/api/workitems/${workitemId}/dispatch-requests`)).data,
-    refetchInterval: 2000,
+    // 该接口不校验工单存在（缺失时返回空列表），停止轮询由父级按工单查询结果决定。
+    refetchInterval: () => (poll ? 2000 : false),
   });
   const pendingHumanIds = data.filter(r => r.status === 'PENDING').map(r => r.id).join(',');
   const previousPendingHumanIds = useRef('');

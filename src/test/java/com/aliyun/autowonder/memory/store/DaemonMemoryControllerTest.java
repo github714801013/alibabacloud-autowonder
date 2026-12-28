@@ -6,15 +6,25 @@ import com.aliyun.autowonder.memory.store.dto.MemoryMaintenanceLeaseRequest;
 import com.aliyun.autowonder.memory.store.dto.MemoryMaintenanceLeaseVO;
 import com.aliyun.autowonder.memory.store.dto.MemorySnapshotVO;
 import com.aliyun.autowonder.mcp.DispatchMcpTokenService;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.ResponseEntity;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 class DaemonMemoryControllerTest {
@@ -52,6 +62,85 @@ class DaemonMemoryControllerTest {
 
         assertEquals(401, response.getStatusCode().value());
         verifyNoInteractions(memories);
+    }
+
+    @Test
+    void snapshotLogsSizesAndDurationWithoutContentOrToken() {
+        MemorySnapshotVO snapshot = new MemorySnapshotVO("index界", List.of(
+                new MemorySnapshotVO.Store(1L, "agent", 2L, 3L, "READ_WRITE", List.of(
+                        new MemorySnapshotVO.Document("a.md", "hello", 1),
+                        new MemorySnapshotVO.Document("b.md", "界界", 1),
+                        new MemorySnapshotVO.Document("c.md", null, 1))),
+                new MemorySnapshotVO.Store(2L, "agent", 2L, 4L, "READ_WRITE", List.of(
+                        new MemorySnapshotVO.Document("d.md", "秘密正文", 1)))));
+        when(memories.snapshotForAgent(principal)).thenReturn(snapshot);
+        ResponseEntity<?>[] result = new ResponseEntity<?>[1];
+        List<LogEvent> events = captureInfo(() ->
+                result[0] = controller.snapshot(99L, "Bearer awdispatch_token"));
+
+        assertEquals(200, result[0].getStatusCode().value());
+        assertSame(snapshot, result[0].getBody());
+        String message = events.stream()
+                .filter(event -> event.getLevel() == Level.INFO)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .filter(text -> text.startsWith("memory snapshot served"))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(message.contains("memory snapshot served dispatchId=99 agentId=42 stores=2 documents=4 "
+                + "documentChars=11 documentBytes=23 composedIndexChars=6 composedIndexBytes=8 durationMs="));
+        assertTrue(message.matches(".*durationMs=\\d+$"));
+        assertFalse(message.contains("hello"));
+        assertFalse(message.contains("界界"));
+        assertFalse(message.contains("秘密正文"));
+        assertFalse(message.contains("awdispatch_token"));
+    }
+
+    @Test
+    void snapshotWithNullCollectionsLogsZeroSizesSafely() {
+        MemorySnapshotVO snapshot = new MemorySnapshotVO(null, null);
+        when(memories.snapshotForAgent(principal)).thenReturn(snapshot);
+        ResponseEntity<?>[] result = new ResponseEntity<?>[1];
+        List<LogEvent> events = captureInfo(() ->
+                result[0] = controller.snapshot(99L, "Bearer awdispatch_token"));
+
+        assertEquals(200, result[0].getStatusCode().value());
+        assertSame(snapshot, result[0].getBody());
+        assertTrue(events.stream()
+                .filter(event -> event.getLevel() == Level.INFO)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .anyMatch(text -> text.contains("memory snapshot served dispatchId=99 agentId=42 stores=0 "
+                        + "documents=0 documentChars=0 documentBytes=0 composedIndexChars=0 composedIndexBytes=0 "
+                        + "durationMs=")));
+    }
+
+    private static List<LogEvent> captureInfo(Runnable action) {
+        Logger logger = (Logger) LogManager.getLogger(DaemonMemoryController.class);
+        Level previous = logger.getLevel();
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            action.run();
+            return new ArrayList<>(appender.events);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
+    }
+
+    private static final class CapturingAppender extends AbstractAppender {
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturingAppender() {
+            super("daemon-memory-controller-test", null, PatternLayout.createDefaultLayout(), true, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
     }
 
     @Test
