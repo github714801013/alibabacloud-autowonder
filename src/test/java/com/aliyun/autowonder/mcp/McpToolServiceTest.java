@@ -2627,18 +2627,23 @@ class McpToolServiceTest {
     }
 
     @Test
-    void startWorkitemClarificationAllowsScheduledTaskRunDispatchAsOwner() {
+    void startWorkitemClarificationAllowsScheduledTaskRunWithWorkitemCreatorInitiator() {
         var launch = mock(WorkitemClarificationLaunchService.class);
         ReflectionTestUtils.setField(service, "workitemClarificationLaunchService", launch);
         var scheduled = dispatch(321L, WORKSPACE_ID, 99L, 40014L);
         scheduled.setSourceType(ExecutionSourceType.SCHEDULED_TASK_RUN.name());
         when(dispatchDao.findById(321L)).thenReturn(scheduled);
+        var workitem = new WorkitemDO();
+        workitem.setId(503L);
+        workitem.setTenantId(WORKSPACE_ID);
+        workitem.setCreatorId(42L);
+        when(taskDataOwners.findById(503L)).thenReturn(workitem);
         var caller = new McpAccessTokenService.Principal(
                 WORKSPACE_ID, USER_ID, -321L, WorkspaceAccessLevel.READ_WRITE,
                 McpAccessTokenService.CredentialType.DISPATCH);
         var launched = ClarificationLaunchVO.builder().conversationId(79L).agentId(5L).agentName("Bot")
                 .status("ACTIVE").executorOnline(true).turnSubmitted(true).build();
-        when(launch.start(WORKSPACE_ID, 503L, 5L, USER_ID, "nightly prompt",
+        when(launch.start(WORKSPACE_ID, 503L, 5L, 42L, "nightly prompt",
                 "small-clarify-503-5", null)).thenReturn(launched);
 
         Object result = call(caller, "autowonder.start_workitem_clarification",
@@ -2646,8 +2651,36 @@ class McpToolServiceTest {
                         "clientMessageId", "small-clarify-503-5"));
 
         assertSame(launched, result);
-        verify(launch).start(WORKSPACE_ID, 503L, 5L, USER_ID, "nightly prompt",
+        verify(launch).start(WORKSPACE_ID, 503L, 5L, 42L, "nightly prompt",
                 "small-clarify-503-5", null);
+    }
+
+    @Test
+    void startWorkitemClarificationScheduledTaskRunFallsBackToTaskOwnerWhenCreatorIsUnavailable() {
+        var launch = mock(WorkitemClarificationLaunchService.class);
+        ReflectionTestUtils.setField(service, "workitemClarificationLaunchService", launch);
+        var scheduled = dispatch(322L, WORKSPACE_ID, 99L, 40014L);
+        scheduled.setSourceType(ExecutionSourceType.SCHEDULED_TASK_RUN.name());
+        when(dispatchDao.findById(322L)).thenReturn(scheduled);
+        var workitem = new WorkitemDO();
+        workitem.setId(504L);
+        workitem.setTenantId(WORKSPACE_ID);
+        when(taskDataOwners.findById(504L)).thenReturn(workitem);
+        var caller = new McpAccessTokenService.Principal(
+                WORKSPACE_ID, USER_ID, -322L, WorkspaceAccessLevel.READ_WRITE,
+                McpAccessTokenService.CredentialType.DISPATCH);
+        var launched = ClarificationLaunchVO.builder().conversationId(80L).agentId(5L).agentName("Bot")
+                .status("ACTIVE").executorOnline(true).turnSubmitted(true).build();
+        when(launch.start(WORKSPACE_ID, 504L, 5L, USER_ID, "nightly prompt",
+                "small-clarify-504-5", null)).thenReturn(launched);
+
+        Object result = call(caller, "autowonder.start_workitem_clarification",
+                Map.of("id", 504L, "agentId", 5L, "content", "nightly prompt",
+                        "clientMessageId", "small-clarify-504-5"));
+
+        assertSame(launched, result);
+        verify(launch).start(WORKSPACE_ID, 504L, 5L, USER_ID, "nightly prompt",
+                "small-clarify-504-5", null);
     }
 
     @Test

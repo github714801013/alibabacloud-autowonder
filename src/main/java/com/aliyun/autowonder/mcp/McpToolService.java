@@ -1496,8 +1496,10 @@ public class McpToolService {
                         "Start the AI requirement-clarification conversation of one workitem for one digital worker, "
                                 + "reusing that agent's latest conversation on the workitem, and optionally submit the "
                                 + "first message so an external system no longer has to open the page and send it "
-                                + "manually. A scheduled task run may start it as the task owner; a workitem dispatch "
-                                + "credential may not. It never starts delivery: assignment and the clarification answers stay "
+                                + "manually. A scheduled task run may start it as the workitem creator so replies and "
+                                + "question notifications go to that creator, falling back to the task owner when "
+                                + "the creator is unavailable; a workitem dispatch credential may not. It never starts "
+                                + "delivery: assignment and the clarification answers stay "
                                 + "manual. Repeating the same clientMessageId does not deliver the message twice. "
                                 + "Returns the conversation id and whether the first message was submitted.",
                         schema(required("id", "agentId"),
@@ -3900,15 +3902,31 @@ public class McpToolService {
                 yield commentPage(comments, safeArgs);
             }
             case START_WORKITEM_CLARIFICATION -> {
-                // 工单交付派发凭据代表数字人任务，不能代替真实用户发起澄清会话；定时任务运行由任务所有者显式配置，可按所有者身份发起。
-                if ((isDispatchCredential(context)
-                        && requireDispatchOwner(context).executionSourceType() != ExecutionSourceType.SCHEDULED_TASK_RUN)
-                        || workitemClarificationLaunchService == null) {
+                // 二次开发：工单交付派发凭据不能代替真实用户发起澄清会话；定时任务运行以工单创建人作为启动人，
+                // 保证澄清回复与待回答推送和工单创建人一致，创建人缺失时回退任务所有者。上游同步时保留。
+                boolean scheduledRun = false;
+                if (isDispatchCredential(context)) {
+                    scheduledRun = requireDispatchOwner(context).executionSourceType()
+                            == ExecutionSourceType.SCHEDULED_TASK_RUN;
+                    if (!scheduledRun) {
+                        throw new BizException(ErrorCode.NO_PERMISSION);
+                    }
+                }
+                if (workitemClarificationLaunchService == null) {
                     throw new BizException(ErrorCode.NO_PERMISSION);
                 }
+                long workitemId = requiredLong(safeArgs, "id");
+                long agentId = requiredLong(safeArgs, "agentId");
+                long initiatorId = context.userId();
+                if (scheduledRun) {
+                    var workitem = taskDataOwners.findById(workitemId);
+                    if (workitem != null && Objects.equals(workitem.getTenantId(), context.workspaceId())
+                            && workitem.getCreatorId() != null && workitem.getCreatorId() > 0) {
+                        initiatorId = workitem.getCreatorId();
+                    }
+                }
                 ClarificationLaunchVO launched = workitemClarificationLaunchService.start(
-                        context.workspaceId(), requiredLong(safeArgs, "id"),
-                        requiredLong(safeArgs, "agentId"), context.userId(),
+                        context.workspaceId(), workitemId, agentId, initiatorId,
                         str(safeArgs, "content"), str(safeArgs, "clientMessageId"),
                         optionalPositiveLongList(safeArgs, "attachmentIds"));
                 yield launched;
