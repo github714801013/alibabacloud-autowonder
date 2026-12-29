@@ -16,6 +16,7 @@
 | 工作项协作 | `autowonder.watch_workitem`（`action=watch\|unwatch`） | READ_ONLY | `WorkitemWatcherService` |
 | 工作项协作 | `autowonder.list_workitem_watchers` | READ_ONLY | `WorkitemWatcherService` |
 | 工作项协作 | `autowonder.get_workitem_timeline` | READ_ONLY | `WorkitemService.getUnifiedTimeline` + `GuidanceService` |
+| 工作项协作 | `autowonder.get_workitem_clarifications` | READ_ONLY | `WorkitemClarificationConversationService.getLatestConversation` |
 | 工作项协作 | `autowonder.get_workitem_participants` | READ_ONLY | `WorkitemService.getParticipants` |
 | 工作项协作 | `autowonder.get_workitem_delivery_progress` | READ_ONLY | `WorkitemService.getDeliveryProgress` |
 | 环境变量 | `autowonder.list_environment_variables` | READ_ONLY | `EnvironmentVariableService.list` |
@@ -62,6 +63,7 @@
 - `update_squad` 采用读改写：只传需要修改的字段，未传字段沿用当前值，避免小队更新 SQL 整体覆盖造成意外清空；至少需要提供一个字段。
 - `update_environment_variable` 与页面一致必须显式传 `updateValue`：`true` 时 `value` 必填，`false` 时只更新名称与说明（`description` 是完整表单字段，省略即清空）。
 - `get_workitem_timeline` 返回详情页的统一时间线：系统事件、评论及评论交互状态；不返回完整澄清对话，需要澄清详情请使用澄清会话入口。交付步骤与数字人进度请用 `get_workitem_delivery_progress`。
+- `get_workitem_clarifications` 批量返回 1-50 张工单是否已有专用澄清会话及最新会话的最小元数据（会话 id、数字人 id、状态、时间），不返回消息正文或会话密钥；不存在于当前空间的工单进入 `missingIds`。
 - `preview_executor_launch_command` 不落库：`config` 中的 `version` 必须是当前启动配置版本，校验规则与 `update_executor_launch_config` 完全一致。
 
 ## 测试

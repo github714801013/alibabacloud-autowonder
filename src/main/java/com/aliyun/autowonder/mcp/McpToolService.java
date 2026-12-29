@@ -25,7 +25,9 @@ import com.aliyun.autowonder.artifact.RequirementDocumentService;
 import com.aliyun.autowonder.artifact.ArtifactOwnerRef;
 import com.aliyun.autowonder.artifact.ArtifactService;
 import com.aliyun.autowonder.artifact.dto.ArtifactVO;
+import com.aliyun.autowonder.conversation.WorkitemClarificationConversationService;
 import com.aliyun.autowonder.conversation.WorkitemClarificationLaunchService;
+import com.aliyun.autowonder.conversation.dto.ClarificationConversationVO;
 import com.aliyun.autowonder.conversation.dto.ClarificationLaunchVO;
 import com.aliyun.autowonder.dispatch.RuntimeTraceService;
 import com.aliyun.autowonder.dispatch.RuntimeTraceArtifactService;
@@ -398,6 +400,7 @@ public class McpToolService {
     private static final String WATCH_WORKITEM = "autowonder.watch_workitem";
     private static final String LIST_WORKITEM_WATCHERS = "autowonder.list_workitem_watchers";
     private static final String GET_WORKITEM_TIMELINE = "autowonder.get_workitem_timeline";
+    private static final String GET_WORKITEM_CLARIFICATIONS = "autowonder.get_workitem_clarifications";
     private static final String GET_WORKITEM_PARTICIPANTS = "autowonder.get_workitem_participants";
     private static final String GET_WORKITEM_DELIVERY_PROGRESS = "autowonder.get_workitem_delivery_progress";
     private static final String LIST_ENVIRONMENT_VARIABLES = "autowonder.list_environment_variables";
@@ -774,6 +777,7 @@ public class McpToolService {
                     Map.entry(WATCH_WORKITEM, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(LIST_WORKITEM_WATCHERS, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(GET_WORKITEM_TIMELINE, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
+                    Map.entry(GET_WORKITEM_CLARIFICATIONS, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(GET_WORKITEM_PARTICIPANTS, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(GET_WORKITEM_DELIVERY_PROGRESS, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
                     Map.entry(LIST_ENVIRONMENT_VARIABLES, workspaceTool(WorkspaceAccessLevel.READ_ONLY)),
@@ -933,6 +937,7 @@ public class McpToolService {
                     Map.entry(WATCH_WORKITEM, WorkspaceDomain.WORKITEM),
                     Map.entry(LIST_WORKITEM_WATCHERS, WorkspaceDomain.WORKITEM),
                     Map.entry(GET_WORKITEM_TIMELINE, WorkspaceDomain.WORKITEM),
+                    Map.entry(GET_WORKITEM_CLARIFICATIONS, WorkspaceDomain.WORKITEM),
                     Map.entry(GET_WORKITEM_PARTICIPANTS, WorkspaceDomain.WORKITEM),
                     Map.entry(GET_WORKITEM_DELIVERY_PROGRESS, WorkspaceDomain.WORKITEM),
                     Map.entry(LIST_ENVIRONMENT_VARIABLES, WorkspaceDomain.ENVIRONMENT),
@@ -1127,6 +1132,10 @@ public class McpToolService {
     /** 字段注入以避免改动既有构造函数签名；缺失时该工具 fail closed。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private WorkitemClarificationLaunchService workitemClarificationLaunchService;
+
+    /** 字段注入以避免改动既有构造函数签名；缺失时澄清会话只读工具 fail closed。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkitemClarificationConversationService workitemClarificationConversationService;
 
     @org.springframework.beans.factory.annotation.Autowired
     public McpToolService(WorkspaceService workspaceService, WorkitemService workitemService,
@@ -1487,7 +1496,8 @@ public class McpToolService {
                         "Start the AI requirement-clarification conversation of one workitem for one digital worker, "
                                 + "reusing that agent's latest conversation on the workitem, and optionally submit the "
                                 + "first message so an external system no longer has to open the page and send it "
-                                + "manually. It never starts delivery: assignment and the clarification answers stay "
+                                + "manually. A scheduled task run may start it as the task owner; a workitem dispatch "
+                                + "credential may not. It never starts delivery: assignment and the clarification answers stay "
                                 + "manual. Repeating the same clientMessageId does not deliver the message twice. "
                                 + "Returns the conversation id and whether the first message was submitted.",
                         schema(required("id", "agentId"),
@@ -2553,6 +2563,13 @@ public class McpToolService {
                                 + "get_workitem_delivery_progress for step/agent progress instead of reconstructing "
                                 + "it from this list.",
                         schema(required("id"), prop("id", "integer", "Required. Workitem id."))),
+                tool(GET_WORKITEM_CLARIFICATIONS, "Batch read whether up to 50 AutoWonder workitems already have a "
+                                + "dedicated clarification conversation, with only the latest conversation's id, "
+                                + "agent id and status metadata. It never returns message content or session secrets. "
+                                + "Use it before starting clarification to skip workitems that already have a conversation.",
+                        schema(required("ids"),
+                                primitiveArrayProp("ids", "integer",
+                                        "Required. 1-50 unique workitem ids in the current workspace."))),
                 tool(GET_WORKITEM_PARTICIPANTS, "List the participants of one AutoWonder workitem: humans and digital "
                                 + "workers with their roles, online state and squad attribution, matching the detail page.",
                         schema(required("id"), prop("id", "integer", "Required. Workitem id."))),
@@ -3130,7 +3147,7 @@ public class McpToolService {
                     && Objects.equals(source.getTenantId(), principal.workspaceId())) {
                 Map<String, Object> safeArgs = args == null ? Map.of() : args;
                 List<Long> requested = executionConfigurationReadTool(name) ? List.of(source.getWorkitemId())
-                        : GET_WORKITEM_METADATA.equals(name)
+                        : (GET_WORKITEM_METADATA.equals(name) || GET_WORKITEM_CLARIFICATIONS.equals(name))
                         ? optionalPositiveLongList(safeArgs, "ids")
                         : LIST_WORKITEMS.equals(name) ? List.of() : List.of(requiredLong(safeArgs, "id"));
                 boolean liveOnly = WORKITEM_CLI_DOWNLOAD_TOKEN.equals(name) || GET_WORKITEM_TIMELINE.equals(name)
@@ -3153,7 +3170,8 @@ public class McpToolService {
     private boolean executionInputReadTool(String name) {
         return executionConfigurationReadTool(name) || (name != null && Set.of(GET_WORKITEM, GET_WORKITEM_METADATA, LIST_WORKITEMS,
                 LIST_WORKITEM_COMMENTS, LIST_WORKITEM_DOCUMENTS, WORKITEM_CLI_DOWNLOAD_TOKEN,
-                GET_WORKITEM_TIMELINE, GET_WORKITEM_PARTICIPANTS, GET_WORKITEM_DELIVERY_PROGRESS, TRACK_WORKITEM)
+                GET_WORKITEM_TIMELINE, GET_WORKITEM_CLARIFICATIONS, GET_WORKITEM_PARTICIPANTS,
+                GET_WORKITEM_DELIVERY_PROGRESS, TRACK_WORKITEM)
                 .contains(name));
     }
 
@@ -3882,8 +3900,10 @@ public class McpToolService {
                 yield commentPage(comments, safeArgs);
             }
             case START_WORKITEM_CLARIFICATION -> {
-                // 交付派发凭据代表数字人任务，不能代替真实用户发起澄清会话。
-                if (isDispatchCredential(context) || workitemClarificationLaunchService == null) {
+                // 工单交付派发凭据代表数字人任务，不能代替真实用户发起澄清会话；定时任务运行由任务所有者显式配置，可按所有者身份发起。
+                if ((isDispatchCredential(context)
+                        && requireDispatchOwner(context).executionSourceType() != ExecutionSourceType.SCHEDULED_TASK_RUN)
+                        || workitemClarificationLaunchService == null) {
                     throw new BizException(ErrorCode.NO_PERMISSION);
                 }
                 ClarificationLaunchVO launched = workitemClarificationLaunchService.start(
@@ -4613,6 +4633,42 @@ public class McpToolService {
                     }
                 }
                 yield timeline;
+            }
+            case GET_WORKITEM_CLARIFICATIONS -> {
+                if (!(safeArgs.get("ids") instanceof List<?> raw)
+                        || raw.isEmpty() || raw.size() > 50) {
+                    throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
+                }
+                List<Long> ids = optionalPositiveLongList(safeArgs, "ids");
+                if (ids == null || ids.size() != raw.size()) {
+                    throw new BizException(ErrorCode.MCP_TOOL_ARGUMENT_INVALID);
+                }
+                if (workitemClarificationConversationService == null) {
+                    throw new BizException(ErrorCode.NO_PERMISSION);
+                }
+                List<Map<String, Object>> items = new ArrayList<>();
+                List<Long> missing = new ArrayList<>();
+                for (long id : ids) {
+                    try {
+                        workitemService.get(id);
+                    } catch (BizException failure) {
+                        if (!ErrorCode.WORKITEM_NOT_FOUND.getCode().equals(failure.getCode())) throw failure;
+                        missing.add(id);
+                        continue;
+                    }
+                    ClarificationConversationVO conversation =
+                            workitemClarificationConversationService.getLatestConversation(context.workspaceId(), id);
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("workitemId", id);
+                    item.put("hasConversation", conversation != null);
+                    item.put("conversationId", conversation == null ? null : conversation.getId());
+                    item.put("agentId", conversation == null ? null : conversation.getAgentId());
+                    item.put("status", conversation == null ? null : conversation.getStatus());
+                    item.put("lastTurnAt", conversation == null ? null : conversation.getLastTurnAt());
+                    item.put("gmtCreate", conversation == null ? null : conversation.getGmtCreate());
+                    items.add(item);
+                }
+                yield Map.of("items", items, "missingIds", missing);
             }
             case GET_WORKITEM_PARTICIPANTS -> {
                 var participants = workitemService.getParticipants(
@@ -6682,6 +6738,7 @@ public class McpToolService {
             case WATCH_WORKITEM -> watchStateSchema();
             case LIST_WORKITEM_WATCHERS, GET_WORKITEM_PARTICIPANTS -> listOutputSchema(participantSchema());
             case GET_WORKITEM_TIMELINE -> listOutputSchema(timelineItemSchema());
+            case GET_WORKITEM_CLARIFICATIONS -> workitemClarificationsSchema();
             case GET_WORKITEM_DELIVERY_PROGRESS -> deliveryProgressSchema();
             case GET_INSIGHTS_WORK_HOURS, UPDATE_INSIGHTS_WORK_HOURS -> insightsWorkHoursSchema();
             case LIST_ENVIRONMENT_VARIABLES -> listOutputSchema(environmentVariableSchema());
@@ -7416,6 +7473,27 @@ public class McpToolService {
                 prop("workitemId", "integer", "Workitem id."),
                 prop("watched", "boolean", "Whether the caller currently follows the workitem."),
                 prop("watcherCount", "integer", "Effective watcher count."));
+    }
+
+    private Map<String, Object> workitemClarificationsSchema() {
+        return schema(required("items", "missingIds"),
+                arrayProp("items", schema(required("workitemId", "hasConversation"),
+                                prop("workitemId", "integer", "Workitem id."),
+                                prop("hasConversation", "boolean",
+                                        "Whether any clarification conversation already exists for the workitem."),
+                                nullableProp("conversationId", "integer",
+                                        "Latest clarification conversation id; null when none exists."),
+                                nullableProp("agentId", "integer",
+                                        "Digital worker id that owns the latest conversation; null when none exists."),
+                                nullableProp("status", "string",
+                                        "Latest conversation status; null when none exists."),
+                                timestampProp("lastTurnAt",
+                                        "Last turn time of the latest conversation; null when none exists."),
+                                timestampProp("gmtCreate",
+                                        "Creation time of the latest conversation; null when none exists.")),
+                        "Latest clarification conversation metadata for requested workitems that exist in the workspace."),
+                primitiveArrayProp("missingIds", "integer",
+                        "Requested workitem ids not found in the workspace."));
     }
 
     private Map<String, Object> participantSchema() {

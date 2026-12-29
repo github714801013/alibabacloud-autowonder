@@ -39,6 +39,7 @@ public class PlatformSkillCatalog {
                             "autowonder.workitem_cli_download_token",
                             "autowonder.start_workitem_clarification", "autowonder.watch_workitem",
                             "autowonder.list_workitem_watchers", "autowonder.get_workitem_timeline",
+                            "autowonder.get_workitem_clarifications",
                             "autowonder.get_workitem_participants",
                             "autowonder.get_workitem_delivery_progress")),
             skill(EXECUTION_APPROVAL_SKILL_ID, PLATFORM_SKILL_TYPE, "AutoWonder 执行审批规则配置",

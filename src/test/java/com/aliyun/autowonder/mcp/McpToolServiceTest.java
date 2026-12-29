@@ -30,7 +30,9 @@ import com.aliyun.autowonder.agent.dto.AgentVersionSummaryVO;
 import com.aliyun.autowonder.agent.dto.AgentVersionVO;
 import com.aliyun.autowonder.agent.dto.MemoryRefRequest;
 import com.aliyun.autowonder.agent.dto.UpdateConfigRequest;
+import com.aliyun.autowonder.conversation.WorkitemClarificationConversationService;
 import com.aliyun.autowonder.conversation.WorkitemClarificationLaunchService;
+import com.aliyun.autowonder.conversation.dto.ClarificationConversationVO;
 import com.aliyun.autowonder.conversation.dto.ClarificationLaunchVO;
 import com.aliyun.autowonder.squad.dto.CreateSquadRequest;
 import com.aliyun.autowonder.artifact.RequirementDocumentService;
@@ -1700,6 +1702,7 @@ class McpToolServiceTest {
                 "autowonder.workitem_cli_download_token",
                 "autowonder.watch_workitem",
                 "autowonder.get_workitem_timeline",
+                "autowonder.get_workitem_clarifications",
                 "autowonder.get_workitem_participants",
                 "autowonder.get_workitem_delivery_progress",
                 "autowonder.list_environment_variables",
@@ -1755,8 +1758,8 @@ class McpToolServiceTest {
         expectedAdmin.removeAll(hiddenFromOrdinaryConversations);
         expectedAdmin.removeAll(RUNTIME_OPERATOR_TOOLS);
         assertEquals(expectedAdmin, adminCatalog);
-        assertEquals(183, fullCatalog.size());
-        assertEquals(148, readWriteCatalog.size());
+        assertEquals(184, fullCatalog.size());
+        assertEquals(149, readWriteCatalog.size());
     }
 
     @Test
@@ -2621,6 +2624,30 @@ class McpToolServiceTest {
         assertEquals(ErrorCode.NO_PERMISSION.getCode(), assertThrows(BizException.class,
                 () -> call(principal, "autowonder.start_workitem_clarification",
                         Map.of("id", 501L, "agentId", 5L))).getCode());
+    }
+
+    @Test
+    void startWorkitemClarificationAllowsScheduledTaskRunDispatchAsOwner() {
+        var launch = mock(WorkitemClarificationLaunchService.class);
+        ReflectionTestUtils.setField(service, "workitemClarificationLaunchService", launch);
+        var scheduled = dispatch(321L, WORKSPACE_ID, 99L, 40014L);
+        scheduled.setSourceType(ExecutionSourceType.SCHEDULED_TASK_RUN.name());
+        when(dispatchDao.findById(321L)).thenReturn(scheduled);
+        var caller = new McpAccessTokenService.Principal(
+                WORKSPACE_ID, USER_ID, -321L, WorkspaceAccessLevel.READ_WRITE,
+                McpAccessTokenService.CredentialType.DISPATCH);
+        var launched = ClarificationLaunchVO.builder().conversationId(79L).agentId(5L).agentName("Bot")
+                .status("ACTIVE").executorOnline(true).turnSubmitted(true).build();
+        when(launch.start(WORKSPACE_ID, 503L, 5L, USER_ID, "nightly prompt",
+                "small-clarify-503-5", null)).thenReturn(launched);
+
+        Object result = call(caller, "autowonder.start_workitem_clarification",
+                Map.of("id", 503L, "agentId", 5L, "content", "nightly prompt",
+                        "clientMessageId", "small-clarify-503-5"));
+
+        assertSame(launched, result);
+        verify(launch).start(WORKSPACE_ID, 503L, 5L, USER_ID, "nightly prompt",
+                "small-clarify-503-5", null);
     }
 
     @Test
@@ -3986,6 +4013,68 @@ class McpToolServiceTest {
                 "items"))).containsKey("contentMd"));
         assertTrue(properties(itemSchema(property(outputSchemaFor("autowonder.get_workitem_metadata"),
                 "items"))).containsKey("externalCollaboration"));
+    }
+
+    @Test
+    void batchWorkitemClarificationsReturnsMinimalLatestConversationMetadata() {
+        var conversations = mock(WorkitemClarificationConversationService.class);
+        ReflectionTestUtils.setField(service, "workitemClarificationConversationService", conversations);
+        when(workitemService.get(501L)).thenReturn(new WorkitemVO());
+        when(workitemService.get(502L)).thenReturn(new WorkitemVO());
+        when(workitemService.get(503L)).thenThrow(new BizException(ErrorCode.WORKITEM_NOT_FOUND));
+        var conversation = ClarificationConversationVO.builder()
+                .id(77L).agentId(5L).agentName("Bot").status("ACTIVE")
+                .lastTurnAt(new java.util.Date(1_700_000_000_000L))
+                .gmtCreate(new java.util.Date(1_699_000_000_000L))
+                .turns(List.of()).build();
+        when(conversations.getLatestConversation(WORKSPACE_ID, 501L)).thenReturn(conversation);
+        when(conversations.getLatestConversation(WORKSPACE_ID, 502L)).thenReturn(null);
+
+        Map<?, ?> result = (Map<?, ?>) call(scopedPrincipal(WorkspaceAccessLevel.READ_ONLY),
+                "autowonder.get_workitem_clarifications", Map.of("ids", List.of(501L, 502L, 503L)));
+
+        List<?> items = (List<?>) result.get("items");
+        assertEquals(List.of(503L), result.get("missingIds"));
+        assertEquals(2, items.size());
+        Map<?, ?> existing = (Map<?, ?>) items.get(0);
+        assertEquals(501L, existing.get("workitemId"));
+        assertEquals(true, existing.get("hasConversation"));
+        assertEquals(77L, existing.get("conversationId"));
+        assertEquals(5L, existing.get("agentId"));
+        assertEquals("ACTIVE", existing.get("status"));
+        assertFalse(existing.containsKey("turns"));
+        assertFalse(existing.containsKey("cliSessionRef"));
+        assertFalse(existing.containsKey("channelConversationId"));
+        Map<?, ?> none = (Map<?, ?>) items.get(1);
+        assertEquals(502L, none.get("workitemId"));
+        assertEquals(false, none.get("hasConversation"));
+        assertNull(none.get("conversationId"));
+
+        for (Object ids : List.of(List.of(), List.of(1L, 1L), List.of(0L), List.of(1.5),
+                java.util.stream.LongStream.rangeClosed(1, 51).boxed().toList())) {
+            assertEquals(ErrorCode.MCP_TOOL_ARGUMENT_INVALID.getCode(), assertThrows(BizException.class,
+                    () -> call(scopedPrincipal(WorkspaceAccessLevel.READ_ONLY),
+                            "autowonder.get_workitem_clarifications", Map.of("ids", ids))).getCode());
+        }
+    }
+
+    @Test
+    void scheduledDispatchCanReadBatchClarificationSessionsInOwnWorkspace() {
+        var conversations = mock(WorkitemClarificationConversationService.class);
+        ReflectionTestUtils.setField(service, "workitemClarificationConversationService", conversations);
+        var caller = dispatchPrincipal(-321L);
+        DispatchDO dispatch = dispatch(321L, WORKSPACE_ID, 99L, 40014L);
+        dispatch.setSourceType(ExecutionSourceType.SCHEDULED_TASK_RUN.name());
+        when(dispatchDao.findById(321L)).thenReturn(dispatch);
+        when(workitemService.get(123L)).thenReturn(new WorkitemVO());
+        when(conversations.getLatestConversation(WORKSPACE_ID, 123L)).thenReturn(null);
+
+        Map<?, ?> result = (Map<?, ?>) call(caller, "autowonder.get_workitem_clarifications",
+                Map.of("ids", List.of(123L)));
+
+        assertEquals(1, ((List<?>) result.get("items")).size());
+        verify(capabilityGuard).requireAvailable("mcp");
+        verify(conversations).getLatestConversation(WORKSPACE_ID, 123L);
     }
 
     @Test
@@ -10690,7 +10779,8 @@ class McpToolServiceTest {
     @Test
     void collaborationToolsExposeObjectSchemasAndDocumentRedaction() {
         for (String name : List.of("autowonder.watch_workitem", "autowonder.list_workitem_watchers",
-                "autowonder.get_workitem_timeline", "autowonder.get_workitem_participants",
+                "autowonder.get_workitem_timeline", "autowonder.get_workitem_clarifications",
+                "autowonder.get_workitem_participants",
                 "autowonder.get_workitem_delivery_progress", "autowonder.list_environment_variables",
                 "autowonder.create_environment_variable", "autowonder.update_environment_variable",
                 "autowonder.bind_agent_environment_variables", "autowonder.unbind_agent_environment_variables",
